@@ -105,3 +105,33 @@ jobs:
       - name: KeyUp in kitty
         working-directory: examples/DBtui
         run: REQUIRE=1 bash test/real_kitty.sh
+
+  # What Windows does to a console program when its window is closed
+  # (CTRL_CLOSE_EVENT, as at logoff and shutdown): a generated program must
+  # run its close hooks first. Done here, where the console window that has
+  # to be opened and closed is on nobody's desktop.
+  dbtui-windows-close:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the compiler, the program and the helper
+        shell: bash
+        run: |
+          go build -o "$RUNNER_TEMP/dbasic.exe" ./cmd/dbasic
+          go build -o "$RUNNER_TEMP/winsig.exe" ./tools/winsig
+          cd examples/DBtui/examples/signal_demo
+          "$RUNNER_TEMP/dbasic.exe" build signal_demo.dbas -o "$RUNNER_TEMP/signal_demo.exe"
+      - name: Interrupt it, then close its console window
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          for mode in "" -noconsole -close; do
+            rm -f signal_demo.log
+            ./winsig.exe $mode ./signal_demo.exe signal_demo.log | tee out.txt
+            grep -q 'asked signal\\nclosed' out.txt || { echo "FAIL (${mode:-console})"; exit 1; }
+            grep -q 'STILL RUNNING' out.txt && { echo "FAIL: did not end (${mode:-console})"; exit 1; }
+          done
+          echo PASS
