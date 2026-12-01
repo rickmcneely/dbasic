@@ -866,9 +866,9 @@ What is left is what a terminal cannot do. Each says why.
   logoff and shutdown events, which Windows follows with a forced end after
   a few seconds: see [Signals](#signals). On Windows `tools/verify.sh --windows` sends a
   generated program a console interrupt and checks that its hooks ran and
-  that it ended; the close, logoff and shutdown events go through the same
-  code but are not raised by a test (raising them means closing a console
-  window or logging off).
+  that it ended, and the repository's CI closes a program's console window
+  (the event Windows also raises at logoff and shutdown) and checks the
+  same.
 - **One window per program.** A terminal program has the one window it runs
   in — the terminal's — and cannot open another, or place one on the
   desktop. So the forms of a multi-form program are all shown inside that
