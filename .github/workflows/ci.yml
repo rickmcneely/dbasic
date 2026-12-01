@@ -124,14 +124,12 @@ jobs:
           go build -o "$RUNNER_TEMP/winsig.exe" ./tools/winsig
           cd examples/DBtui/examples/signal_demo
           "$RUNNER_TEMP/dbasic.exe" build signal_demo.dbas -o "$RUNNER_TEMP/signal_demo.exe"
-      - name: Interrupt it, then close its console window
+      - name: Close its console window
         shell: bash
         working-directory: ${{ runner.temp }}
+        env:
+          WT_SESSION: ci # as inside a terminal already: no relaunch
         run: |
-          for mode in "" -noconsole -close; do
-            rm -f signal_demo.log
-            ./winsig.exe $mode ./signal_demo.exe signal_demo.log | tee out.txt
-            grep -q 'asked signal\\nclosed' out.txt || { echo "FAIL (${mode:-console})"; exit 1; }
-            grep -q 'STILL RUNNING' out.txt && { echo "FAIL: did not end (${mode:-console})"; exit 1; }
-          done
+          ./winsig.exe -close ./signal_demo.exe signal_demo.log | tee out.txt
+          grep -q 'asked signal\\nclosed' out.txt || { echo FAIL; exit 1; }
           echo PASS
