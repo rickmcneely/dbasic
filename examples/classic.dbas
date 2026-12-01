@@ -1,0 +1,113 @@
+' ============================================================================
+' classic.dbas - BASIC the way it was written in 1985
+' ============================================================================
+' DBasic runs old-style BASIC as well as the modern kind. This program has
+' no SUB Main: it simply starts at the top, as BASIC programs always did,
+' and uses the classic statements one after another:
+'
+'     PRINT with ; and ,   PRINT USING   TAB
+'     DIM arrays           DATA / READ / RESTORE
+'     GOSUB ... RETURN     ON ... GOSUB
+'     INPUT                DEF FN
+'     name$ and count%     LEFT$, MID$, STRING$ and friends
+'
+' Run it with:   dbasic run classic.dbas
+' ============================================================================
+
+' Variables DIMmed up here belong to the whole program. Every SUB, FUNCTION
+' and GOSUB routine below can use them.
+'
+' A suffix on a name says its type: $ is a STRING, % is a whole number
+' (INTEGER), # is a number with a fraction (DOUBLE).
+DIM planet$(8), moons%(8)          ' two arrays, subscripts 0 to 8
+DIM distance#(8)                   ' millions of km from the sun
+DIM count%, i%, choice%
+DIM total#, answer$
+
+' A one-line function. FN names are DOUBLE unless a suffix says otherwise.
+DEF FNlightMinutes(km) = km * 1000000 / 299792.458 / 60
+
+CLS
+PRINT "THE SOLAR SYSTEM"
+PRINT STRING$(16, "=")
+PRINT
+
+' ---------------------------------------------------------------------------
+' READ takes the next values from the DATA lines, wherever they are in the
+' program. Each READ carries on from where the last one stopped.
+' ---------------------------------------------------------------------------
+READ count%
+FOR i% = 1 TO count%
+    READ planet$(i%), moons%(i%), distance#(i%)
+NEXT i%
+
+' ---------------------------------------------------------------------------
+' A comma in PRINT moves on to the next print zone (they are 14 characters
+' wide), which lines things up in columns. TAB(n) moves to column n.
+' ---------------------------------------------------------------------------
+PRINT "Planet", "Moons"; TAB(31); "Sunlight takes"
+FOR i% = 1 TO count%
+    GOSUB ShowPlanet                 ' call the routine below, then come back
+NEXT i%
+PRINT
+
+' ---------------------------------------------------------------------------
+' PRINT USING lays a number out to a picture: each # is a digit position.
+' ---------------------------------------------------------------------------
+total# = 0
+FOR i% = 1 TO count% : total# = total# + moons%(i%) : NEXT
+PRINT USING "That is ### moons altogether, an average of ##.# each."; total#; total# / count%
+PRINT
+
+' ---------------------------------------------------------------------------
+' INPUT waits for something to be typed. A number that makes no sense gets
+' the famous reply "?Redo from start".
+' ---------------------------------------------------------------------------
+INPUT "Pick a planet by number (1 to 8), or 0 to finish: "; choice%
+IF choice% < 1 OR choice% > count% THEN GOTO Farewell
+
+' ON ... GOSUB picks a routine by number: 1 calls the first, 2 the second,
+' and so on. Here inner planets go one way and outer planets the other.
+ON (choice% - 1) \ 4 + 1 GOSUB Inner, Outer
+
+' String functions, with their classic dollar signs.
+answer$ = planet$(choice%)
+PRINT "Its name starts with "; LEFT$(answer$, 1); " and has "; LEN(answer$); " letters."
+PRINT "From the middle onward: "; MID$(answer$, LEN(answer$) \ 2 + 1)
+PRINT "In capitals: "; UCASE$(answer$)
+
+Farewell:
+PRINT
+PRINT "Goodbye!"
+END                                  ' stop here: what follows is subroutines
+
+' ===========================================================================
+' Subroutines. GOSUB jumps to the label and RETURN comes back to the line
+' after the GOSUB. They share all the program's variables.
+' ===========================================================================
+ShowPlanet:
+    PRINT planet$(i%), moons%(i%); TAB(31);
+    PRINT USING "###.# minutes"; FNlightMinutes(distance#(i%))
+    RETURN
+
+Inner:
+    PRINT planet$(choice%); " is one of the small, rocky inner planets."
+    RETURN
+
+Outer:
+    PRINT planet$(choice%); " is one of the giant outer planets."
+    RETURN
+
+' ===========================================================================
+' The data. DATA lines can go anywhere; text only needs quotes if it has a
+' comma in it.
+' ===========================================================================
+DATA 8
+DATA Mercury, 0, 57.9
+DATA Venus, 0, 108.2
+DATA Earth, 1, 149.6
+DATA Mars, 2, 227.9
+DATA Jupiter, 95, 778.5
+DATA Saturn, 146, 1432.0
+DATA Uranus, 28, 2867.0
+DATA Neptune, 16, 4515.0

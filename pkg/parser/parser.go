@@ -16,6 +16,7 @@ const (
 	NOT_PREC
 	EQUALS
 	LESSGREATER
+	CONCAT // & joins text, after the arithmetic on either side is done
 	SUM
 	PRODUCT
 	POWER
@@ -37,11 +38,13 @@ var precedences = map[lexer.TokenType]int{
 	lexer.TOKEN_GTE:       LESSGREATER,
 	lexer.TOKEN_PLUS:      SUM,
 	lexer.TOKEN_MINUS:     SUM,
-	lexer.TOKEN_AMPERSAND: SUM,
+	lexer.TOKEN_AMPERSAND: CONCAT,
 	lexer.TOKEN_ASTERISK:  PRODUCT,
 	lexer.TOKEN_SLASH:     PRODUCT,
 	lexer.TOKEN_BACKSLASH: PRODUCT,
 	lexer.TOKEN_MOD:       PRODUCT,
+	lexer.TOKEN_SHL:       PRODUCT,
+	lexer.TOKEN_SHR:       PRODUCT,
 	lexer.TOKEN_CARET:     POWER,
 	lexer.TOKEN_LPAREN:    CALL,
 	lexer.TOKEN_LBRACKET:  INDEX,
@@ -68,6 +71,12 @@ type Parser struct {
 	// current WITH receivers, so `.field` resolves to `<top>.field`.
 	withStack   []Expression
 	withCounter int
+
+	// abortBlock is set when a block is found to be unclosed because the
+	// END SUB / END FUNCTION of the routine around it has been reached. The
+	// blocks in between unwind without consuming that END, which is left
+	// for the routine itself.
+	abortBlock bool
 }
 
 // formatError creates a formatted error message with source context
@@ -126,6 +135,7 @@ func New(l *lexer.Lexer) *Parser {
 	p.registerPrefix(lexer.TOKEN_INT, p.parseIntegerLiteral)
 	p.registerPrefix(lexer.TOKEN_FLOAT, p.parseFloatLiteral)
 	p.registerPrefix(lexer.TOKEN_STRING, p.parseStringLiteral)
+	p.registerPrefix(lexer.TOKEN_RAW_STRING, p.parseStringLiteral)
 	p.registerPrefix(lexer.TOKEN_BYTE_STRING, p.parseByteStringLiteral)
 	p.registerPrefix(lexer.TOKEN_TRUE, p.parseBooleanLiteral)
 	p.registerPrefix(lexer.TOKEN_FALSE, p.parseBooleanLiteral)
@@ -154,6 +164,8 @@ func New(l *lexer.Lexer) *Parser {
 	p.registerInfix(lexer.TOKEN_CARET, p.parseInfixExpression)
 	p.registerInfix(lexer.TOKEN_AMPERSAND, p.parseInfixExpression)
 	p.registerInfix(lexer.TOKEN_MOD, p.parseInfixExpression)
+	p.registerInfix(lexer.TOKEN_SHL, p.parseInfixExpression)
+	p.registerInfix(lexer.TOKEN_SHR, p.parseInfixExpression)
 	p.registerInfix(lexer.TOKEN_ASSIGN, p.parseInfixExpression)
 	p.registerInfix(lexer.TOKEN_NEQ, p.parseInfixExpression)
 	p.registerInfix(lexer.TOKEN_LT, p.parseInfixExpression)
@@ -166,6 +178,9 @@ func New(l *lexer.Lexer) *Parser {
 	p.registerInfix(lexer.TOKEN_LPAREN, p.parseCallExpression)
 	p.registerInfix(lexer.TOKEN_LBRACKET, p.parseIndexExpression)
 	p.registerInfix(lexer.TOKEN_DOT, p.parseMemberExpression)
+
+	// Most reserved words can also be used as plain names.
+	p.registerSoftKeywordPrefixes()
 
 	// Read two tokens to initialize curToken and peekToken
 	p.nextToken()
@@ -246,9 +261,10 @@ func (p *Parser) curPrecedence() int {
 	return LOWEST
 }
 
-// skipNewlines skips any newline tokens
+// skipNewlines skips whatever separates one statement from the next: line
+// ends, comments, and the colon that puts two statements on one line.
 func (p *Parser) skipNewlines() {
-	for p.curTokenIs(lexer.TOKEN_NEWLINE) || p.curTokenIs(lexer.TOKEN_COMMENT) {
+	for p.curTokenIs(lexer.TOKEN_NEWLINE) || p.curTokenIs(lexer.TOKEN_COMMENT) || p.curTokenIs(lexer.TOKEN_COLON) {
 		p.nextToken()
 	}
 }
@@ -271,9 +287,10 @@ func (p *Parser) ParseProgram() *Program {
 			break
 		}
 
-		stmt := p.parseStatement()
-		if stmt != nil {
-			program.Statements = append(program.Statements, stmt)
+		program.Statements = appendStatement(program.Statements, p.parseStatement())
+		if p.abortBlock {
+			p.abortBlock = false
+			continue
 		}
 		p.nextToken()
 	}
@@ -282,17 +299,58 @@ func (p *Parser) ParseProgram() *Program {
 }
 
 func (p *Parser) parseStatement() Statement {
+	// A reserved word followed by `=`, `[`, `,` or `.` is being used as a
+	// variable name, not as a statement.
+	if softKeywords[p.curToken.Type] && p.peekMakesName() {
+		return p.parseAssignmentOrExpression()
+	}
+
 	switch p.curToken.Type {
+	case lexer.TOKEN_INT:
+		// A classic line number: 10 PRINT "HELLO". (A number followed by an
+		// operator is just an expression.)
+		if _, isOperator := p.infixParseFns[p.peekToken.Type]; !isOperator {
+			return p.parseNumberedLine()
+		}
+		return p.parseExpressionStatement()
+	case lexer.TOKEN_QUESTION:
+		// ? is the classic shorthand for PRINT
+		return p.parsePrintStatement()
+	case lexer.TOKEN_GOSUB:
+		return p.parseGosubStatement()
+	case lexer.TOKEN_END:
+		if isStmtEnd(p.peekToken.Type) {
+			return p.parseEndStatement()
+		}
+		if p.peekTokenIs(lexer.TOKEN_IF) {
+			p.errorAt(p.curToken, "END IF without IF", "check that the block above it is opened and closed properly")
+		} else {
+			p.errorAt(p.curToken, "unexpected END "+p.peekToken.Literal,
+				"there is no open block here for it to close")
+		}
+		p.nextToken()
+		return nil
+	case lexer.TOKEN_NEXT, lexer.TOKEN_WEND, lexer.TOKEN_LOOP, lexer.TOKEN_ENDIF,
+		lexer.TOKEN_ELSE, lexer.TOKEN_ELSEIF, lexer.TOKEN_CASE, lexer.TOKEN_THEN:
+		// A block keyword with no block open for it.
+		without := map[lexer.TokenType]string{
+			lexer.TOKEN_NEXT: "NEXT without FOR", lexer.TOKEN_WEND: "WEND without WHILE",
+			lexer.TOKEN_LOOP: "LOOP without DO", lexer.TOKEN_ENDIF: "END IF without IF",
+			lexer.TOKEN_ELSE: "ELSE without IF", lexer.TOKEN_ELSEIF: "ELSEIF without IF",
+			lexer.TOKEN_CASE: "CASE outside SELECT CASE", lexer.TOKEN_THEN: "THEN without IF",
+		}
+		p.errorAt(p.curToken, without[p.curToken.Type], "check that the block above it is opened and closed properly")
+		// Skip the rest of the line so one slip gives one message.
+		for !p.peekTokenIs(lexer.TOKEN_NEWLINE) && !p.peekTokenIs(lexer.TOKEN_EOF) {
+			p.nextToken()
+		}
+		return nil
 	case lexer.TOKEN_IMPORT:
 		return p.parseImportStatement()
 	case lexer.TOKEN_DIM:
-		return p.parseDimStatement()
+		return p.parseDimList(false)
 	case lexer.TOKEN_STATIC:
-		stmt := p.parseDimStatement()
-		if stmt != nil {
-			stmt.IsStatic = true
-		}
-		return stmt
+		return p.parseDimList(true)
 	case lexer.TOKEN_SHARED:
 		return p.parseSharedStatement()
 	case lexer.TOKEN_OPTION:
@@ -313,7 +371,7 @@ func (p *Parser) parseStatement() Statement {
 	case lexer.TOKEN_LET:
 		return p.parseLetStatement()
 	case lexer.TOKEN_CONST:
-		return p.parseConstStatement()
+		return p.parseConstList()
 	case lexer.TOKEN_PRINT:
 		return p.parsePrintStatement()
 	case lexer.TOKEN_INPUT:
@@ -389,9 +447,18 @@ func (p *Parser) parseStatement() Statement {
 		if strings.EqualFold(p.curToken.Literal, "LINE") && p.peekTokenIs(lexer.TOKEN_INPUT) {
 			return p.parseLineInputStatement()
 		}
+		// The classic statement words (SWAP, DATA, CLS, OPEN ...) are not
+		// reserved; they are recognised here by what follows them.
+		if stmt, handled := p.parseClassicStatement(); handled {
+			return stmt
+		}
 		// Check if it's a label (identifier followed by colon)
 		if p.peekTokenIs(lexer.TOKEN_COLON) {
 			return p.parseLabelStatement()
+		}
+		// A SUB called the classic way, without brackets: Greet "World", 3
+		if p.peekStartsArgument() {
+			return p.parseBareCall()
 		}
 		// Otherwise it's an assignment or expression
 		return p.parseAssignmentOrExpression()
@@ -422,6 +489,10 @@ func (p *Parser) parseImportStatement() *ImportStatement {
 	}
 
 	stmt.Package = p.curToken.Literal
+	// "path@version" asks for one particular version of the module.
+	if at := strings.LastIndex(stmt.Package, "@"); at > 0 {
+		stmt.Package, stmt.Version = stmt.Package[:at], stmt.Package[at+1:]
+	}
 
 	// Check for optional AS alias (only if we didn't already get blank import)
 	//
@@ -441,42 +512,6 @@ func (p *Parser) parseImportStatement() *ImportStatement {
 	return stmt
 }
 
-func (p *Parser) parseDimStatement() *DimStatement {
-	stmt := &DimStatement{Token: p.curToken}
-
-	if !p.expectPeekIdentLike() {
-		return nil
-	}
-
-	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-	// Check for array declaration
-	if p.peekTokenIs(lexer.TOKEN_LPAREN) {
-		p.nextToken()
-		p.nextToken()
-		stmt.ArraySize = p.parseExpression(LOWEST)
-		if !p.expectPeek(lexer.TOKEN_RPAREN) {
-			return nil
-		}
-	}
-
-	if !p.expectPeek(lexer.TOKEN_AS) {
-		return nil
-	}
-
-	p.nextToken()
-	stmt.Type = p.parseTypeSpec()
-
-	// Check for initial value
-	if p.peekTokenIs(lexer.TOKEN_ASSIGN) {
-		p.nextToken()
-		p.nextToken()
-		stmt.Value = p.parseExpression(LOWEST)
-	}
-
-	return stmt
-}
-
 // parseDeclareStatement consumes a QB-style forward declaration:
 //
 //	DECLARE SUB Name(params)
@@ -490,34 +525,33 @@ func (p *Parser) parseDimStatement() *DimStatement {
 func (p *Parser) parseLineInputStatement() *LineInputStatement {
 	stmt := &LineInputStatement{Token: p.curToken}
 	p.nextToken() // consume INPUT
-	p.nextToken() // step onto first token after INPUT
-	first := p.parseExpression(LOWEST)
-	if p.peekTokenIs(lexer.TOKEN_COMMA) || p.peekTokenIs(lexer.TOKEN_SEMICOLON) {
-		// `LINE INPUT prompt, var` — first was the prompt expression.
-		p.nextToken() // consume separator
-		p.nextToken() // step onto var
-		ident, ok := p.parseIdentifier().(*Identifier)
-		if !ok {
-			msg := p.formatError(p.curToken.Line, p.curToken.Column,
-				"LINE INPUT requires a variable name after the prompt",
-				"use LINE INPUT \"Prompt: \", varName")
-			p.errors = append(p.errors, msg)
-			return nil
+
+	// LINE INPUT #n, var  reads a whole line from an open file.
+	if p.peekTokenIs(lexer.TOKEN_HASH) {
+		stmt.File = p.parseFileNumber()
+		p.nextToken()
+		stmt.Target = p.parseExpression(LESSGREATER)
+	} else {
+		p.nextToken() // step onto first token after INPUT
+		first := p.parseExpression(LESSGREATER)
+		if p.peekTokenIs(lexer.TOKEN_COMMA) || p.peekTokenIs(lexer.TOKEN_SEMICOLON) {
+			// `LINE INPUT prompt, var` — first was the prompt expression.
+			p.nextToken() // consume separator
+			p.nextToken() // step onto var
+			stmt.Prompt = first
+			stmt.Target = p.parseExpression(LESSGREATER)
+		} else {
+			stmt.Target = first
 		}
-		stmt.Prompt = first
-		stmt.Var = ident
-		return stmt
 	}
-	// No prompt; the parsed expression must be the variable identifier.
-	ident, ok := first.(*Identifier)
-	if !ok {
-		msg := p.formatError(p.curToken.Line, p.curToken.Column,
-			"LINE INPUT requires a variable name",
+	if stmt.Target == nil {
+		p.errorAt(p.curToken, "LINE INPUT requires a variable to read into",
 			"use LINE INPUT varName or LINE INPUT \"Prompt: \", varName")
-		p.errors = append(p.errors, msg)
 		return nil
 	}
-	stmt.Var = ident
+	if ident, ok := stmt.Target.(*Identifier); ok {
+		stmt.Var = ident
+	}
 	return stmt
 }
 
@@ -678,63 +712,44 @@ func (p *Parser) parseReDimStatement() *ReDimStatement {
 	if !p.expectPeek(lexer.TOKEN_LPAREN) {
 		return nil
 	}
-	p.nextToken()
-	stmt.ArraySize = p.parseExpression(LOWEST)
+	for {
+		p.nextToken()
+		size := p.parseExpression(LOWEST)
+		if size == nil {
+			return nil
+		}
+		stmt.Dims = append(stmt.Dims, size)
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+			break
+		}
+		p.nextToken()
+	}
+	stmt.ArraySize = stmt.Dims[0]
 	if !p.expectPeek(lexer.TOKEN_RPAREN) {
 		return nil
 	}
 
-	if !p.expectPeek(lexer.TOKEN_AS) {
-		return nil
+	// The element type may be left off: the list already has one.
+	if p.peekTokenIs(lexer.TOKEN_AS) {
+		p.nextToken()
+		p.nextToken()
+		stmt.Type = p.parseTypeSpec()
 	}
-	p.nextToken()
-	stmt.Type = p.parseTypeSpec()
 
 	return stmt
 }
 
-func (p *Parser) parseLetStatement() *LetStatement {
-	stmt := &LetStatement{Token: p.curToken}
-
-	if !p.expectPeekIdentLike() {
-		return nil
-	}
-
-	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-	if !p.expectPeek(lexer.TOKEN_ASSIGN) {
-		return nil
-	}
-
+func (p *Parser) parseLetStatement() Statement {
+	tok := p.curToken
 	p.nextToken()
-	stmt.Value = p.parseExpression(LOWEST)
-
-	return stmt
-}
-
-func (p *Parser) parseConstStatement() *ConstStatement {
-	stmt := &ConstStatement{Token: p.curToken}
-
-	if !p.expectPeekIdentLike() {
-		return nil
+	stmt := p.parseAssignmentOrExpression()
+	// `LET x = 5` gives x a value, creating it if this is its first use.
+	// `LET a(i) = 5` and `LET p.x = 5` are ordinary assignments.
+	if as, ok := stmt.(*AssignmentStatement); ok && as != nil && as.Operator == "" {
+		if id, isName := as.Left.(*Identifier); isName {
+			return &LetStatement{Token: tok, Name: id, Value: as.Value}
+		}
 	}
-
-	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-	if !p.expectPeek(lexer.TOKEN_AS) {
-		return nil
-	}
-
-	p.nextToken()
-	stmt.Type = p.parseTypeSpec()
-
-	if !p.expectPeek(lexer.TOKEN_ASSIGN) {
-		return nil
-	}
-
-	p.nextToken()
-	stmt.Value = p.parseExpression(LOWEST)
-
 	return stmt
 }
 
@@ -742,14 +757,27 @@ func (p *Parser) parseTypeSpec() *TypeSpec {
 	spec := &TypeSpec{Token: p.curToken}
 
 	switch p.curToken.Type {
+	case lexer.TOKEN_FUNCTION, lexer.TOKEN_SUB:
+		return p.parseFuncTypeSpec()
+	case lexer.TOKEN_ELLIPSIS:
+		// `...T`: the last parameter takes any number of arguments.
+		p.nextToken()
+		elem := p.parseTypeSpec()
+		if elem != nil {
+			elem.Variadic = true
+		}
+		return elem
 	case lexer.TOKEN_LBRACKET:
-		// Slice type: []TYPE
+		// Slice type: []TYPE, or a fixed-size Go array: [16]TYPE
+		if !p.peekTokenIs(lexer.TOKEN_RBRACKET) {
+			p.nextToken()
+			spec.ArraySize = p.parseExpression(LOWEST)
+		}
 		if !p.expectPeek(lexer.TOKEN_RBRACKET) {
 			return nil
 		}
 		p.nextToken() // move to element type
 		spec.IsArray = true
-		spec.ArraySize = nil // nil means slice (dynamic)
 		spec.ElementType = p.parseTypeSpec()
 		if spec.ElementType != nil {
 			spec.Name = "[]" + spec.ElementType.Name
@@ -803,15 +831,42 @@ func (p *Parser) parseTypeSpec() *TypeSpec {
 	case lexer.TOKEN_ERROR_TYPE:
 		spec.Name = "ERROR"
 	default:
+		if !p.curTokenIs(lexer.TOKEN_IDENT) && !lexer.IsKeywordToken(p.curToken.Type) {
+			p.errorAt(p.curToken, "expected a type name",
+				"for example INTEGER, STRING, []DOUBLE, POINTER TO Thing, MAP OF STRING TO INTEGER")
+			return nil
+		}
 		typeName := p.curToken.Literal
 		// Check for package.Type syntax (e.g., tea.Model)
 		if p.peekTokenIs(lexer.TOKEN_DOT) {
 			p.nextToken() // consume dot
 			p.nextToken() // consume type name
+			if !p.curTokenIs(lexer.TOKEN_IDENT) && !lexer.IsKeywordToken(p.curToken.Type) {
+				p.errorAt(p.curToken, "expected a type name after the dot", "for example time.Duration")
+				return nil
+			}
 			typeName = typeName + "." + p.curToken.Literal
 			spec.Name = typeName // Keep original case for Go types
 		} else {
 			spec.Name = strings.ToUpper(typeName)
+		}
+		// A generic Go type with its type arguments:
+		//   atomic.Pointer OF Config      list.Pair OF (STRING, INTEGER)
+		if p.peekTokenIs(lexer.TOKEN_OF) {
+			p.nextToken()
+			p.nextToken()
+			if p.curTokenIs(lexer.TOKEN_LPAREN) {
+				p.nextToken()
+				for !p.curTokenIs(lexer.TOKEN_RPAREN) && !p.curTokenIs(lexer.TOKEN_EOF) {
+					spec.TypeArgs = append(spec.TypeArgs, p.parseTypeSpec())
+					if p.peekTokenIs(lexer.TOKEN_COMMA) {
+						p.nextToken()
+					}
+					p.nextToken()
+				}
+			} else {
+				spec.TypeArgs = append(spec.TypeArgs, p.parseTypeSpec())
+			}
 		}
 	}
 
@@ -823,27 +878,44 @@ func (p *Parser) parsePrintStatement() *PrintStatement {
 	stmt.Values = []Expression{}
 	stmt.Separators = []string{}
 
-	p.nextToken()
-
-	// Empty PRINT
-	if p.curTokenIs(lexer.TOKEN_NEWLINE) || p.curTokenIs(lexer.TOKEN_EOF) {
-		return stmt
+	// PRINT #n, ...  writes to an open file.
+	if p.peekTokenIs(lexer.TOKEN_HASH) {
+		stmt.File = p.parseFileNumber()
 	}
 
-	stmt.Values = append(stmt.Values, p.parseExpression(LOWEST))
-
-	for p.peekTokenIs(lexer.TOKEN_SEMICOLON) || p.peekTokenIs(lexer.TOKEN_COMMA) {
-		sep := p.peekToken.Literal
-		stmt.Separators = append(stmt.Separators, sep)
+	// PRINT USING "###.##"; x  formats numbers to a picture. USING is not a
+	// reserved word, so check that it is not simply a variable being printed.
+	if p.peekIsWord("USING") {
 		p.nextToken()
-
-		// Check for trailing separator (no more values)
-		if p.peekTokenIs(lexer.TOKEN_NEWLINE) || p.peekTokenIs(lexer.TOKEN_EOF) {
-			break
+		_, isOperator := p.infixParseFns[p.peekToken.Type]
+		if isStmtEnd(p.peekToken.Type) || isOperator ||
+			p.peekTokenIs(lexer.TOKEN_SEMICOLON) || p.peekTokenIs(lexer.TOKEN_COMMA) {
+			v := p.parseExpression(LOWEST)
+			stmt.Items = append(stmt.Items, PrintItem{Value: v})
+			stmt.Values = append(stmt.Values, v)
+		} else {
+			p.nextToken()
+			stmt.Using = p.parseExpression(LOWEST)
+			if p.peekTokenIs(lexer.TOKEN_SEMICOLON) || p.peekTokenIs(lexer.TOKEN_COMMA) {
+				p.nextToken()
+			}
 		}
+	}
 
+	for !isStmtEnd(p.peekToken.Type) {
+		if p.peekTokenIs(lexer.TOKEN_SEMICOLON) || p.peekTokenIs(lexer.TOKEN_COMMA) {
+			p.nextToken()
+			stmt.Items = append(stmt.Items, PrintItem{Sep: p.curToken.Literal})
+			stmt.Separators = append(stmt.Separators, p.curToken.Literal)
+			continue
+		}
 		p.nextToken()
-		stmt.Values = append(stmt.Values, p.parseExpression(LOWEST))
+		v := p.parseExpression(LOWEST)
+		if v == nil {
+			return nil
+		}
+		stmt.Items = append(stmt.Items, PrintItem{Value: v})
+		stmt.Values = append(stmt.Values, v)
 	}
 
 	return stmt
@@ -852,26 +924,44 @@ func (p *Parser) parsePrintStatement() *PrintStatement {
 func (p *Parser) parseInputStatement() *InputStatement {
 	stmt := &InputStatement{Token: p.curToken}
 
-	p.nextToken()
+	if p.peekTokenIs(lexer.TOKEN_HASH) {
+		// INPUT #n, a, b  reads values from an open file.
+		stmt.File = p.parseFileNumber()
+	} else {
+		// `INPUT; "prompt"; x` -- the leading semicolon (stay on this line)
+		// is accepted and makes no difference here.
+		if p.peekTokenIs(lexer.TOKEN_SEMICOLON) {
+			p.nextToken()
+		}
+		if p.peekTokenIs(lexer.TOKEN_STRING) {
+			p.nextToken()
+			stmt.Prompt = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
+			if !p.peekTokenIs(lexer.TOKEN_SEMICOLON) && !p.peekTokenIs(lexer.TOKEN_COMMA) {
+				p.errorAt(p.peekToken, "expected ; or , after the INPUT prompt",
+					"use: INPUT \"Your name\"; name")
+				return nil
+			}
+			p.nextToken()
+		}
+	}
 
-	// Check for optional prompt
-	if p.curTokenIs(lexer.TOKEN_STRING) {
-		stmt.Prompt = &StringLiteral{Token: p.curToken, Value: p.curToken.Literal}
-		if !p.expectPeek(lexer.TOKEN_SEMICOLON) && !p.expectPeek(lexer.TOKEN_COMMA) {
+	for {
+		p.nextToken()
+		target := p.parseExpression(LESSGREATER)
+		if target == nil {
+			p.errorAt(p.curToken, "INPUT needs a variable to read into",
+				"use: INPUT name   or   INPUT \"Prompt\"; a, b")
 			return nil
+		}
+		stmt.Targets = append(stmt.Targets, target)
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+			break
 		}
 		p.nextToken()
 	}
-
-	if !p.curTokenIs(lexer.TOKEN_IDENT) {
-		msg := p.formatError(p.curToken.Line, p.curToken.Column,
-			"expected identifier in INPUT statement",
-			"INPUT requires a variable to store the user's input")
-		p.errors = append(p.errors, msg)
-		return nil
+	if id, ok := stmt.Targets[0].(*Identifier); ok {
+		stmt.Variable = id
 	}
-
-	stmt.Variable = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
 	return stmt
 }
@@ -882,33 +972,36 @@ func (p *Parser) parseIfStatement() *IfStatement {
 	p.nextToken()
 	stmt.Condition = p.parseExpression(LOWEST)
 
+	// The oldest form of all: IF x > 5 GOTO 100
+	if p.peekTokenIs(lexer.TOKEN_GOTO) {
+		p.nextToken()
+		jump := p.parseGotoStatement()
+		if jump == nil {
+			return nil
+		}
+		stmt.Consequence = &BlockStatement{Token: p.curToken, Statements: []Statement{jump}}
+		return stmt
+	}
+
 	if !p.expectPeek(lexer.TOKEN_THEN) {
 		return nil
 	}
 
-	// Check for single-line IF: IF cond THEN statement [ELSE statement]
-	// If peek is not NEWLINE and not a block-starting keyword, it's a single-line IF
+	// `IF x THEN ' why` is still a block IF: the comment is not a statement.
+	if p.peekTokenIs(lexer.TOKEN_COMMENT) {
+		p.nextToken()
+	}
+
+	// Single-line IF: IF cond THEN statements [ELSE statements]
+	// Several statements may share the branch, separated by colons, and a
+	// bare line number means GOTO that line.
 	if !p.peekTokenIs(lexer.TOKEN_NEWLINE) && !p.peekTokenIs(lexer.TOKEN_EOF) {
 		p.nextToken()
-		// Parse single THEN-statement
-		singleStmt := p.parseStatement()
-		if singleStmt != nil {
-			stmt.Consequence = &BlockStatement{
-				Token:      p.curToken,
-				Statements: []Statement{singleStmt},
-			}
-		}
-		// Optional ELSE clause on the same line: IF .. THEN x ELSE y
+		stmt.Consequence = p.parseInlineBranch()
 		if p.peekTokenIs(lexer.TOKEN_ELSE) {
 			p.nextToken() // consume ELSE
-			p.nextToken() // step onto the alternative statement's first token
-			altStmt := p.parseStatement()
-			if altStmt != nil {
-				stmt.Alternative = &BlockStatement{
-					Token:      p.curToken,
-					Statements: []Statement{altStmt},
-				}
-			}
+			p.nextToken() // step onto the alternative's first token
+			stmt.Alternative = p.parseInlineBranch()
 		}
 		return stmt
 	}
@@ -938,12 +1031,44 @@ func (p *Parser) parseIfStatement() *IfStatement {
 	return stmt
 }
 
-func (p *Parser) parseForStatement() *ForStatement {
-	stmt := &ForStatement{Token: p.curToken}
+// parseInlineBranch parses one branch of a single-line IF: one or more
+// statements separated by colons, ending at ELSE or the end of the line.
+// The current token is the first token of the branch.
+func (p *Parser) parseInlineBranch() *BlockStatement {
+	block := &BlockStatement{Token: p.curToken}
+	for {
+		if p.curTokenIs(lexer.TOKEN_INT) {
+			// IF x THEN 100  means  IF x THEN GOTO 100
+			block.Statements = append(block.Statements, &GotoStatement{Token: p.curToken, Label: p.curToken.Literal})
+		} else {
+			block.Statements = appendStatement(block.Statements, p.parseStatement())
+		}
+		if !p.peekTokenIs(lexer.TOKEN_COLON) {
+			break
+		}
+		p.nextToken() // the colon
+		if isStmtEnd(p.peekToken.Type) {
+			break
+		}
+		p.nextToken()
+	}
+	return block
+}
+
+func (p *Parser) parseForStatement() Statement {
+	tok := p.curToken
 
 	if !p.expectPeekIdentLike() {
 		return nil
 	}
+
+	// FOR EACH item IN list. EACH is not reserved, so a loop counter that
+	// happens to be called `each` (FOR each = 1 TO 5) still works.
+	if p.curIsWord("EACH") && !p.peekTokenIs(lexer.TOKEN_ASSIGN) {
+		return p.parseForEach(tok)
+	}
+
+	stmt := &ForStatement{Token: tok}
 
 	stmt.Variable = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
@@ -1028,7 +1153,18 @@ func (p *Parser) parseDoLoopStatement() *DoLoopStatement {
 	return stmt
 }
 
-func (p *Parser) parseSelectStatement() *SelectStatement {
+func (p *Parser) parseSelectStatement() Statement {
+	// Three statements start with SELECT:
+	//   SELECT CASE x     choose by value
+	//   SELECT TYPE v     choose by what is inside an ANY value
+	//   SELECT            wait on several channels
+	if p.peekTokenIs(lexer.TOKEN_TYPE) {
+		return p.parseTypeSwitch()
+	}
+	if p.peekTokenIs(lexer.TOKEN_NEWLINE) || p.peekTokenIs(lexer.TOKEN_COMMENT) {
+		return p.parseChanSelect()
+	}
+
 	stmt := &SelectStatement{Token: p.curToken}
 
 	if !p.expectPeek(lexer.TOKEN_CASE) {
@@ -1050,14 +1186,17 @@ func (p *Parser) parseSelectStatement() *SelectStatement {
 			stmt.Default = p.parseBlockStatement(lexer.TOKEN_END, lexer.TOKEN_CASE)
 		} else {
 			caseClause := &CaseClause{Token: p.curToken}
-			p.nextToken()
 
-			// Parse case values
-			caseClause.Values = append(caseClause.Values, p.parseExpression(LOWEST))
-			for p.peekTokenIs(lexer.TOKEN_COMMA) {
+			// Each entry is a value, a range (1 TO 5) or a comparison (IS > 5).
+			for {
 				p.nextToken()
+				if !p.parseCaseValue(caseClause) {
+					return nil
+				}
+				if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+					break
+				}
 				p.nextToken()
-				caseClause.Values = append(caseClause.Values, p.parseExpression(LOWEST))
 			}
 
 			p.nextToken()
@@ -1067,7 +1206,7 @@ func (p *Parser) parseSelectStatement() *SelectStatement {
 	}
 
 	// Expect END SELECT
-	if p.curTokenIs(lexer.TOKEN_END) {
+	if p.curTokenIs(lexer.TOKEN_END) && !p.abortBlock {
 		p.nextToken() // skip SELECT after END
 	}
 
@@ -1083,17 +1222,40 @@ func (p *Parser) parseTypeStatement() *TypeStatement {
 
 	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
+	// Generic: TYPE Stack(OF T) ... END TYPE
+	if p.peekTokenIs(lexer.TOKEN_LPAREN) {
+		p.nextToken()
+		if !p.peekTokenIs(lexer.TOKEN_OF) {
+			p.errorAt(p.peekToken, "expected OF after the bracket", "a generic type is written TYPE Name(OF T)")
+			return nil
+		}
+		stmt.TypeParams = p.parseTypeParams()
+		if stmt.TypeParams == nil {
+			return nil
+		}
+	}
+
+	// A new name for an existing type, all on one line:
+	//     TYPE Celsius AS DOUBLE
+	if p.peekTokenIs(lexer.TOKEN_AS) {
+		p.nextToken()
+		p.nextToken()
+		stmt.Underlying = p.parseTypeSpec()
+		if stmt.Underlying == nil {
+			return nil
+		}
+		return stmt
+	}
+
 	// Check for IMPLEMENTS clause
 	if p.peekTokenIs(lexer.TOKEN_IMPLEMENTS) {
 		p.nextToken() // consume IMPLEMENTS
 		p.nextToken() // move to interface name
 
 		// Parse interface name (could be package.Interface like tea.Model)
-		interfaceName := p.curToken.Literal
-		if p.peekTokenIs(lexer.TOKEN_DOT) {
-			p.nextToken() // consume dot
-			p.nextToken() // consume interface name
-			interfaceName += "." + p.curToken.Literal
+		interfaceName, ok := p.parseQualifiedName()
+		if !ok {
+			return nil
 		}
 		stmt.Implements = interfaceName
 	}
@@ -1117,33 +1279,33 @@ func (p *Parser) parseTypeStatement() *TypeStatement {
 			p.nextToken() // move to type name
 
 			// Parse type name (could be package.Type like walk.TableModelBase)
-			typeName := p.curToken.Literal
-			if p.peekTokenIs(lexer.TOKEN_DOT) {
-				p.nextToken() // consume dot
-				p.nextToken() // consume type name
-				typeName += "." + p.curToken.Literal
+			typeName, ok := p.parseQualifiedName()
+			if !ok {
+				return nil
 			}
 			embed.TypeName = typeName
 			stmt.Embedded = append(stmt.Embedded, embed)
 		}
 
-		// Expect DIM statements for fields
+		// Fields. The DIM is optional -- classic BASIC wrote `Name AS STRING`
+		// with nothing in front -- and several names can share a type.
 		if p.curTokenIs(lexer.TOKEN_DIM) {
-			field := &FieldDeclaration{Token: p.curToken}
-
 			if !p.expectPeekIdentLike() {
 				return nil
 			}
-
-			field.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
-
-			if !p.expectPeek(lexer.TOKEN_AS) {
+			if !p.parseTypeFields(stmt) {
 				return nil
 			}
-
-			p.nextToken()
-			field.Type = p.parseTypeSpec()
-			stmt.Fields = append(stmt.Fields, field)
+		} else if p.isIdentLike(p.curToken.Type) && (p.peekTokenIs(lexer.TOKEN_AS) || p.peekTokenIs(lexer.TOKEN_COMMA)) {
+			if !p.parseTypeFields(stmt) {
+				return nil
+			}
+		} else if p.isIdentLike(p.curToken.Type) && suffixType(p.curToken) != nil {
+			stmt.Fields = append(stmt.Fields, &FieldDeclaration{
+				Token: p.curToken,
+				Name:  &Identifier{Token: p.curToken, Value: p.curToken.Literal},
+				Type:  suffixType(p.curToken),
+			})
 		}
 
 		p.nextToken()
@@ -1151,6 +1313,53 @@ func (p *Parser) parseTypeStatement() *TypeStatement {
 	}
 
 	return stmt
+}
+
+// parseTypeFields parses the fields on one line of a TYPE block. The current
+// token is the first field name.
+//
+//	Name AS STRING
+//	X, Y AS DOUBLE
+//	Email AS STRING `json:"email"`
+func (p *Parser) parseTypeFields(stmt *TypeStatement) bool {
+	for {
+		names := []lexer.Token{p.curToken}
+		for p.peekTokenIs(lexer.TOKEN_COMMA) {
+			p.nextToken()
+			if !p.expectPeekIdentLike() {
+				return false
+			}
+			names = append(names, p.curToken)
+		}
+		if !p.expectPeek(lexer.TOKEN_AS) {
+			return false
+		}
+		p.nextToken()
+		fieldType := p.parseTypeSpec()
+		if fieldType == nil {
+			return false
+		}
+		tag := ""
+		if p.peekTokenIs(lexer.TOKEN_RAW_STRING) {
+			p.nextToken()
+			tag = p.curToken.Literal
+		}
+		for _, n := range names {
+			stmt.Fields = append(stmt.Fields, &FieldDeclaration{
+				Token: n,
+				Name:  &Identifier{Token: n, Value: n.Literal},
+				Type:  fieldType,
+				Tag:   tag,
+			})
+		}
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+			return true
+		}
+		p.nextToken()
+		if !p.expectPeekIdentLike() {
+			return false
+		}
+	}
 }
 
 func (p *Parser) parseSubStatement() Statement {
@@ -1171,6 +1380,14 @@ func (p *Parser) parseSubStatement() Statement {
 
 	if !p.expectPeek(lexer.TOKEN_LPAREN) {
 		return nil
+	}
+
+	// Generic: SUB Show(OF T)(x AS T)
+	if p.peekTokenIs(lexer.TOKEN_OF) {
+		stmt.TypeParams = p.parseTypeParams()
+		if stmt.TypeParams == nil || !p.expectPeek(lexer.TOKEN_LPAREN) {
+			return nil
+		}
 	}
 
 	stmt.Params = p.parseParameters()
@@ -1259,30 +1476,30 @@ func (p *Parser) parseFunctionStatement() Statement {
 		return nil
 	}
 
+	// Generic: FUNCTION Largest(OF T AS cmp.Ordered)(a AS T, b AS T) AS T
+	if p.peekTokenIs(lexer.TOKEN_OF) {
+		stmt.TypeParams = p.parseTypeParams()
+		if stmt.TypeParams == nil || !p.expectPeek(lexer.TOKEN_LPAREN) {
+			return nil
+		}
+	}
+
 	stmt.Params = p.parseParameters()
 
 	if !p.expectPeek(lexer.TOKEN_RPAREN) {
 		return nil
 	}
 
-	if !p.expectPeek(lexer.TOKEN_AS) {
-		return nil
-	}
-
-	p.nextToken()
-
-	// Check for multiple return types
-	if p.curTokenIs(lexer.TOKEN_LPAREN) {
+	// The return type. A name with a classic suffix carries its own:
+	// FUNCTION Greeting$(who$) returns a STRING.
+	if p.peekTokenIs(lexer.TOKEN_AS) {
 		p.nextToken()
-		for !p.curTokenIs(lexer.TOKEN_RPAREN) {
-			stmt.ReturnTypes = append(stmt.ReturnTypes, p.parseTypeSpec())
-			if p.peekTokenIs(lexer.TOKEN_COMMA) {
-				p.nextToken()
-			}
-			p.nextToken()
-		}
-	} else {
-		stmt.ReturnTypes = append(stmt.ReturnTypes, p.parseTypeSpec())
+		p.nextToken()
+		stmt.ReturnTypes = p.parseReturnTypeList()
+	} else if st := suffixType(stmt.Name.Token); st != nil {
+		stmt.ReturnTypes = []*TypeSpec{st}
+	} else if !p.expectPeek(lexer.TOKEN_AS) {
+		return nil
 	}
 
 	p.nextToken()
@@ -1394,12 +1611,30 @@ func (p *Parser) parseParameters() []*Parameter {
 
 		param.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
-		if !p.expectPeek(lexer.TOKEN_AS) {
+		if p.peekTokenIs(lexer.TOKEN_AS) {
+			p.nextToken()
+			p.nextToken()
+			param.Type = p.parseTypeSpec()
+			if param.Type == nil {
+				return nil
+			}
+			if param.Type.Variadic {
+				param.Variadic = true
+			}
+		} else if st := suffixType(param.Name.Token); st != nil {
+			// A classic suffix says the type: name$, count%
+			param.Type = st
+		} else if !p.expectPeek(lexer.TOKEN_AS) {
 			return nil
 		}
 
-		p.nextToken()
-		param.Type = p.parseTypeSpec()
+		// BYREF / BYVAL may also follow the type: x AS INTEGER BYREF
+		if p.peekTokenIs(lexer.TOKEN_BYREF) {
+			p.nextToken()
+			param.ByRef = true
+		} else if p.peekTokenIs(lexer.TOKEN_BYVAL) {
+			p.nextToken()
+		}
 		params = append(params, param)
 
 		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
@@ -1415,15 +1650,13 @@ func (p *Parser) parseParameters() []*Parameter {
 func (p *Parser) parseReturnStatement() *ReturnStatement {
 	stmt := &ReturnStatement{Token: p.curToken}
 
-	p.nextToken()
-
-	// A bare RETURN ends the statement. A trailing comment ends it too --
-	// `RETURN   ' why` is a bare return, not a return of something called
-	// "' why" -- so COMMENT has to count as end-of-statement here alongside
-	// NEWLINE and EOF.
-	if p.curTokenIs(lexer.TOKEN_NEWLINE) || p.curTokenIs(lexer.TOKEN_EOF) || p.curTokenIs(lexer.TOKEN_COMMENT) {
+	// A bare RETURN ends the statement. So does anything that ends a
+	// statement after it: a trailing comment (`RETURN   ' why`), a colon, or
+	// the ELSE of a single-line IF.
+	if isStmtEnd(p.peekToken.Type) {
 		return stmt
 	}
+	p.nextToken()
 
 	stmt.Values = append(stmt.Values, p.parseExpression(LOWEST))
 
@@ -1439,8 +1672,15 @@ func (p *Parser) parseReturnStatement() *ReturnStatement {
 func (p *Parser) parseExitStatement() *ExitStatement {
 	stmt := &ExitStatement{Token: p.curToken}
 
-	p.nextToken()
-	stmt.ExitType = strings.ToUpper(p.curToken.Literal)
+	switch p.peekToken.Type {
+	case lexer.TOKEN_FOR, lexer.TOKEN_WHILE, lexer.TOKEN_DO, lexer.TOKEN_SUB, lexer.TOKEN_FUNCTION:
+		p.nextToken()
+		stmt.ExitType = strings.ToUpper(p.curToken.Literal)
+	default:
+		p.errorAt(p.peekToken, "EXIT must say what to leave",
+			"use EXIT FOR, EXIT WHILE, EXIT DO, EXIT SUB or EXIT FUNCTION")
+		return nil
+	}
 
 	return stmt
 }
@@ -1463,11 +1703,12 @@ func (p *Parser) parseContinueStatement() *ContinueStatement {
 func (p *Parser) parseGotoStatement() *GotoStatement {
 	stmt := &GotoStatement{Token: p.curToken}
 
-	if !p.expectPeek(lexer.TOKEN_IDENT) {
+	p.nextToken()
+	name, ok := p.parseLabelName()
+	if !ok {
 		return nil
 	}
-
-	stmt.Label = p.curToken.Literal
+	stmt.Label = name
 
 	return stmt
 }
@@ -1522,7 +1763,7 @@ func (p *Parser) parseOnErrStatement() *OnErrStatement {
 			stmt.Action = OnErrClear
 			return stmt
 		}
-		if !p.curTokenIs(lexer.TOKEN_IDENT) {
+		if !p.curTokenIs(lexer.TOKEN_IDENT) && !p.curTokenIs(lexer.TOKEN_INT) {
 			p.errors = append(p.errors, p.formatError(p.curToken.Line, p.curToken.Column,
 				"ONERR GOTO requires a label name (or 0 to clear)",
 				"use: ONERR GOTO MyLabel  or  ONERR GOTO 0"))
@@ -1553,9 +1794,11 @@ func (p *Parser) parseOnErrStatement() *OnErrStatement {
 }
 
 // parseFunctionLiteral parses an anonymous function expression:
-//   FUNCTION(params) AS Type ... END FUNCTION
-//   FUNCTION(params) AS (T1, T2) ... END FUNCTION
-//   SUB(params) ... END SUB
+//
+//	FUNCTION(params) AS Type ... END FUNCTION
+//	FUNCTION(params) AS (T1, T2) ... END FUNCTION
+//	SUB(params) ... END SUB
+//
 // Used as an expression value: assignments, arguments, etc.
 func (p *Parser) parseFunctionLiteral() Expression {
 	tok := p.curToken
@@ -1675,6 +1918,9 @@ func (p *Parser) parseAssignmentOrExpression() Statement {
 	// Parse left-hand side at a higher precedence to avoid consuming '='
 	// This allows person.age = 31 to be parsed correctly
 	left := p.parseExpression(LESSGREATER)
+	if left == nil {
+		return nil
+	}
 
 	// Check for assignment
 	if p.peekTokenIs(lexer.TOKEN_ASSIGN) {
@@ -1683,6 +1929,15 @@ func (p *Parser) parseAssignmentOrExpression() Statement {
 		p.nextToken()
 		value := p.parseExpression(LOWEST)
 		return &AssignmentStatement{Token: tok, Left: left, Value: value}
+	}
+
+	// Compound assignment: x += 1, total *= 2, s &= "more"
+	if isCompoundAssign(p.peekToken.Type) {
+		p.nextToken()
+		tok := p.curToken
+		p.nextToken()
+		value := p.parseExpression(LOWEST)
+		return &AssignmentStatement{Token: tok, Left: left, Value: value, Operator: tok.Literal[:1]}
 	}
 
 	// If no assignment, we need to continue parsing any comparison/logical operators
@@ -1696,32 +1951,39 @@ func (p *Parser) parseAssignmentOrExpression() Statement {
 		left = infix(left)
 	}
 
-	// Check for multiple assignment: a, b = func()
+	// Check for multiple assignment: a, b = func()   or   a, b = b, a
 	if p.peekTokenIs(lexer.TOKEN_COMMA) {
 		targets := []Expression{left}
 		for p.peekTokenIs(lexer.TOKEN_COMMA) {
 			p.nextToken() // consume comma
 			p.nextToken() // move to next target
 
-			// Parse just the identifier, not a full expression
-			// to avoid consuming the = sign
-			if p.curTokenIs(lexer.TOKEN_IDENT) {
-				targets = append(targets, &Identifier{Token: p.curToken, Value: p.curToken.Literal})
-			} else {
-				msg := p.formatError(p.curToken.Line, p.curToken.Column,
-					"expected identifier in multiple assignment",
-					"use: a, b = FunctionCall()")
-				p.errors = append(p.errors, msg)
+			// Stop short of the = sign, which belongs to the assignment.
+			target := p.parseExpression(LESSGREATER)
+			if target == nil {
 				return nil
 			}
+			targets = append(targets, target)
 		}
-		if p.peekTokenIs(lexer.TOKEN_ASSIGN) {
-			p.nextToken()
-			tok := p.curToken
-			p.nextToken()
-			value := p.parseExpression(LOWEST)
+		if !p.peekTokenIs(lexer.TOKEN_ASSIGN) {
+			p.errorAt(p.peekToken, "expected = after the list of variables",
+				"use: a, b = FunctionCall()   or   a, b = b, a")
+			return nil
+		}
+		p.nextToken()
+		tok := p.curToken
+		p.nextToken()
+		value := p.parseExpression(LOWEST)
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
 			return &MultiAssignmentStatement{Token: tok, Targets: targets, Value: value}
 		}
+		values := []Expression{value}
+		for p.peekTokenIs(lexer.TOKEN_COMMA) {
+			p.nextToken()
+			p.nextToken()
+			values = append(values, p.parseExpression(LOWEST))
+		}
+		return &MultiAssignmentStatement{Token: tok, Targets: targets, Values: values}
 	}
 
 	return &ExpressionStatement{Token: p.curToken, Expression: left}
@@ -1740,15 +2002,46 @@ func (p *Parser) parseBlockStatement(endTokens ...lexer.TokenType) *BlockStateme
 	p.skipNewlines()
 
 	for !p.isEndToken(endTokens...) && !p.curTokenIs(lexer.TOKEN_EOF) {
-		stmt := p.parseStatement()
-		if stmt != nil {
-			block.Statements = append(block.Statements, stmt)
+		// END SUB / END FUNCTION closes the routine this block is in, so the
+		// block itself was never closed. Say so here, once, and leave the
+		// END for the routine -- rather than reporting a stray END SUB and
+		// then a missing one.
+		if p.curTokenIs(lexer.TOKEN_END) && (p.peekTokenIs(lexer.TOKEN_SUB) || p.peekTokenIs(lexer.TOKEN_FUNCTION)) && len(endTokens) > 0 {
+			p.errorAt(p.curToken, "expected "+blockCloser(endTokens[0])+" before END "+strings.ToUpper(p.peekToken.Literal),
+				fmt.Sprintf("the block that starts on line %d is not closed", block.Token.Line))
+			p.abortBlock = true
+			return block
+		}
+		block.Statements = appendStatement(block.Statements, p.parseStatement())
+		if p.abortBlock {
+			return block // an inner block gave up; so does this one, quietly
 		}
 		p.nextToken()
 		p.skipNewlines()
 	}
 
+	if p.curTokenIs(lexer.TOKEN_EOF) && len(endTokens) > 0 {
+		p.errorAt(block.Token, "this block is never closed: expected "+blockCloser(endTokens[0])+" before the end of the file", "")
+	}
+
 	return block
+}
+
+// blockCloser names the keyword that closes a block, for error messages.
+func blockCloser(t lexer.TokenType) string {
+	switch t {
+	case lexer.TOKEN_ENDIF:
+		return "END IF"
+	case lexer.TOKEN_NEXT:
+		return "NEXT"
+	case lexer.TOKEN_WEND:
+		return "WEND"
+	case lexer.TOKEN_LOOP:
+		return "LOOP"
+	case lexer.TOKEN_END, lexer.TOKEN_CASE:
+		return "END SELECT"
+	}
+	return t.String()
 }
 
 func (p *Parser) parseBlockStatementUntilEnd(blockType string) *BlockStatement {
@@ -1757,6 +2050,7 @@ func (p *Parser) parseBlockStatementUntilEnd(blockType string) *BlockStatement {
 
 	p.skipNewlines()
 
+	closed := false
 	for !p.curTokenIs(lexer.TOKEN_EOF) {
 		if p.curTokenIs(lexer.TOKEN_END) {
 			// Check if it's END SUB / END FUNCTION / END WITH
@@ -1764,15 +2058,22 @@ func (p *Parser) parseBlockStatementUntilEnd(blockType string) *BlockStatement {
 				p.peekTokenIs(lexer.TOKEN_FUNCTION) ||
 				p.peekTokenIs(lexer.TOKEN_WITH) {
 				p.nextToken() // consume SUB / FUNCTION / WITH
+				closed = true
 				break
 			}
 		}
-		stmt := p.parseStatement()
-		if stmt != nil {
-			block.Statements = append(block.Statements, stmt)
+		block.Statements = appendStatement(block.Statements, p.parseStatement())
+		if p.abortBlock {
+			// The END that stopped an unclosed block is ours to deal with.
+			p.abortBlock = false
+			continue
 		}
 		p.nextToken()
 		p.skipNewlines()
+	}
+
+	if !closed {
+		p.errorAt(block.Token, "missing END "+blockType+" before the end of the file", "")
 	}
 
 	return block
@@ -1780,6 +2081,14 @@ func (p *Parser) parseBlockStatementUntilEnd(blockType string) *BlockStatement {
 
 func (p *Parser) isEndToken(tokens ...lexer.TokenType) bool {
 	for _, t := range tokens {
+		// END closes a SELECT only as `END SELECT`. A bare END is the
+		// statement that stops the program, and may sit inside a CASE.
+		if t == lexer.TOKEN_END {
+			if p.curTokenIs(lexer.TOKEN_END) && p.peekTokenIs(lexer.TOKEN_SELECT) {
+				return true
+			}
+			continue
+		}
 		if p.curTokenIs(t) {
 			return true
 		}
@@ -1858,7 +2167,33 @@ func (p *Parser) parseStructLiteral(typeName *Identifier) Expression {
 			return lit
 		}
 
-		if !p.curTokenIs(lexer.TOKEN_IDENT) {
+		// Values with no field names: Names{"Ann", "Bob"}. Told apart from
+		// `field: value` by the colon that is not there.
+		if len(lit.Order) == 0 && !p.peekTokenIs(lexer.TOKEN_COLON) {
+			for {
+				value := p.parseExpression(LOWEST)
+				if value == nil {
+					return nil
+				}
+				lit.Elements = append(lit.Elements, value)
+				p.skipPeekNewlines()
+				if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+					break
+				}
+				p.nextToken() // the comma
+				p.skipPeekNewlines()
+				if p.peekTokenIs(lexer.TOKEN_RBRACE) {
+					break // trailing comma
+				}
+				p.nextToken()
+			}
+			if !p.expectPeek(lexer.TOKEN_RBRACE) {
+				return nil
+			}
+			return lit
+		}
+
+		if !p.curTokenIs(lexer.TOKEN_IDENT) && !lexer.IsKeywordToken(p.curToken.Type) {
 			msg := p.formatError(p.curToken.Line, p.curToken.Column,
 				"expected field name in struct literal",
 				"struct literals use field: value syntax")
@@ -1956,7 +2291,7 @@ func (p *Parser) parseJSONLiteral() Expression {
 
 	for !p.curTokenIs(lexer.TOKEN_RBRACE) && !p.curTokenIs(lexer.TOKEN_EOF) {
 		// Parse key
-		if !p.curTokenIs(lexer.TOKEN_STRING) && !p.curTokenIs(lexer.TOKEN_IDENT) {
+		if !p.curTokenIs(lexer.TOKEN_STRING) && !p.curTokenIs(lexer.TOKEN_IDENT) && !lexer.IsKeywordToken(p.curToken.Type) {
 			msg := p.formatError(p.curToken.Line, p.curToken.Column,
 				"expected string key in JSON object",
 				"JSON keys should be strings like \"name\" or identifiers")
@@ -1988,26 +2323,41 @@ func (p *Parser) parseJSONLiteral() Expression {
 func (p *Parser) parseArrayLiteral() Expression {
 	startToken := p.curToken
 
-	// Check for slice literal: []Type{...}
+	// Check for slice literal: []Type{...}, or a conversion: []BYTE(text)
 	if p.peekTokenIs(lexer.TOKEN_RBRACKET) {
 		p.nextToken() // consume ]
 
-		// Check for type name (identifier or type keyword) followed by { or .
-		if p.peekIsTypeName() {
-			p.nextToken() // move to type name
-			typeName := p.curToken.Literal
-
-			// Handle dotted type names like declarative.Widget
-			for p.peekTokenIs(lexer.TOKEN_DOT) {
-				p.nextToken() // consume dot
-				if !p.expectPeek(lexer.TOKEN_IDENT) {
-					return nil
-				}
-				typeName += "." + p.curToken.Literal
+		if p.peekStartsType() {
+			p.nextToken() // move to the element type
+			first := p.curToken
+			elem := p.parseTypeSpec()
+			if elem == nil {
+				return nil
+			}
+			// The element type as written, for the simple one-name case.
+			typeName := first.Literal
+			if strings.Contains(elem.Name, ".") {
+				typeName = elem.Name
 			}
 
 			if p.peekTokenIs(lexer.TOKEN_LBRACE) {
-				return p.parseSliceLiteral(startToken, typeName)
+				lit := p.parseSliceLiteral(startToken, typeName)
+				if sl, ok := lit.(*SliceLiteral); ok && sl != nil {
+					if elem.IsPointer || elem.IsArray || elem.IsMap || elem.IsChannel || elem.IsFunc || len(elem.TypeArgs) > 0 {
+						sl.ElemSpec = elem
+					}
+				}
+				return lit
+			}
+			if p.peekTokenIs(lexer.TOKEN_LPAREN) {
+				p.nextToken()
+				p.nextToken()
+				value := p.parseExpression(LOWEST)
+				if !p.expectPeek(lexer.TOKEN_RPAREN) {
+					return nil
+				}
+				slice := &TypeSpec{Token: startToken, IsArray: true, ElementType: elem, Name: "[]" + elem.Name}
+				return &ConvertExpression{Token: startToken, Type: slice, Value: value}
 			}
 		}
 		// Not a slice literal, this is an error
@@ -2022,6 +2372,15 @@ func (p *Parser) parseArrayLiteral() Expression {
 	lit := &ArrayLiteral{Token: startToken}
 	lit.Elements = p.parseExpressionList(lexer.TOKEN_RBRACKET)
 	return lit
+}
+
+// peekStartsType reports whether the next token could begin a type.
+func (p *Parser) peekStartsType() bool {
+	switch p.peekToken.Type {
+	case lexer.TOKEN_IDENT, lexer.TOKEN_LBRACKET, lexer.TOKEN_FUNCTION, lexer.TOKEN_SUB:
+		return true
+	}
+	return lexer.IsKeywordToken(p.peekToken.Type)
 }
 
 // peekIsTypeName checks if the peek token is a valid type name (identifier or type keyword)
@@ -2133,8 +2492,19 @@ func (p *Parser) parsePrefixExpression() Expression {
 		Operator: p.curToken.Literal,
 	}
 
+	// How tightly the operator holds on to what follows, as BASIC has it:
+	//   NOT a = b   is  NOT (a = b)    -- NOT is looser than comparisons
+	//   -a ^ 2      is  -(a ^ 2)       -- negation is looser than a power
+	precedence := PREFIX
+	switch p.curToken.Type {
+	case lexer.TOKEN_NOT:
+		precedence = NOT_PREC
+	case lexer.TOKEN_MINUS:
+		precedence = PRODUCT
+	}
+
 	p.nextToken()
-	expression.Right = p.parseExpression(PREFIX)
+	expression.Right = p.parseExpression(precedence)
 
 	return expression
 }
@@ -2258,6 +2628,13 @@ func (p *Parser) parseIndexExpression(left Expression) Expression {
 				exp.End = p.parseExpression(LOWEST)
 			}
 		}
+
+		// grid[row, col] is grid[row][col]
+		for !exp.IsSlice && p.peekTokenIs(lexer.TOKEN_COMMA) {
+			p.nextToken()
+			p.nextToken()
+			exp = &IndexExpression{Token: exp.Token, Left: exp, Index: p.parseExpression(LOWEST)}
+		}
 	}
 
 	if !p.expectPeek(lexer.TOKEN_RBRACKET) {
@@ -2329,14 +2706,7 @@ func (p *Parser) parseTypeAssertion(value Expression, dotToken lexer.Token) Expr
 // declaration positions: TOKEN_IDENT itself plus the reserved words we
 // contextually allow as variable / parameter / field / type / sub names.
 func (p *Parser) isIdentLike(t lexer.TokenType) bool {
-	switch t {
-	case lexer.TOKEN_IDENT,
-		lexer.TOKEN_STEP, lexer.TOKEN_BYTES,
-		lexer.TOKEN_STRING_TYPE, lexer.TOKEN_TYPE,
-		lexer.TOKEN_CONTINUE:
-		return true
-	}
-	return false
+	return t == lexer.TOKEN_IDENT || softKeywords[t]
 }
 
 // expectPeekIdentLike is like expectPeek(TOKEN_IDENT) but also accepts

@@ -1,0 +1,110 @@
+IMPORT "sort"
+IMPORT "strings"
+IMPORT "cmp"
+IMPORT "encoding/json"
+INTERFACE Shape
+    FUNCTION Area() AS DOUBLE
+    FUNCTION String() AS STRING
+END INTERFACE
+TYPE Base
+    ID AS INTEGER
+END TYPE
+SUB (b AS POINTER TO Base) SetID(n AS INTEGER)
+    b.ID = n
+END SUB
+TYPE Rect
+    EMBED Base
+    W, H AS DOUBLE
+    Label AS STRING `json:"label,omitempty"`
+    OnHit AS FUNCTION(INTEGER) AS STRING `json:"-"`
+END TYPE
+FUNCTION (r AS Rect) Area() AS DOUBLE
+    RETURN r.W * r.H
+END FUNCTION
+FUNCTION (r AS Rect) String() AS STRING
+    RETURN "rect " & r.W & "x" & r.H
+END FUNCTION
+ENUM Color
+    Red
+    Green = 5
+    Blue
+END ENUM
+FUNCTION Largest(OF T AS cmp.Ordered)(xs AS ...T) AS T
+    DIM best AS T = xs[0]
+    FOR EACH x IN xs
+        IF x > best THEN best = x
+    NEXT
+    RETURN best
+END FUNCTION
+FUNCTION Describe(v AS ANY) AS STRING
+    SELECT TYPE v
+        CASE INTEGER
+            RETURN "int " & v + 1
+        CASE STRING, BYTES
+            RETURN "texty"
+        CASE Shape
+            RETURN "shape " & v.Area()
+        CASE NIL
+            RETURN "nothing"
+        CASE ELSE
+            RETURN "other"
+    END SELECT
+END FUNCTION
+SUB Main()
+    DIM r AS Rect = Rect{W: 2, H: 3, Label: "box"}
+    r.SetID(7)
+    r.OnHit = FUNCTION(n AS INTEGER) AS STRING
+        RETURN "hit " & n
+    END FUNCTION
+    DIM s AS Shape = r
+    PRINT s.Area(); " "; s.String(); " "; r.ID; " "; r.OnHit(3)
+    PRINT Largest(3, 9, 4); " "; Largest("b", "a"); " "; Blue; " "; Describe(1); Describe("x"); Describe(r); Describe(NIL); Describe(1.5)
+    DIM m AS MAP OF STRING TO INTEGER
+    m["one"] = 1 : m["two"] = 2
+    DIM keys AS []STRING
+    FOR EACH k IN m
+        APPEND(keys, k)
+    NEXT
+    sort.Strings(keys)
+    PRINT strings.Join(keys, ",")
+    DIM v AS INTEGER, ok AS BOOLEAN
+    v, ok = m["two"] : PRINT v; ok
+    v, ok = m["zip"] : PRINT v; ok
+    DIM a AS INTEGER = 1, b AS INTEGER = 2
+    a, b = b, a
+    SWAP a, b
+    a += 10 : b *= 3
+    PRINT a; " "; b
+    DIM data AS BYTES, err AS ERROR
+    data, err = json.Marshal(r)
+    PRINT STRING(data)[0:12]; " "; err = NIL
+    DIM bs AS BYTES = []BYTE("hé")
+    DIM rs AS []RUNE = []RUNE("hé")
+    PRINT Len(bs); Len(rs); " "; UINT8(300 - 44); " "; DOUBLE(a) / 4
+    DIM fixed AS [3]INTEGER
+    fixed[2] = 5
+    DIM pts AS []POINTER TO Base = []POINTER TO Base{@Base{ID: 1}, @Base{ID: 2}}
+    PRINT fixed[2] + pts[1].ID
+    FOR EACH i, ch IN "ab"
+        PRINT i; ch;
+    NEXT
+    PRINT
+    DIM ch AS CHAN OF INTEGER = MAKE_CHAN(INTEGER, 2)
+    DIM done AS CHAN OF BOOLEAN = MAKE_CHAN(BOOLEAN)
+    SPAWN SUB()
+        FOR EACH n IN ch
+            PRINT "got"; n
+        NEXT
+        SEND TRUE TO done
+    END SUB()
+    FOR i = 1 TO 2
+        SELECT
+            CASE SEND i TO ch
+            CASE RECEIVE finished FROM done
+                PRINT finished
+        END SELECT
+    NEXT
+    CLOSE(ch)
+    RECEIVE ok FROM done
+    PRINT ok
+END SUB

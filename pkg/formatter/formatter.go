@@ -29,6 +29,7 @@ const (
 	bkDo     byte = 'd'
 	bkSelect byte = 'S'
 	bkCase   byte = 'c'
+	bkDecl   byte = 'D' // INTERFACE ... END INTERFACE, ENUM ... END ENUM
 )
 
 func formatTokens(tokens []lexer.Token) string {
@@ -158,12 +159,28 @@ func formatTokens(tokens []lexer.Token) string {
 		haveOutput = true
 
 		// Apply post-line opener pushes.
+		inDecl := len(stack) > 0 && stack[len(stack)-1] == bkDecl
 		switch lead.Type {
+		case lexer.TOKEN_IDENT:
+			// INTERFACE Name / ENUM Name open a block. Neither word is
+			// reserved, so check that a name follows.
+			word := strings.ToUpper(lead.Literal)
+			if (word == "INTERFACE" || word == "ENUM") && len(sigTokens(line)) == 2 &&
+				leadIdx+1 < len(line) && isNameToken(line[leadIdx+1].Type) {
+				stack = append(stack, bkDecl)
+			}
 		case lexer.TOKEN_SUB, lexer.TOKEN_FUNCTION:
-			stack = append(stack, bkSub)
+			// Inside an INTERFACE these lines are signatures, not bodies.
+			if !inDecl {
+				stack = append(stack, bkSub)
+			}
 		case lexer.TOKEN_TYPE:
-			// Only treat as opener if followed by an identifier (TYPE Foo)
-			if leadIdx+1 < len(line) && line[leadIdx+1].Type == lexer.TOKEN_IDENT {
+			// Only treat as opener if followed by a name (TYPE Foo) -- and
+			// not the one-line form, TYPE Celsius AS DOUBLE, which has no
+			// END TYPE.
+			sig := sigTokens(line)
+			oneLine := len(sig) > 2 && sig[2].Type == lexer.TOKEN_AS
+			if leadIdx+1 < len(line) && isNameToken(line[leadIdx+1].Type) && !oneLine {
 				stack = append(stack, bkType)
 			}
 		case lexer.TOKEN_IF:
@@ -181,9 +198,59 @@ func formatTokens(tokens []lexer.Token) string {
 		case lexer.TOKEN_CASE:
 			stack = append(stack, bkCase)
 		}
+
+		// A lambda opened part-way along the line -- `sort.Slice(xs,
+		// FUNCTION(i AS INTEGER, j AS INTEGER) AS BOOLEAN` -- has a body
+		// that runs to its own END FUNCTION, and is indented like one.
+		for n := lambdaOpeners(line, leadIdx); n > 0; n-- {
+			stack = append(stack, bkSub)
+		}
 	}
 
 	return out.String()
+}
+
+// sigTokens returns a line's tokens without its comments.
+func sigTokens(line []lexer.Token) []lexer.Token {
+	var sig []lexer.Token
+	for _, t := range line {
+		if t.Type != lexer.TOKEN_COMMENT {
+			sig = append(sig, t)
+		}
+	}
+	return sig
+}
+
+func isNameToken(t lexer.TokenType) bool {
+	return t == lexer.TOKEN_IDENT || lexer.SoftKeywords[t]
+}
+
+// lambdaOpeners counts the anonymous FUNCTION( / SUB( literals a line opens
+// and does not close. A FUNCTION( after AS is a function *type*, not a
+// literal, and the line's own first token is handled by the caller.
+func lambdaOpeners(line []lexer.Token, leadIdx int) int {
+	sig := sigTokens(line)
+	open := 0
+	for i, t := range sig {
+		if t.Type != lexer.TOKEN_FUNCTION && t.Type != lexer.TOKEN_SUB {
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		prev := sig[i-1].Type
+		switch {
+		case prev == lexer.TOKEN_END:
+			if open > 0 {
+				open--
+			}
+		case prev == lexer.TOKEN_AS || prev == lexer.TOKEN_OF || prev == lexer.TOKEN_TO ||
+			prev == lexer.TOKEN_DECLARE || prev == lexer.TOKEN_EXIT || prev == lexer.TOKEN_RBRACKET:
+		case i+1 < len(sig) && sig[i+1].Type == lexer.TOKEN_LPAREN:
+			open++
+		}
+	}
+	return open
 }
 
 func secondSig(line []lexer.Token, after int) lexer.TokenType {
@@ -253,17 +320,69 @@ func renderTokens(line []lexer.Token) string {
 	havePrev := false
 	havePrev2 := false
 	prevAfterDot := false // true if `prev` is the token immediately following a `.`
+	prevIsName := false   // true if `prev` is a reserved word standing in as a name
+	// Square brackets do two jobs: xs[i] indexes, and []T / [4]T is a type.
+	// A type bracket hugs the type that follows it ([]INTEGER, [][]STRING).
+	var typeBrackets []bool // one entry per open [
+	prevClosedType := false // true if `prev` is the ] of a type bracket
+	// A line that declares a SUB or FUNCTION (or a method signature inside
+	// an INTERFACE) names it right before its parameter list.
+	declLine := false
 	for _, t := range line {
+		if t.Type != lexer.TOKEN_COMMENT {
+			declLine = t.Type == lexer.TOKEN_SUB || t.Type == lexer.TOKEN_FUNCTION
+			break
+		}
+	}
+	for idx, t := range line {
 		if t.Type == lexer.TOKEN_COMMENT {
 			if havePrev {
-				sb.WriteString("  ' ")
+				sb.WriteString("  '")
 			} else {
-				sb.WriteString("' ")
+				sb.WriteString("'")
 			}
-			sb.WriteString(t.Literal)
+			// An empty comment (a spacer line in a comment block) is just
+			// the apostrophe, with no space trailing after it.
+			if t.Literal != "" {
+				sb.WriteString(" " + t.Literal)
+			}
 			continue
 		}
-		sep := separator(prev, t, havePrev, prevAfterDot)
+		var next lexer.Token
+		for _, n := range line[idx+1:] {
+			if n.Type != lexer.TOKEN_COMMENT {
+				next = n
+				break
+			}
+		}
+		sep := separator(prev, t, havePrev, prevAfterDot || prevIsName)
+		if prevClosedType {
+			sep = "" // []INTEGER, [4]BYTE, [][]STRING
+		}
+		// A literal's brace hugs its type: Point{X: 1}, []INTEGER{1, 2}.
+		if t.Type == lexer.TOKEN_LBRACE && havePrev && (prev.Type == lexer.TOKEN_IDENT || isTypeWord(prev.Type) || prevIsName) {
+			sep = ""
+		}
+		closedType := false
+		switch t.Type {
+		case lexer.TOKEN_LBRACKET:
+			// After a name, a ) or an index's ], this bracket indexes;
+			// anywhere else it starts a type.
+			indexes := havePrev && !prevClosedType && (prev.Type == lexer.TOKEN_IDENT || prev.Type == lexer.TOKEN_RPAREN ||
+				prev.Type == lexer.TOKEN_RBRACKET || prev.Type == lexer.TOKEN_STRING || prevAfterDot || prevIsName)
+			typeBrackets = append(typeBrackets, !indexes)
+		case lexer.TOKEN_RBRACKET:
+			if n := len(typeBrackets); n > 0 {
+				closedType = typeBrackets[n-1]
+				typeBrackets = typeBrackets[:n-1]
+			}
+		}
+		// `FUNCTION(` hugs its bracket when it is a function type or an
+		// anonymous function. Only the receiver of a method declaration --
+		// SUB (r AS Rect) Name() -- stands apart, and that SUB starts a line.
+		if t.Type == lexer.TOKEN_LPAREN && (prev.Type == lexer.TOKEN_FUNCTION || prev.Type == lexer.TOKEN_SUB) && havePrev2 {
+			sep = ""
+		}
 		// Suppress the space after a unary minus: when the previous emitted
 		// token is MINUS and what came before MINUS is an operator-like
 		// context (`=`, `(`, `,`, return, etc.), the MINUS is unary and
@@ -277,7 +396,11 @@ func renderTokens(line []lexer.Token) string {
 		// TOKEN_BYTES/TOKEN_TYPE. Render the literal as-written instead of
 		// uppercasing it, so `e.Error()` stays `e.Error()` (not `e.ERROR`).
 		afterDot := havePrev && prev.Type == lexer.TOKEN_DOT
-		sb.WriteString(literal(t, afterDot))
+		asName := usedAsName(prev, t, next, havePrev) ||
+			(declLine && lexer.IsKeywordToken(t.Type) && prev.Type == lexer.TOKEN_RPAREN && next.Type == lexer.TOKEN_LPAREN)
+		sb.WriteString(literal(t, afterDot || asName))
+		prevIsName = asName
+		prevClosedType = closedType
 		prev2 = prev
 		prev = t
 		havePrev2 = havePrev
@@ -287,7 +410,59 @@ func renderTokens(line []lexer.Token) string {
 	return sb.String()
 }
 
+// isTypeWord reports whether a token is one of DBasic's own type keywords.
+func isTypeWord(t lexer.TokenType) bool {
+	switch t {
+	case lexer.TOKEN_INTEGER, lexer.TOKEN_LONG, lexer.TOKEN_SINGLE, lexer.TOKEN_DOUBLE,
+		lexer.TOKEN_STRING_TYPE, lexer.TOKEN_BOOLEAN, lexer.TOKEN_JSON, lexer.TOKEN_BYTES,
+		lexer.TOKEN_BSTRING, lexer.TOKEN_ANY, lexer.TOKEN_ERROR_TYPE:
+		return true
+	}
+	return false
+}
+
+// usedAsName reports whether a reserved word is standing in as an ordinary
+// name at this spot, in which case it keeps the spelling it was given
+// instead of being upper-cased: the package in `json.Marshal`, the type in
+// `DIM b AS Base`, the variable in `DIM step AS INTEGER`.
+func usedAsName(prev, t, next lexer.Token, havePrev bool) bool {
+	if !lexer.SoftKeywords[t.Type] {
+		return false
+	}
+	// Something is being taken from it, or it is being assigned to.
+	if next.Type == lexer.TOKEN_DOT {
+		return true
+	}
+	if !havePrev {
+		return next.Type == lexer.TOKEN_ASSIGN
+	}
+	switch prev.Type {
+	case lexer.TOKEN_DIM, lexer.TOKEN_CONST, lexer.TOKEN_LET, lexer.TOKEN_TYPE,
+		lexer.TOKEN_SUB, lexer.TOKEN_FUNCTION, lexer.TOKEN_EMBED, lexer.TOKEN_IMPLEMENTS:
+		// The name being declared.
+		return true
+	case lexer.TOKEN_AS, lexer.TOKEN_OF, lexer.TOKEN_TO:
+		// A type position: DBasic's own type words are keywords there,
+		// anything else is the name of a type.
+		switch t.Type {
+		case lexer.TOKEN_INTEGER, lexer.TOKEN_LONG, lexer.TOKEN_SINGLE, lexer.TOKEN_DOUBLE,
+			lexer.TOKEN_STRING_TYPE, lexer.TOKEN_BOOLEAN, lexer.TOKEN_JSON, lexer.TOKEN_BYTES,
+			lexer.TOKEN_BSTRING, lexer.TOKEN_POINTER, lexer.TOKEN_CHAN, lexer.TOKEN_MAP,
+			lexer.TOKEN_ANY, lexer.TOKEN_ERROR_TYPE, lexer.TOKEN_RECEIVE, lexer.TOKEN_SEND:
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 func isUnaryContext(t lexer.TokenType) bool {
+	switch t {
+	case lexer.TOKEN_PLUS_ASSIGN, lexer.TOKEN_MINUS_ASSIGN, lexer.TOKEN_MUL_ASSIGN,
+		lexer.TOKEN_DIV_ASSIGN, lexer.TOKEN_AMP_ASSIGN, lexer.TOKEN_SHL, lexer.TOKEN_SHR,
+		lexer.TOKEN_QUESTION, lexer.TOKEN_CASE:
+		return true
+	}
 	switch t {
 	case lexer.TOKEN_ASSIGN, lexer.TOKEN_EQ, lexer.TOKEN_NEQ,
 		lexer.TOKEN_LT, lexer.TOKEN_GT, lexer.TOKEN_LTE, lexer.TOKEN_GTE,
@@ -313,17 +488,28 @@ func separator(prev, curr lexer.Token, havePrev, prevAfterDot bool) string {
 	// spread, which hugs the slice it follows (`xs...`).
 	switch curr.Type {
 	case lexer.TOKEN_RPAREN, lexer.TOKEN_RBRACKET, lexer.TOKEN_RBRACE,
-		lexer.TOKEN_COMMA, lexer.TOKEN_SEMICOLON, lexer.TOKEN_DOT, lexer.TOKEN_COLON,
-		lexer.TOKEN_ELLIPSIS:
+		lexer.TOKEN_COMMA, lexer.TOKEN_SEMICOLON, lexer.TOKEN_DOT, lexer.TOKEN_COLON:
+		return ""
+	case lexer.TOKEN_ELLIPSIS:
+		// `xs...` hugs the list it spreads; `AS ...INTEGER` (a variadic
+		// parameter) hugs the type that follows instead.
+		if prev.Type == lexer.TOKEN_AS || prev.Type == lexer.TOKEN_COMMA {
+			return " "
+		}
 		return ""
 	}
 
 	// No space after these tokens. TOKEN_LARROW is the `<-` receive
-	// operator, which hugs its channel operand (like unary `@`).
+	// operator, which hugs its channel operand (like unary `@`); `#` hugs
+	// its file number (PRINT #1).
 	switch prev.Type {
 	case lexer.TOKEN_LPAREN, lexer.TOKEN_LBRACKET, lexer.TOKEN_LBRACE,
-		lexer.TOKEN_DOT, lexer.TOKEN_AT, lexer.TOKEN_LARROW:
+		lexer.TOKEN_DOT, lexer.TOKEN_AT, lexer.TOKEN_LARROW, lexer.TOKEN_HASH:
 		return ""
+	case lexer.TOKEN_ELLIPSIS:
+		if curr.Type != lexer.TOKEN_RPAREN {
+			return variadicTypeGap
+		}
 	}
 
 	// Function call / subscript: IDENT/RPAREN/RBRACKET/CARET followed by ( or [.
@@ -333,6 +519,16 @@ func separator(prev, curr lexer.Token, havePrev, prevAfterDot bool) string {
 	if curr.Type == lexer.TOKEN_LPAREN || curr.Type == lexer.TOKEN_LBRACKET {
 		switch prev.Type {
 		case lexer.TOKEN_IDENT, lexer.TOKEN_RPAREN, lexer.TOKEN_RBRACKET, lexer.TOKEN_CARET:
+			return ""
+		case lexer.TOKEN_MAKE_CHAN, lexer.TOKEN_INPUT, lexer.TOKEN_EXIT:
+			// Reserved words that are called like functions:
+			// MAKE_CHAN(INTEGER, 4), Input("? "), Exit(1).
+			if curr.Type == lexer.TOKEN_LPAREN {
+				return ""
+			}
+		}
+		// A type word used as a conversion: DOUBLE(n), STRING(bytes).
+		if curr.Type == lexer.TOKEN_LPAREN && isTypeWord(prev.Type) {
 			return ""
 		}
 		if prevAfterDot {
@@ -351,10 +547,15 @@ func separator(prev, curr lexer.Token, havePrev, prevAfterDot bool) string {
 	return " "
 }
 
+// variadicTypeGap is what goes between `...` and the type after it: nothing.
+const variadicTypeGap = ""
+
 func literal(t lexer.Token, afterDot bool) string {
 	switch t.Type {
 	case lexer.TOKEN_STRING:
 		return "\"" + escapeString(t.Literal) + "\""
+	case lexer.TOKEN_RAW_STRING:
+		return "`" + t.Literal + "`"
 	case lexer.TOKEN_BYTE_STRING:
 		return "B\"" + escapeString(t.Literal) + "\""
 	}

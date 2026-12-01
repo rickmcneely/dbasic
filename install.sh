@@ -30,12 +30,12 @@ else
     exit 1
 fi
 
-# Check Go version (need at least 1.18 for generics)
+# Check Go version. The programs DBasic generates use Go 1.21 features.
 GO_MAJOR=$(go version | awk '{print $3}' | sed 's/go//' | cut -d. -f1)
 GO_MINOR=$(go version | awk '{print $3}' | sed 's/go//' | cut -d. -f2)
 
-if [ "$GO_MAJOR" -lt 1 ] || ([ "$GO_MAJOR" -eq 1 ] && [ "$GO_MINOR" -lt 18 ]); then
-    echo -e "${RED}Error: Go 1.18 or later is required (found go$GO_MAJOR.$GO_MINOR)${NC}"
+if [ "$GO_MAJOR" -lt 1 ] || ([ "$GO_MAJOR" -eq 1 ] && [ "$GO_MINOR" -lt 21 ]); then
+    echo -e "${RED}Error: Go 1.21 or later is required (found go$GO_MAJOR.$GO_MINOR)${NC}"
     exit 1
 fi
 
@@ -50,6 +50,17 @@ if go build -o dbasic ./cmd/dbasic; then
 else
     echo -e "${RED}FAILED${NC}"
     exit 1
+fi
+
+# Build the language server (editor support). The compiler works without
+# it, so a failure here is a warning, not the end of the install.
+echo -n "Building dbasic-lsp... "
+if go build -o dbasic-lsp ./cmd/dbasic-lsp; then
+    echo -e "${GREEN}OK${NC}"
+    HAVE_LSP=1
+else
+    echo -e "${YELLOW}skipped${NC}"
+    HAVE_LSP=0
 fi
 
 # Determine install location
@@ -69,6 +80,15 @@ else
     echo -e "${RED}FAILED${NC}"
     echo "Try running with sudo: sudo ./install.sh"
     exit 1
+fi
+
+if [ "$HAVE_LSP" = "1" ]; then
+    echo -n "Installing dbasic-lsp... "
+    if cp "$SCRIPT_DIR/dbasic-lsp" "$INSTALL_DIR/dbasic-lsp" && chmod +x "$INSTALL_DIR/dbasic-lsp"; then
+        echo -e "${GREEN}OK${NC}"
+    else
+        echo -e "${YELLOW}skipped${NC}"
+    fi
 fi
 
 # Check if INSTALL_DIR is in PATH

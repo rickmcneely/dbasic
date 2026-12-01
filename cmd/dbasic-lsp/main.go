@@ -410,11 +410,16 @@ func (s *server) publishDiagnostics(uri string, version int) {
 // We split on those, regex-extract the line/column, and use the first
 // line of each error as the diagnostic message.
 func analyze(text string) []diagnostic {
-	var diags []diagnostic
+	// Never nil: a clean file must publish an empty list, not JSON null,
+	// which is not a valid diagnostics array and some editors choke on it.
+	diags := []diagnostic{}
 
 	l := lexer.New(text)
 	p := parser.New(l)
 	prog := p.ParseProgram()
+	// Loose top-level statements are the program's Main (see WrapTopLevel);
+	// analysing them as such is what the compiler does.
+	p.WrapTopLevel(prog)
 
 	for _, errMsg := range p.Errors() {
 		if d, ok := parseErrorMessage(errMsg, "parser"); ok {
@@ -579,12 +584,15 @@ const (
 
 // LSP SymbolKind values we emit (subset).
 const (
-	skVariable int = 13
-	skConstant int = 14
-	skFunction int = 12
-	skMethod   int = 6
-	skStruct   int = 23
-	skField    int = 8
+	skVariable   int = 13
+	skConstant   int = 14
+	skFunction   int = 12
+	skMethod     int = 6
+	skStruct     int = 23
+	skField      int = 8
+	skInterface  int = 11
+	skEnum       int = 10
+	skEnumMember int = 22
 )
 
 // defInfo records a top-level definition's location and presentable signature.
@@ -674,10 +682,52 @@ func indexProgram(prog *parser.Program) programIndex {
 			}
 			idx.tree = append(idx.tree, td)
 			idx.flat[strings.ToUpper(td.name)] = td
+		case *parser.InterfaceStatement:
+			td := defInfo{
+				name: n.Name.Value, kind: skInterface,
+				sig:  "INTERFACE " + n.Name.Value,
+				line: n.Name.Token.Line, col: n.Name.Token.Column,
+				nameLen: len(n.Name.Value),
+			}
+			for _, m := range n.Methods {
+				word := "FUNCTION "
+				if len(m.ReturnTypes) == 0 {
+					word = "SUB "
+				}
+				td.fields = append(td.fields, defInfo{
+					name: m.Name.Value, kind: skMethod,
+					sig:  word + m.Name.Value + paramSig(m.Params) + retSig(m.ReturnTypes),
+					line: m.Name.Token.Line, col: m.Name.Token.Column,
+					nameLen: len(m.Name.Value),
+				})
+			}
+			idx.tree = append(idx.tree, td)
+			idx.flat[strings.ToUpper(td.name)] = td
+		case *parser.EnumStatement:
+			td := defInfo{
+				name: n.Name.Value, kind: skEnum,
+				sig:  "ENUM " + n.Name.Value,
+				line: n.Name.Token.Line, col: n.Name.Token.Column,
+				nameLen: len(n.Name.Value),
+			}
+			for _, m := range n.Members {
+				md := defInfo{
+					name: m.Name.Value, kind: skEnumMember,
+					sig:  n.Name.Value + " member " + m.Name.Value,
+					line: m.Name.Token.Line, col: m.Name.Token.Column,
+					nameLen: len(m.Name.Value),
+				}
+				td.fields = append(td.fields, md)
+				if _, exists := idx.flat[strings.ToUpper(md.name)]; !exists {
+					idx.flat[strings.ToUpper(md.name)] = md
+				}
+			}
+			idx.tree = append(idx.tree, td)
+			idx.flat[strings.ToUpper(td.name)] = td
 		case *parser.ConstStatement:
 			d := defInfo{
 				name: n.Name.Value, kind: skConstant,
-				sig:  "CONST " + n.Name.Value + " AS " + typeStr(n.Type),
+				sig:  "CONST " + n.Name.Value + asTypeSig(n.Type),
 				line: n.Name.Token.Line, col: n.Name.Token.Column,
 				nameLen: len(n.Name.Value),
 			}
@@ -686,7 +736,7 @@ func indexProgram(prog *parser.Program) programIndex {
 		case *parser.DimStatement:
 			d := defInfo{
 				name: n.Name.Value, kind: skVariable,
-				sig:  "DIM " + n.Name.Value + " AS " + typeStr(n.Type),
+				sig:  "DIM " + n.Name.Value + asTypeSig(n.Type),
 				line: n.Name.Token.Line, col: n.Name.Token.Column,
 				nameLen: len(n.Name.Value),
 			}
@@ -695,6 +745,15 @@ func indexProgram(prog *parser.Program) programIndex {
 		}
 	}
 	return idx
+}
+
+// asTypeSig renders " AS type" for a declaration, or nothing when the type
+// is taken from the starting value (DIM x = 5, CONST N = 10).
+func asTypeSig(t *parser.TypeSpec) string {
+	if t == nil {
+		return ""
+	}
+	return " AS " + typeStr(t)
 }
 
 func (s *server) documentSymbols(uri string) []docSymbol {
@@ -727,10 +786,11 @@ func defToDocSymbol(d defInfo) docSymbol {
 
 func identRange(d defInfo) rangePos {
 	startLine := d.line - 1
-	// The lexer reports an identifier's Column as the position *after* the
-	// last char (it gets reassigned post-readIdentifier). Walk back by the
-	// name length to get the true start column.
-	startCh := d.col - 1 - d.nameLen
+	// A token's Column is the 1-based column it starts at. (It used to be
+	// the column just past the name, and this walked back by the name's
+	// length -- which, once the lexer was corrected, put every outline entry
+	// and go-to-definition target too far left.)
+	startCh := d.col - 1
 	if startCh < 0 {
 		startCh = 0
 	}
@@ -1465,10 +1525,12 @@ func defKindToCompletionKind(k int) int {
 		return ckVariable
 	case skConstant:
 		return ckConstant
-	case skStruct:
+	case skStruct, skInterface, skEnum:
 		return ckClass
 	case skField:
 		return ckField
+	case skEnumMember:
+		return ckConstant
 	}
 	return ckText
 }
@@ -1484,6 +1546,15 @@ func dbasicKeywordCompletions() []completionItem {
 			Label: kw,
 			Kind:  ckKeyword,
 		})
+	}
+	// The statement words that are recognised by position rather than
+	// reserved (so they stay usable as names) belong in the list too.
+	for _, kw := range []string{
+		"INTERFACE", "ENUM", "EACH", "IN", "IS", "USING", "SWAP", "DATA", "READ",
+		"RESTORE", "ON", "OPEN", "CLOSE", "WRITE", "LINE", "RANDOMIZE", "CLS",
+		"LOCATE", "COLOR", "BEEP", "SLEEP", "ERASE", "DEF", "STOP", "SYSTEM", "REM",
+	} {
+		out = append(out, completionItem{Label: kw, Kind: ckKeyword})
 	}
 	return out
 }

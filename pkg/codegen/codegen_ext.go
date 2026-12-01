@@ -1,0 +1,1210 @@
+package codegen
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/zditech/dbasic/pkg/analyzer"
+	"github.com/zditech/dbasic/pkg/parser"
+)
+
+// This file generates Go for the classic-BASIC statements (GOSUB, DATA/READ,
+// ON..GOTO, PRINT USING, file I/O ...) and the Go-facing constructs (FOR
+// EACH, channel SELECT, SELECT TYPE, INTERFACE, ENUM), and holds the rules
+// that let BASIC's number types mix where Go's would not.
+
+// fastPrintMark is left after a PRINT emitted as a plain fmt.Println; see the
+// end of Generate.
+const fastPrintMark = "/*dbcol*/"
+
+// --- types of expressions ------------------------------------------------
+
+// typeOf returns the type the analyzer worked out for an expression, or nil
+// if it has none on record.
+func (g *Generator) typeOf(e parser.Expression) *analyzer.Type {
+	if g.info == nil || e == nil {
+		return nil
+	}
+	return g.info.ExprTypes[e]
+}
+
+// constSymbol returns the CONST declaration a name refers to, if it is one.
+func (g *Generator) constSymbol(name string) *parser.ConstStatement {
+	var sym *analyzer.Symbol
+	if g.currentScope != nil {
+		sym = g.currentScope.Resolve(name)
+	}
+	if sym == nil || sym.Kind != analyzer.SymConstant {
+		return nil
+	}
+	cs, _ := sym.Node.(*parser.ConstStatement)
+	if cs == nil {
+		// A constant we know of but cannot look inside (an ENUM member).
+		return &parser.ConstStatement{}
+	}
+	return cs
+}
+
+// isConstExpr reports whether an expression is a constant in the Go sense:
+// built only from number literals and CONSTs. Go lets such a value take
+// whatever number type its surroundings need, so it never needs converting.
+func (g *Generator) isConstExpr(e parser.Expression) bool {
+	switch n := e.(type) {
+	case *parser.IntegerLiteral, *parser.FloatLiteral:
+		return true
+	case *parser.Identifier:
+		return g.constSymbol(n.Value) != nil
+	case *parser.PrefixExpression:
+		return n.Operator == "-" && g.isConstExpr(n.Right)
+	case *parser.InfixExpression:
+		switch n.Operator {
+		case "+", "-", "*", "/":
+			return g.isConstExpr(n.Left) && g.isConstExpr(n.Right)
+		}
+	}
+	return false
+}
+
+// hasFraction reports whether a constant expression has a fractional part
+// somewhere in it (1.5, or a CONST defined as one). Such a constant cannot
+// sit beside a whole-number variable in Go without one of them giving way.
+func (g *Generator) hasFraction(e parser.Expression) bool {
+	switch n := e.(type) {
+	case *parser.FloatLiteral:
+		return n.Value != math.Trunc(n.Value)
+	case *parser.Identifier:
+		if cs := g.constSymbol(n.Value); cs != nil && cs.Value != nil {
+			return g.hasFraction(cs.Value)
+		}
+	case *parser.PrefixExpression:
+		return g.hasFraction(n.Right)
+	case *parser.InfixExpression:
+		return g.hasFraction(n.Left) || g.hasFraction(n.Right)
+	}
+	return false
+}
+
+// roundTo renders the conversion of a fractional value to a whole-number
+// type. BASIC rounds to the nearest whole number here (halves to the even
+// one, as CINT does); Go on its own would simply cut the fraction off.
+func (g *Generator) roundTo(goType, rendered string) string {
+	g.needImport("math")
+	return fmt.Sprintf("%s(math.RoundToEven(float64(%s)))", goType, rendered)
+}
+
+// convertTo renders value so that it can be stored in something of type
+// target. BASIC lets any number go into any number variable; Go insists the
+// types match exactly, so the conversion is written out here.
+//
+// It only acts where the analyzer is sure of both types and they differ --
+// which is exactly where Go would otherwise refuse to compile -- so it can
+// never change the meaning of code that built before.
+func (g *Generator) convertTo(target *analyzer.Type, value parser.Expression, rendered string) string {
+	vt := g.typeOf(value)
+	if target == nil || vt == nil || !target.IsNumeric() || !vt.IsNumeric() {
+		return rendered
+	}
+	tn := analyzer.NumGoName(target)
+	if g.isConstExpr(value) {
+		if g.hasFraction(value) && target.IsInteger() {
+			return g.roundTo(tn, rendered)
+		}
+		return rendered
+	}
+	if analyzer.NumGoName(vt) == tn {
+		return rendered
+	}
+	if target.IsInteger() && vt.IsFloat() {
+		return g.roundTo(tn, rendered)
+	}
+	return fmt.Sprintf("%s(%s)", tn, rendered)
+}
+
+// convertPair renders the two sides of an arithmetic or comparison operator
+// so that Go will accept them together: INTEGER with DOUBLE, LONG with
+// INTEGER, a BYTE from a string with an INTEGER, a whole-number variable
+// with 1.5. The lesser type is raised to the greater.
+func (g *Generator) convertPair(l, r parser.Expression, ls, rs string) (string, string) {
+	lt, rt := g.typeOf(l), g.typeOf(r)
+	if lt == nil || rt == nil || !lt.IsNumeric() || !rt.IsNumeric() {
+		return ls, rs
+	}
+	lc, rc := g.isConstExpr(l), g.isConstExpr(r)
+	switch {
+	case lc && rc:
+	case lc:
+		if g.hasFraction(l) && rt.IsInteger() {
+			rs = "float64(" + rs + ")"
+		}
+	case rc:
+		if g.hasFraction(r) && lt.IsInteger() {
+			ls = "float64(" + ls + ")"
+		}
+	default:
+		ln, rn := analyzer.NumGoName(lt), analyzer.NumGoName(rt)
+		if ln != rn {
+			target := analyzer.NumGoName(analyzer.PromoteNumeric(lt, rt))
+			if ln != target {
+				ls = target + "(" + ls + ")"
+			}
+			if rn != target {
+				rs = target + "(" + rs + ")"
+			}
+		}
+	}
+	return ls, rs
+}
+
+// condToGo renders an expression used as a condition. A number is true
+// when it is not zero, as in every BASIC.
+func (g *Generator) condToGo(e parser.Expression) string {
+	rendered := g.exprToGo(e)
+	if t := g.typeOf(e); t != nil && t.IsNumeric() {
+		return "(" + rendered + " != 0)"
+	}
+	return g.toBoolGo(e, rendered)
+}
+
+// textToGo renders an operand of & (string concatenation). Anything that is
+// not already text is turned into text first, so "Total: " & 42 works.
+//
+// A value from Go code, whose type we cannot see, is converted only when the
+// other side is a STRING variable or expression. Beside a string literal it
+// is left alone: Go lets a literal join a named string type (a lipgloss
+// colour, say) and keep that type, which converting would lose.
+func (g *Generator) textToGo(e, other parser.Expression, rendered string) string {
+	t := g.typeOf(e)
+	if t == nil {
+		return rendered
+	}
+	switch t.Kind {
+	case analyzer.TypeInteger, analyzer.TypeLong, analyzer.TypeSingle, analyzer.TypeDouble, analyzer.TypeBoolean:
+		g.useRuntime("Str")
+		return "Str(" + rendered + ")"
+	case analyzer.TypeAny, analyzer.TypeExternal:
+		if _, isNil := e.(*parser.NilLiteral); isNil {
+			return rendered
+		}
+		ot := g.typeOf(other)
+		_, otherIsLiteral := other.(*parser.StringLiteral)
+		if ot != nil && ot.Kind == analyzer.TypeString && !otherIsLiteral {
+			g.useRuntime("Str")
+			return "Str(" + rendered + ")"
+		}
+	}
+	return rendered
+}
+
+// --- scopes --------------------------------------------------------------
+
+// generateScopedBlock generates a nested block (the body of an IF, a loop, a
+// CASE) inside a scope of its own, mirroring the Go block it becomes. A
+// variable DIMmed inside it is gone when the block ends.
+func (g *Generator) generateScopedBlock(block *parser.BlockStatement) {
+	if block == nil {
+		return
+	}
+	saved := g.currentScope
+	if saved != nil {
+		g.currentScope = analyzer.NewScope("block", saved)
+	}
+	g.generateBlockStatement(block)
+	g.currentScope = saved
+}
+
+// declaredInRoutine reports whether a variable of this name is already
+// declared in the current block or one enclosing it within the same routine.
+// A second DIM of it is then an assignment, not a new declaration.
+func (g *Generator) declaredInRoutine(name string) bool {
+	for s := g.currentScope; s != nil && s != g.symbols.GlobalScope; s = s.Parent {
+		if s.ResolveLocal(name) != nil {
+			return true
+		}
+		if g.funcRoots[s] {
+			break
+		}
+	}
+	return false
+}
+
+// --- routine bodies: labels, GOTO and GOSUB --------------------------------
+
+// generateRoutineBody generates the body of a SUB, FUNCTION, method or
+// lambda. It is where the classic jumps are dealt with:
+//
+//   - Go will not let a goto jump over a variable declaration, so a routine
+//     that jumps has all its DIMs declared at the top.
+//   - Go rejects a label nothing jumps to, so only the labels in use are
+//     written out.
+//   - GOSUB has no Go equivalent. Each subroutine -- the statements from a
+//     GOSUB label down to its RETURN -- becomes a local function, and GOSUB
+//     calls it. Because it is a closure it shares the routine's variables,
+//     exactly as a GOSUB subroutine does.
+func (g *Generator) generateRoutineBody(body *parser.BlockStatement) {
+	if body == nil {
+		return
+	}
+	savedUsed, savedSpelling, savedGosub, savedReads := g.usedLabels, g.labelSpelling, g.gosubTargets, g.varReads
+	defer func() {
+		g.usedLabels, g.labelSpelling, g.gosubTargets, g.varReads = savedUsed, savedSpelling, savedGosub, savedReads
+	}()
+	g.usedLabels = map[string]bool{}
+	g.labelSpelling = map[string]string{}
+	g.gosubTargets = map[string]bool{}
+	g.varReads = countReads(body)
+
+	jumps := false
+	parser.Inspect(body, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.FunctionLiteral:
+			return false // a lambda's labels and jumps are its own
+		case *parser.LabelStatement:
+			g.labelSpelling[strings.ToUpper(s.Name)] = s.Name
+		case *parser.GotoStatement:
+			g.usedLabels[strings.ToUpper(s.Label)] = true
+			jumps = true
+		case *parser.GosubStatement:
+			g.gosubTargets[strings.ToUpper(s.Label)] = true
+			jumps = true
+		case *parser.OnGotoStatement:
+			for _, l := range s.Labels {
+				if s.IsGosub {
+					g.gosubTargets[strings.ToUpper(l)] = true
+				} else {
+					g.usedLabels[strings.ToUpper(l)] = true
+				}
+			}
+			jumps = true
+		case *parser.OnErrStatement:
+			if s.Action == parser.OnErrGoto && s.Target != nil {
+				g.usedLabels[strings.ToUpper(s.Target.Value)] = true
+				jumps = true
+			}
+		}
+		return true
+	})
+
+	if jumps {
+		g.hoistDims(body)
+	}
+	if len(g.gosubTargets) == 0 {
+		g.generateBlockStatement(body)
+		return
+	}
+	g.generateWithGosubs(body)
+}
+
+// countReads counts, for each name (upper-cased), how many times a routine
+// reads it -- every mention except being the plain target of an assignment.
+//
+// Go refuses to compile a variable that is declared and never read. BASIC
+// has no such rule, so a DIM whose variable is never read gets a quiet
+// `_ = name` after it (see markIfUnread).
+func countReads(body *parser.BlockStatement) map[string]int {
+	reads := map[string]int{}
+	writes := map[*parser.Identifier]bool{}
+	target := func(e parser.Expression) {
+		if id, ok := e.(*parser.Identifier); ok {
+			writes[id] = true
+		}
+	}
+	parser.Inspect(body, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.AssignmentStatement:
+			target(s.Left)
+		case *parser.MultiAssignmentStatement:
+			for _, t := range s.Targets {
+				target(t)
+			}
+		case *parser.ReceiveStatement:
+			target(s.Variable)
+			target(s.OkVar)
+		case *parser.LineInputStatement:
+			target(s.Target)
+		case *parser.Identifier:
+			if !writes[s] {
+				reads[strings.ToUpper(s.Value)]++
+			}
+		}
+		return true
+	})
+	return reads
+}
+
+// markIfUnread writes `_ = name` for a variable the routine never reads.
+func (g *Generator) markIfUnread(name string) {
+	if g.varReads != nil && g.varReads[strings.ToUpper(name)] == 0 {
+		g.writeLine("_ = " + g.toGoIdent(name))
+	}
+}
+
+// labelName returns the Go label for a BASIC label or line number.
+func (g *Generator) labelName(name string) string {
+	if spelled, ok := g.labelSpelling[strings.ToUpper(name)]; ok {
+		name = spelled
+	}
+	if name != "" && name[0] >= '0' && name[0] <= '9' {
+		return "dbLine" + name
+	}
+	return g.toGoIdent(name)
+}
+
+func gosubFuncName(label string) string {
+	var sb strings.Builder
+	sb.WriteString("dbSub_")
+	for _, r := range strings.ToUpper(label) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteRune('_')
+		}
+	}
+	return sb.String()
+}
+
+// generateWithGosubs generates a routine body that contains GOSUBs.
+func (g *Generator) generateWithGosubs(body *parser.BlockStatement) {
+	stmts := body.Statements
+
+	// Find each subroutine: from its label to the first RETURN at the same
+	// level (a RETURN inside an IF or a loop does not end the text of the
+	// subroutine, it just leaves it early).
+	type region struct {
+		label      string
+		start, end int
+	}
+	var regions []region
+	inRegion := make([]bool, len(stmts))
+	startsAt := map[int]string{}
+	for i, st := range stmts {
+		ls, ok := st.(*parser.LabelStatement)
+		if !ok || !g.gosubTargets[strings.ToUpper(ls.Name)] {
+			continue
+		}
+		end := len(stmts) - 1
+		for j := i + 1; j < len(stmts); j++ {
+			if rs, isRet := stmts[j].(*parser.ReturnStatement); isRet && len(rs.Values) == 0 {
+				end = j
+				break
+			}
+		}
+		regions = append(regions, region{label: ls.Name, start: i, end: end})
+		startsAt[i] = ls.Name
+		for k := i; k <= end; k++ {
+			inRegion[k] = true
+		}
+	}
+
+	// The subroutines call each other freely, so declare them all first.
+	for _, r := range regions {
+		g.writeLine(fmt.Sprintf("var %s func()", gosubFuncName(r.label)))
+	}
+	for _, r := range regions {
+		g.writeLine(fmt.Sprintf("%s = func() {", gosubFuncName(r.label)))
+		g.indent++
+		saved := g.currentScope
+		g.currentScope = analyzer.NewScope("gosub", saved)
+		for _, st := range stmts[r.start : r.end+1] {
+			g.generateStatement(st)
+		}
+		g.currentScope = saved
+		g.indent--
+		g.writeLine("}")
+	}
+
+	// Then the routine itself, with the subroutines lifted out. Running off
+	// the end of the main code into a subroutine runs it, as it always did.
+	for i := 0; i < len(stmts); i++ {
+		if !inRegion[i] {
+			g.generateStatement(stmts[i])
+			continue
+		}
+		if label, ok := startsAt[i]; ok && (i == 0 || !inRegion[i-1]) {
+			g.writeLine(gosubFuncName(label) + "()")
+		}
+	}
+}
+
+func (g *Generator) generateGosub(stmt *parser.GosubStatement) {
+	g.writeLine(gosubFuncName(stmt.Label) + "()")
+}
+
+func (g *Generator) generateOnGoto(stmt *parser.OnGotoStatement) {
+	g.writeLine(fmt.Sprintf("switch %s {", g.exprToGo(stmt.Selector)))
+	for i, label := range stmt.Labels {
+		if stmt.IsGosub {
+			g.writeLine(fmt.Sprintf("case %d:", i+1))
+			g.indent++
+			g.writeLine(gosubFuncName(label) + "()")
+			g.indent--
+		} else {
+			g.writeLine(fmt.Sprintf("case %d:", i+1))
+			g.indent++
+			g.writeLine("goto " + g.labelName(label))
+			g.indent--
+		}
+	}
+	g.writeLine("}")
+}
+
+// hoistDims declares, at the top of a routine that jumps, every variable the
+// routine DIMs anywhere in its body. Each DIM in the body then becomes a
+// plain assignment. This is how classic BASIC treated variables anyway --
+// one per routine, wherever it was first mentioned.
+func (g *Generator) hoistDims(body *parser.BlockStatement) {
+	seen := map[string]bool{}
+	parser.Inspect(body, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.FunctionLiteral:
+			return false
+		case *parser.DimStatement:
+			if s.IsStatic || s.Global || s.Name == nil || s.Type == nil {
+				return true
+			}
+			key := strings.ToUpper(s.Name.Value)
+			if seen[key] || g.declaredInRoutine(s.Name.Value) {
+				return true
+			}
+			seen[key] = true
+			g.emitHoistedDim(s)
+		case *parser.ForStatement:
+			// A FOR creates its counter if there is none yet.
+			key := strings.ToUpper(s.Variable.Value)
+			if seen[key] || g.currentScope.Resolve(s.Variable.Value) != nil {
+				return true
+			}
+			seen[key] = true
+			g.declareLoopCounter(s)
+		}
+		return true
+	})
+}
+
+// declareLoopCounter writes the declaration of a FOR loop's own counter.
+func (g *Generator) declareLoopCounter(stmt *parser.ForStatement) {
+	goType, symType := "int", analyzer.IntegerType
+	if stmt.IsFloat {
+		goType, symType = "float64", analyzer.DoubleType
+	}
+	g.writeLine(fmt.Sprintf("var %s %s", g.toGoIdent(stmt.Variable.Value), goType))
+	g.currentScope.Define(&analyzer.Symbol{
+		Name: stmt.Variable.Value,
+		Kind: analyzer.SymVariable,
+		Type: symType,
+	})
+}
+
+// --- arrays --------------------------------------------------------------
+
+// dimCount is how many bounds a DIM or REDIM was given.
+func dimExprs(dims []parser.Expression, single parser.Expression) []parser.Expression {
+	if len(dims) > 0 {
+		return dims
+	}
+	if single != nil {
+		return []parser.Expression{single}
+	}
+	return nil
+}
+
+// arrayLen renders the number of elements for a bound written in a DIM.
+// `DIM a(10)` has elements 0 to 10, as in classic BASIC -- eleven of them --
+// so both the 0-based and the 1-based habit work. Under OPTION BASE 1 it has
+// elements 1 to 10.
+func (g *Generator) arrayLen(bound parser.Expression) string {
+	if g.optionBase == 1 {
+		return g.exprToGo(bound)
+	}
+	if n, ok := constFoldInt(bound); ok {
+		return fmt.Sprintf("%d", n+1)
+	}
+	return "(" + g.exprToGo(bound) + ") + 1"
+}
+
+// makeArray renders the creation of an array with the given bounds. More
+// than one bound makes a grid: a list of lists, each filled in.
+func (g *Generator) makeArray(elemGo string, bounds []parser.Expression) string {
+	if len(bounds) == 1 {
+		return fmt.Sprintf("make([]%s, %s)", elemGo, g.arrayLen(bounds[0]))
+	}
+	typ := strings.Repeat("[]", len(bounds)) + elemGo
+	return fmt.Sprintf("func() %s { dbA := make(%s, %s); for dbI := range dbA { dbA[dbI] = %s }; return dbA }()",
+		typ, typ, g.arrayLen(bounds[0]), g.makeArray(elemGo, bounds[1:]))
+}
+
+// indexToGo renders one subscript, applying OPTION BASE 1 where the thing
+// being indexed is a list (a map's keys are whatever they are).
+func (g *Generator) indexToGo(container *analyzer.Type, index parser.Expression) string {
+	idx := g.exprToGo(index)
+	isMap := container != nil && (container.Kind == analyzer.TypeMap || container.Kind == analyzer.TypeJSON)
+	if g.optionBase == 1 && !isMap {
+		idx = "(" + idx + " - 1)"
+	}
+	return idx
+}
+
+// --- statements ----------------------------------------------------------
+
+func (g *Generator) generateForEach(stmt *parser.ForEachStatement) {
+	coll := g.exprToGo(stmt.Collection)
+	val := g.toGoIdent(stmt.Value.Value)
+	key := ""
+	if stmt.Key != nil {
+		key = g.toGoIdent(stmt.Key.Value)
+	}
+	collType := g.typeOf(stmt.Collection)
+	isString := collType != nil && collType.Kind == analyzer.TypeString
+
+	g.beginLoop(stmt.Body)
+	defer g.popLoop()
+
+	saved := g.currentScope
+	g.currentScope = analyzer.NewScope("foreach", saved)
+	defer func() { g.currentScope = saved }()
+	define := func(id *parser.Identifier, t *analyzer.Type) {
+		if id == nil {
+			return
+		}
+		if t == nil {
+			t = analyzer.AnyType
+		}
+		g.currentScope.Define(&analyzer.Symbol{Name: id.Value, Kind: analyzer.SymVariable, Type: t})
+	}
+
+	var uses []string // loop variables, marked used so an idle one is no error
+	switch stmt.Kind {
+	case parser.EachMap:
+		if key == "" {
+			g.writeLine(fmt.Sprintf("for %s := range %s {", val, coll))
+			if collType != nil {
+				define(stmt.Value, collType.KeyType)
+			}
+		} else {
+			g.writeLine(fmt.Sprintf("for %s, %s := range %s {", key, val, coll))
+			if collType != nil {
+				define(stmt.Key, collType.KeyType)
+				define(stmt.Value, collType.ElementType)
+			}
+			uses = append(uses, key)
+		}
+		uses = append(uses, val)
+	case parser.EachChannel:
+		g.writeLine(fmt.Sprintf("for %s := range %s {", val, coll))
+		if collType != nil {
+			define(stmt.Value, collType.ElementType)
+		}
+		uses = append(uses, val)
+	case parser.EachCount:
+		g.writeLine(fmt.Sprintf("for %s := 0; %s < int(%s); %s++ {", val, val, coll, val))
+		define(stmt.Value, analyzer.IntegerType)
+		uses = append(uses, val)
+	default:
+		k := "_"
+		if key != "" {
+			k = key
+			define(stmt.Key, analyzer.IntegerType)
+			uses = append(uses, key)
+		}
+		if isString {
+			// Each step of a string is one character, as a STRING.
+			g.tempSeq++
+			r := fmt.Sprintf("dbCh%d", g.tempSeq)
+			g.writeLine(fmt.Sprintf("for %s, %s := range %s {", k, r, coll))
+			g.indent++
+			g.writeLine(fmt.Sprintf("%s := string(%s)", val, r))
+			g.indent--
+			define(stmt.Value, analyzer.StringType)
+		} else {
+			g.writeLine(fmt.Sprintf("for %s, %s := range %s {", k, val, coll))
+			if collType != nil {
+				define(stmt.Value, collType.ElementType)
+			}
+		}
+		uses = append(uses, val)
+	}
+	g.indent++
+	for _, u := range uses {
+		g.writeLine("_ = " + u)
+	}
+	g.generateBlockStatement(stmt.Body)
+	g.indent--
+	g.writeLine("}")
+}
+
+func (g *Generator) generateChanSelect(stmt *parser.ChanSelectStatement) {
+	// Go's `break` inside a select leaves the select, not the loop around
+	// it -- the same trap as a switch, handled the same way.
+	g.switchDepth++
+	defer func() { g.switchDepth-- }()
+
+	g.writeLine("select {")
+	for _, c := range stmt.Cases {
+		saved := g.currentScope
+		g.currentScope = analyzer.NewScope("select", saved)
+		var uses []string
+		switch {
+		case c.Recv != nil:
+			ch := g.exprToGo(c.Recv.Channel)
+			switch {
+			case c.Recv.Variable == nil:
+				g.writeLine(fmt.Sprintf("case <-%s:", ch))
+			case c.Recv.Declare:
+				v := g.exprToGo(c.Recv.Variable)
+				uses = append(uses, v)
+				if id, ok := c.Recv.Variable.(*parser.Identifier); ok {
+					g.currentScope.Define(&analyzer.Symbol{Name: id.Value, Kind: analyzer.SymVariable, Type: analyzer.AnyType})
+				}
+				if c.Recv.OkVar != nil {
+					okName := g.exprToGo(c.Recv.OkVar)
+					uses = append(uses, okName)
+					g.writeLine(fmt.Sprintf("case %s, %s := <-%s:", v, okName, ch))
+				} else {
+					g.writeLine(fmt.Sprintf("case %s := <-%s:", v, ch))
+				}
+			case c.Recv.OkVar != nil:
+				g.writeLine(fmt.Sprintf("case %s, %s = <-%s:", g.exprToGo(c.Recv.Variable), g.exprToGo(c.Recv.OkVar), ch))
+			default:
+				g.writeLine(fmt.Sprintf("case %s = <-%s:", g.exprToGo(c.Recv.Variable), ch))
+			}
+		case c.Send != nil:
+			g.writeLine(fmt.Sprintf("case %s <- %s:", g.exprToGo(c.Send.Channel), g.exprToGo(c.Send.Value)))
+		}
+		g.indent++
+		for _, u := range uses {
+			g.writeLine("_ = " + u)
+		}
+		g.generateBlockStatement(c.Body)
+		g.indent--
+		g.currentScope = saved
+	}
+	if stmt.Default != nil {
+		g.writeLine("default:")
+		g.indent++
+		g.generateScopedBlock(stmt.Default)
+		g.indent--
+	}
+	g.writeLine("}")
+}
+
+func (g *Generator) generateTypeSwitch(stmt *parser.TypeSwitchStatement) {
+	g.switchDepth++
+	defer func() { g.switchDepth-- }()
+
+	subject := g.exprToGo(stmt.Subject)
+	tmp := ""
+	if stmt.Binding != nil {
+		g.tempSeq++
+		tmp = fmt.Sprintf("dbT%d", g.tempSeq)
+		g.writeLine(fmt.Sprintf("switch %s := %s.(type) {", tmp, subject))
+	} else {
+		g.writeLine(fmt.Sprintf("switch %s.(type) {", subject))
+	}
+
+	body := func(block *parser.BlockStatement, narrowed *analyzer.Type) {
+		g.indent++
+		saved := g.currentScope
+		g.currentScope = analyzer.NewScope("selecttype", saved)
+		if stmt.Binding != nil {
+			// Inside the CASE the name means the value with that CASE's type.
+			name := g.toGoIdent(stmt.Binding.Value)
+			g.writeLine(fmt.Sprintf("%s := %s", name, tmp))
+			g.writeLine("_ = " + name)
+			g.currentScope.Define(&analyzer.Symbol{Name: stmt.Binding.Value, Kind: analyzer.SymVariable, Type: narrowed})
+		}
+		g.generateBlockStatement(block)
+		g.currentScope = saved
+		g.indent--
+	}
+
+	for _, c := range stmt.Cases {
+		var names []string
+		narrowed := analyzer.AnyType
+		for _, ts := range c.Types {
+			if ts == nil {
+				continue
+			}
+			if ts.Name == "NIL" {
+				names = append(names, "nil")
+				continue
+			}
+			names = append(names, g.typeSpecToGo(ts))
+			if len(c.Types) == 1 {
+				narrowed = g.typeFromTypeSpec(ts)
+			}
+		}
+		g.writeLine(fmt.Sprintf("case %s:", strings.Join(names, ", ")))
+		body(c.Body, narrowed)
+	}
+	if stmt.Default != nil {
+		g.writeLine("default:")
+		body(stmt.Default, analyzer.AnyType)
+	}
+	g.writeLine("}")
+}
+
+// generateSelectConditions emits a SELECT CASE that uses ranges or IS
+// comparisons. Go's switch on a value cannot express those, so the value is
+// held in a temporary and each CASE becomes a condition on it.
+func (g *Generator) generateSelectConditions(stmt *parser.SelectStatement) {
+	g.switchDepth++
+	defer func() { g.switchDepth-- }()
+
+	g.tempSeq++
+	v := fmt.Sprintf("dbSel%d", g.tempSeq)
+	g.writeLine(fmt.Sprintf("switch %s := %s; {", v, g.exprToGo(stmt.TestExpr)))
+	for _, c := range stmt.Cases {
+		var conds []string
+		for _, val := range c.Values {
+			conds = append(conds, fmt.Sprintf("%s == %s", v, g.exprToGo(val)))
+		}
+		for _, r := range c.Ranges {
+			conds = append(conds, fmt.Sprintf("(%s >= %s && %s <= %s)", v, g.exprToGo(r.Low), v, g.exprToGo(r.High)))
+		}
+		for _, cmp := range c.Compares {
+			op := cmp.Operator
+			switch op {
+			case "=":
+				op = "=="
+			case "<>":
+				op = "!="
+			}
+			conds = append(conds, fmt.Sprintf("%s %s %s", v, op, g.exprToGo(cmp.Value)))
+		}
+		g.writeLine(fmt.Sprintf("case %s:", strings.Join(conds, ", ")))
+		g.indent++
+		g.generateScopedBlock(c.Body)
+		g.indent--
+	}
+	if stmt.Default != nil {
+		g.writeLine("default:")
+		g.indent++
+		g.generateScopedBlock(stmt.Default)
+		g.indent--
+	}
+	g.writeLine("}")
+}
+
+// --- PRINT and INPUT -----------------------------------------------------
+
+func (g *Generator) printTarget(file parser.Expression) string {
+	if file != nil {
+		g.useRuntime("dbOpen")
+		return "dbFileOut(" + g.exprToGo(file) + ")"
+	}
+	g.needImport("os")
+	return "os.Stdout"
+}
+
+func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
+	items := stmt.Items
+	if len(items) == 0 && len(stmt.Values) > 0 {
+		// A statement built by hand, without the parser: values and the
+		// separators between them.
+		for i, v := range stmt.Values {
+			items = append(items, parser.PrintItem{Value: v})
+			if i < len(stmt.Separators) {
+				items = append(items, parser.PrintItem{Sep: stmt.Separators[i]})
+			}
+		}
+	}
+	newline := len(items) == 0 || items[len(items)-1].Sep == ""
+
+	// WRITE #n, a, b: values separated by commas, strings in quotes.
+	if stmt.IsWrite {
+		g.useRuntime("dbWrite")
+		args := []string{g.printTarget(stmt.File)}
+		for _, it := range items {
+			if it.Value != nil {
+				args = append(args, g.exprToGo(it.Value))
+			}
+		}
+		g.writeLine(fmt.Sprintf("dbWrite(%s)", strings.Join(args, ", ")))
+		return
+	}
+
+	// The common case -- nothing, or one piece of text, to the screen --
+	// stays a plain Println so the generated Go reads the way you would
+	// write it by hand.
+	if stmt.File == nil && stmt.Using == nil && newline {
+		if len(items) == 0 {
+			g.needImport("fmt")
+			g.writeLine("fmt.Println()" + fastPrintMark)
+			return
+		}
+		if len(items) == 1 && items[0].Value != nil {
+			if printsPlainly(g.typeOf(items[0].Value), items[0].Value) {
+				g.needImport("fmt")
+				g.writeLine(fmt.Sprintf("fmt.Println(%s)%s", g.exprToGo(items[0].Value), fastPrintMark))
+				return
+			}
+		}
+	}
+
+	g.useRuntime("dbPrint")
+	args := []string{g.printTarget(stmt.File)}
+
+	if stmt.Using != nil {
+		// PRINT USING "pattern"; a, b: the values are laid out by the pattern.
+		g.useRuntime("dbUsing")
+		vals := []string{g.exprToGo(stmt.Using)}
+		for _, it := range items {
+			if it.Value != nil {
+				vals = append(vals, g.exprToGo(it.Value))
+			}
+		}
+		args = append(args, fmt.Sprintf("dbUsing(%s)", strings.Join(vals, ", ")))
+	} else {
+		for _, it := range items {
+			switch {
+			case it.Sep == ",":
+				args = append(args, "dbZone{}") // on to the next print zone
+			case it.Sep == ";":
+				// carry straight on: nothing to emit
+			case it.Value != nil:
+				args = append(args, g.printItemToGo(it.Value))
+			}
+		}
+	}
+	if newline {
+		args = append(args, "dbNewline{}")
+	}
+	g.writeLine(fmt.Sprintf("dbPrint(%s)", strings.Join(args, ", ")))
+}
+
+// printsPlainly reports whether fmt.Println shows a value exactly as PRINT
+// should: text, whole numbers and booleans. (Fractional numbers do not --
+// Go would print a million as 1e+06 -- so they go through the helper.)
+func printsPlainly(t *analyzer.Type, e parser.Expression) bool {
+	switch e.(type) {
+	case *parser.StringLiteral, *parser.IntegerLiteral, *parser.BooleanLiteral:
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case analyzer.TypeString, analyzer.TypeInteger, analyzer.TypeLong, analyzer.TypeBoolean:
+		return true
+	}
+	return false
+}
+
+// printItemToGo renders one value of a PRINT. TAB(n) and SPC(n) are not
+// values at all but instructions to the print helper.
+func (g *Generator) printItemToGo(e parser.Expression) string {
+	if call, ok := e.(*parser.CallExpression); ok && len(call.Arguments) == 1 {
+		if id, isName := call.Function.(*parser.Identifier); isName && !g.userTopLevel[strings.ToUpper(id.Value)] {
+			switch strings.ToUpper(id.Value) {
+			case "TAB":
+				return "dbTab(" + g.exprToGo(call.Arguments[0]) + ")"
+			case "SPC":
+				return "dbSpc(" + g.exprToGo(call.Arguments[0]) + ")"
+			}
+		}
+	}
+	return g.exprToGo(e)
+}
+
+// addressOf renders the address of something INPUT or READ can fill.
+func (g *Generator) addressOf(e parser.Expression) string {
+	rendered := g.exprToGo(e)
+	// A BYREF parameter is already a pointer: (*x) -> x
+	if strings.HasPrefix(rendered, "(*") && strings.HasSuffix(rendered, ")") {
+		if _, isName := e.(*parser.Identifier); isName {
+			return rendered[2 : len(rendered)-1]
+		}
+	}
+	return "&" + rendered
+}
+
+func (g *Generator) generateInput(stmt *parser.InputStatement) {
+	targets := stmt.Targets
+	if len(targets) == 0 && stmt.Variable != nil {
+		targets = []parser.Expression{stmt.Variable}
+	}
+	var addrs []string
+	for _, t := range targets {
+		addrs = append(addrs, g.addressOf(t))
+	}
+
+	if stmt.File != nil {
+		g.useRuntime("dbFileInput")
+		g.writeLine(fmt.Sprintf("dbFileInput(%s, %s)", g.exprToGo(stmt.File), strings.Join(addrs, ", ")))
+		return
+	}
+
+	prompt := `""`
+	if stmt.Prompt != nil {
+		prompt = g.exprToGo(stmt.Prompt)
+	}
+
+	// One STRING variable: the whole line, exactly as typed. This is by far
+	// the commonest INPUT and needs none of the number handling.
+	if len(targets) == 1 {
+		if t := g.typeOf(targets[0]); t == nil || t.Kind == analyzer.TypeString {
+			if t != nil || g.info == nil {
+				g.useRuntime("LineInput")
+				g.writeLine(fmt.Sprintf("%s = LineInput(%s)", g.exprToGo(targets[0]), prompt))
+				return
+			}
+		}
+	}
+
+	// Numbers, or several values separated by commas.
+	g.useRuntime("dbInput")
+	g.writeLine(fmt.Sprintf("dbInput(%s, %s)", prompt, strings.Join(addrs, ", ")))
+}
+
+// generateLineInput emits LINE INPUT: one whole line, from the keyboard or
+// from an open file.
+func (g *Generator) generateLineInput(stmt *parser.LineInputStatement) {
+	target := stmt.Target
+	if target == nil && stmt.Var != nil {
+		target = stmt.Var
+	}
+	if stmt.File != nil {
+		g.useRuntime("dbOpen")
+		g.writeLine(fmt.Sprintf("%s = dbFileLine(%s)", g.exprToGo(target), g.exprToGo(stmt.File)))
+		return
+	}
+	g.useRuntime("LineInput")
+	prompt := `""`
+	if stmt.Prompt != nil {
+		prompt = g.exprToGo(stmt.Prompt)
+	}
+	g.writeLine(fmt.Sprintf("%s = LineInput(%s)", g.exprToGo(target), prompt))
+}
+
+func (g *Generator) generateOpen(stmt *parser.OpenStatement) {
+	g.useRuntime("dbOpen")
+	g.writeLine(fmt.Sprintf("dbOpen(%s, %q, %s)", g.exprToGo(stmt.Path), stmt.Mode, g.exprToGo(stmt.FileNum)))
+}
+
+func (g *Generator) generateClose(stmt *parser.CloseStatement) {
+	g.useRuntime("dbOpen")
+	var nums []string
+	for _, n := range stmt.FileNums {
+		nums = append(nums, g.exprToGo(n))
+	}
+	g.writeLine(fmt.Sprintf("dbClose(%s)", strings.Join(nums, ", ")))
+}
+
+// --- DATA / READ / RESTORE -----------------------------------------------
+
+// collectData gathers every DATA value in the program, in source order, and
+// notes for each label how many values came before it (so RESTORE label can
+// rewind to just there).
+func (g *Generator) collectData() {
+	parser.Inspect(g.program, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.LabelStatement:
+			g.dataLabels[strings.ToUpper(s.Name)] = len(g.dataValues)
+		case *parser.DataStatement:
+			for _, v := range s.Values {
+				g.dataValues = append(g.dataValues, g.exprToGo(v))
+			}
+		}
+		return true
+	})
+}
+
+func (g *Generator) generateRead(stmt *parser.ReadStatement) {
+	g.useRuntime("dbRead")
+	var addrs []string
+	for _, t := range stmt.Targets {
+		addrs = append(addrs, g.addressOf(t))
+	}
+	g.writeLine(fmt.Sprintf("dbRead(%s)", strings.Join(addrs, ", ")))
+}
+
+func (g *Generator) generateRestore(stmt *parser.RestoreStatement) {
+	g.useRuntime("dbRead")
+	pos := 0
+	if stmt.Label != "" {
+		pos = g.dataLabels[strings.ToUpper(stmt.Label)]
+	}
+	g.writeLine(fmt.Sprintf("dbDataPos = %d", pos))
+}
+
+// generateDataTable writes the program's DATA values out as one list, if
+// anything READs them.
+func (g *Generator) generateDataTable() {
+	if !g.runtimeFuncs["dbRead"] {
+		return
+	}
+	g.writeLine("// The program's DATA, in the order it was written")
+	g.writeLine("var dbData = []interface{}{" + strings.Join(g.dataValues, ", ") + "}")
+	g.writeLine("")
+}
+
+// --- INTERFACE and ENUM --------------------------------------------------
+
+func (g *Generator) generateInterface(stmt *parser.InterfaceStatement) {
+	g.writeLine(fmt.Sprintf("type %s interface {", g.toGoIdent(stmt.Name.Value)))
+	g.indent++
+	for _, e := range stmt.Embedded {
+		g.writeLine(g.namedTypeToGo(e))
+	}
+	for _, m := range stmt.Methods {
+		sig := fmt.Sprintf("%s(%s)", g.toGoIdent(m.Name.Value), g.generateParams(m.Params))
+		if rets := g.generateReturnTypes(m.ReturnTypes); rets != "" {
+			sig += " " + rets
+		}
+		g.writeLine(sig)
+	}
+	g.indent--
+	g.writeLine("}")
+	g.writeLine("")
+}
+
+func (g *Generator) generateEnum(stmt *parser.EnumStatement) {
+	name := g.toGoIdent(stmt.Name.Value)
+	// Another name for int, so the members are ordinary whole numbers.
+	g.writeLine(fmt.Sprintf("type %s = int", name))
+	if len(stmt.Members) > 0 {
+		g.writeLine("const (")
+		g.indent++
+		prev := ""
+		for _, m := range stmt.Members {
+			member := g.toGoIdent(m.Name.Value)
+			switch {
+			case m.Value != nil:
+				g.writeLine(fmt.Sprintf("%s %s = %s", member, name, g.exprToGo(m.Value)))
+			case prev == "":
+				g.writeLine(fmt.Sprintf("%s %s = 0", member, name))
+			default:
+				g.writeLine(fmt.Sprintf("%s %s = %s + 1", member, name, prev))
+			}
+			prev = member
+		}
+		g.indent--
+		g.writeLine(")")
+	}
+	g.writeLine("")
+}
+
+// namedTypeToGo renders a type given only by name (EMBED lines): one of the
+// program's own types in its declared spelling, or a Go type as written.
+func (g *Generator) namedTypeToGo(name string) string {
+	if strings.Contains(name, ".") {
+		return safeGoName(name)
+	}
+	if g.types != nil {
+		if t := g.types.Lookup(name); t != nil {
+			return g.toGoIdent(t.Name)
+		}
+	}
+	return safeGoName(name)
+}
+
+// typeParamsToGo renders the type parameters of a generic routine:
+// (OF T AS cmp.Ordered, U) becomes [T cmp.Ordered, U any].
+func (g *Generator) typeParamsToGo(params []*parser.TypeParam) string {
+	if len(params) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(params))
+	for _, tp := range params {
+		constraint := "any"
+		if tp.Constraint != nil {
+			switch strings.ToUpper(tp.Constraint.Name) {
+			case "ANY":
+			case "COMPARABLE":
+				constraint = "comparable"
+			default:
+				constraint = g.typeSpecToGo(tp.Constraint)
+			}
+		}
+		parts = append(parts, safeGoName(tp.Name.Value)+" "+constraint)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// withTypeParamNames runs body with a generic routine's type parameter
+// names known, so `T` in a type position is emitted as written.
+func (g *Generator) withTypeParamNames(params []*parser.TypeParam, body func()) {
+	saved := g.typeParamNames
+	g.typeParamNames = map[string]string{}
+	for _, tp := range params {
+		g.typeParamNames[strings.ToUpper(tp.Name.Value)] = tp.Name.Value
+	}
+	body()
+	g.typeParamNames = saved
+}
+
+// --- calls ---------------------------------------------------------------
+
+// calleeParams returns what is known about the parameters of the routine a
+// call invokes: their types, which are BYREF, and whether the last is open-
+// ended. Any of the results may be nil when the callee is Go code.
+func (g *Generator) calleeParams(call *parser.CallExpression) (types []*analyzer.Type, decl []*parser.Parameter) {
+	switch fn := call.Function.(type) {
+	case *parser.Identifier:
+		var sym *analyzer.Symbol
+		if g.currentScope != nil {
+			sym = g.currentScope.Resolve(fn.Value)
+		}
+		if sym == nil {
+			return nil, nil
+		}
+		if sym.Type != nil && (sym.Type.Kind == analyzer.TypeFunction || sym.Type.Kind == analyzer.TypeSub) {
+			types = sym.Type.ParamTypes
+		}
+		switch node := sym.Node.(type) {
+		case *parser.SubStatement:
+			decl = node.Params
+		case *parser.FunctionStatement:
+			decl = node.Params
+		}
+	case *parser.MemberExpression:
+		objType := g.typeOf(fn.Object)
+		if objType != nil && objType.Kind == analyzer.TypePointer {
+			objType = objType.ElementType
+		}
+		if objType == nil || objType.Name == "" ||
+			(objType.Kind != analyzer.TypeStruct && objType.Kind != analyzer.TypeExternal) {
+			return nil, nil
+		}
+		sym := g.symbols.GlobalScope.ResolveLocal(objType.Name + "." + fn.Member.Value)
+		if sym == nil || sym.Type == nil {
+			return nil, nil
+		}
+		types = sym.Type.ParamTypes
+		if node, ok := sym.Node.(*parser.MethodStatement); ok {
+			decl = node.Params
+		}
+	}
+	return types, decl
+}
+
+// argsToGo renders the arguments of a call, converting numbers to the type
+// each parameter wants and passing BYREF arguments by address.
+func (g *Generator) argsToGo(call *parser.CallExpression) []string {
+	types, decl := g.calleeParams(call)
+	args := make([]string, 0, len(call.Arguments))
+	for i, arg := range call.Arguments {
+		rendered := g.exprToGo(arg)
+		if i < len(decl) && decl[i].ByRef {
+			rendered = g.addressOf(arg)
+		} else if i < len(types) {
+			rendered = g.convertTo(types[i], arg, rendered)
+		}
+		args = append(args, rendered)
+	}
+	return args
+}
+
+// indexCallToGo renders scores(3) -- brackets after a list or map variable
+// -- as the element access it is.
+func (g *Generator) indexCallToGo(call *parser.CallExpression) string {
+	out := g.exprToGo(call.Function)
+	t := g.typeOf(call.Function)
+	for _, arg := range call.Arguments {
+		out += "[" + g.indexToGo(t, arg) + "]"
+		if t != nil {
+			t = t.ElementType
+		}
+	}
+	return out
+}

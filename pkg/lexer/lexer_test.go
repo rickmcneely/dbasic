@@ -521,11 +521,11 @@ func TestTokenColumnIsTokenStart(t *testing.T) {
 		lit string
 		col int
 	}{
-		{"total", 3},  // starts at column 3
-		{"=", 9},      // the single character at column 9
-		{"hi", 11},    // the opening quote is at column 11
-		{"+", 16},     // ...
-		{"42", 18},    //
+		{"total", 3}, // starts at column 3
+		{"=", 9},     // the single character at column 9
+		{"hi", 11},   // the opening quote is at column 11
+		{"+", 16},    // ...
+		{"42", 18},   //
 	}
 
 	for _, want := range tests {

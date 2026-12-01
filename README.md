@@ -4,20 +4,21 @@ A modern BASIC-to-Go transpiler with native JSON support, goroutines, channels, 
 
 ## Features
 
-- **BASIC Syntax**: Familiar BASIC-style programming with labels instead of line numbers
+- **BASIC Syntax**: Familiar BASIC, old style and new — a program can simply start at the top with line numbers and `GOSUB`, or be built from `SUB`s, `TYPE`s and methods
 - **Go Transpilation**: Compiles to Go source code for cross-platform executables
 - **Cross-Compilation**: `dbasic build --target windows/amd64`, `linux/arm64`, `darwin/arm64`, etc.
-- **Type System**: Strong typing with INTEGER, LONG, SINGLE, DOUBLE, STRING, BOOLEAN, JSON, BYTES, MAP
+- **Type System**: Strong typing with INTEGER, LONG, SINGLE, DOUBLE, STRING, BOOLEAN, JSON, BYTES, MAP, plus Go's sized numbers (BYTE, UINT16, INT64 ...). Numbers of different types mix without casts
 - **Slices**: Go-style dynamic arrays with `[]TYPE` syntax, APPEND, REDIM/PRESERVE, slice operations
 - **Maps**: Typed `MAP OF K TO V` with auto-initialization
-- **Structs**: User-defined types with TYPE/END TYPE, methods, embedding, and struct literals
-- **Functions**: SUB and FUNCTION with multi-return, function literals, closures, DEFER
+- **Structs**: User-defined types with TYPE/END TYPE, methods, embedding, struct tags, and struct literals
+- **Interfaces and Enums**: `INTERFACE ... END INTERFACE` and `ENUM ... END ENUM`
+- **Functions**: SUB and FUNCTION with multi-return, BYREF, variadic (`AS ...T`) and generic (`OF T`) routines, function types, function literals, closures, DEFER
 - **Pointers**: Go-style pointer operations with `@` (address-of) and `^` (dereference)
-- **Concurrency**: Goroutines via `SPAWN`, channels with `SEND` and `RECEIVE`
+- **Concurrency**: Goroutines via `SPAWN`, channels with `SEND` and `RECEIVE`, a channel `SELECT`, `FOR EACH` over a channel
 - **JSON Support**: Native JSON type with dot notation access and helper functions
 - **HTTP / Shell**: Built-in HTTP client (CurlGet/Post/Fetch) and shell execution (Shell/Exec/Start)
-- **Go Integration**: Import and use any Go package; explicit generic instantiation via `(OF T)`
-- **Classic BASIC**: REM, REDIM/PRESERVE, STATIC, SHARED, OPTION EXPLICIT/BASE, DECLARE, CALL, LINE INPUT, WITH, single-line IF/ELSE
+- **Go Integration**: Import and use any Go package; explicit generic instantiation via `(OF T)`; `SELECT TYPE` type switches; `FOR EACH` over lists, maps, strings and channels
+- **Classic BASIC**: line numbers, GOTO/GOSUB/ON..GOTO, DATA/READ/RESTORE, PRINT USING/TAB/SPC, INPUT of several values, OPEN/PRINT #/INPUT #/CLOSE, `DIM a(10)` arrays and grids, `name$` suffixes and `LEFT$`-style functions, DEF FN, SWAP, colon-separated statements, CLS/LOCATE/COLOR, REM, REDIM/PRESERVE, STATIC, SHARED, OPTION EXPLICIT/BASE, DECLARE, CALL, LINE INPUT, WITH, single-line IF/ELSE. Names are not case-sensitive
 - **Tooling**: `dbasic fmt` formatter, `dbasic doc` Markdown generator, `dbasic test` runner with recover()
 - **Editor Support**: `dbasic-lsp` provides diagnostics, hover, completions, definition, references, rename, signatureHelp, document outline
 - **VS Code Extension**: Syntax highlighting, snippets, and LSP integration in `vscode-dbasic/`
@@ -30,12 +31,18 @@ A modern BASIC-to-Go transpiler with native JSON support, goroutines, channels, 
 git clone https://github.com/zditech/dbasic.git
 cd dbasic
 
-# Build the compiler
-go build -o dbasic ./cmd/dbasic
+# Build and install the compiler and the language server
+./install.sh          # Linux / macOS
+install.bat           # Windows
 
-# Optionally, install to your Go bin
-go install ./cmd/dbasic
+# ...or build by hand
+go build -o dbasic ./cmd/dbasic
+go build -o dbasic-lsp ./cmd/dbasic-lsp
 ```
+
+DBasic needs [Go](https://go.dev/dl/) 1.21 or later on the machine: it turns
+your program into Go and has Go build it. See [CHANGELOG.md](CHANGELOG.md)
+for what each release changed.
 
 ## Quick Start
 
@@ -98,8 +105,8 @@ DBasic is a compiler-and-runtime, so treat a `.dbas` file the way you would trea
 
 - **`build`, `run`, and `test` execute code.** They transpile to Go, run `go mod tidy` (which may **download the Go modules the program imports** from the network), and then execute the result. A hostile `.dbas` can import any Go package and run arbitrary commands — this is inherent to the language's goal of using *all* Go packages, not a bug. Do not `dbasic run` a file from an untrusted source.
 - **`check`, `fmt`, `emit`, and `doc` do not execute your program** and do not fetch modules. They only read the source (and any files it `INCLUDE`s). The `dbasic-lsp` language server likewise never executes code, fetches modules, or follows `INCLUDE` — it analyzes the open document in memory. These are safe to run on files you have not vetted.
-- **`INCLUDE` is confined to the project directory.** By default a `.dbas` file may only `INCLUDE` files at or below the directory of the top-level file passed on the command line. Absolute paths and `../` traversal (e.g. `INCLUDE "/etc/passwd"`) are rejected, so merely *checking* or *formatting* an untrusted file cannot be used to read arbitrary files off your disk. Pass `--allow-external-includes` to opt out when you have a legitimate need to include files from outside the project. (Confinement is lexical; it does not resolve symlinks that already live inside the project.)
-- **No shell injection in the toolchain.** The compiler invokes `go` with explicit arguments (never a shell string), writes generated code to a private `0700` temp directory, and applies cross-compile targets via `GOOS`/`GOARCH` environment variables. Generated Go string literals are escaped, so source text cannot break out into generated code.
+- **`INCLUDE` is confined to the project directory.** By default a `.dbas` file may only `INCLUDE` files at or below the directory of the top-level file passed on the command line. Absolute paths and `../` traversal (e.g. `INCLUDE "/etc/passwd"`) are rejected, so merely *checking* or *formatting* an untrusted file cannot be used to read arbitrary files off your disk. Pass `--allow-external-includes` to opt out when you have a legitimate need to include files from outside the project. Symbolic links are followed before the check, so a link planted inside a project cannot point an `INCLUDE` out of it.
+- **No shell injection in the toolchain.** The compiler invokes `go` with explicit arguments (never a shell string), writes generated code to a private `0700` temp directory, and applies cross-compile targets via `GOOS`/`GOARCH` environment variables. Generated Go string literals are escaped, every name written into the generated Go is restricted to the characters a name can have, and an `IMPORT` path must look like a Go package path — so source text cannot break out into generated code.
 - **`Shell()` / `ShellExec()` are your program's responsibility.** These language built-ins run commands on behalf of the *compiled program* (via `/bin/sh -c` for `Shell`). If your program passes untrusted data to them, quote/validate it yourself — `ShellExec` splits arguments on whitespace and does no quoting.
 
 ### Editor Support
@@ -127,9 +134,21 @@ DIM name AS STRING = "DBasic"
 DIM price AS DOUBLE = 19.99
 DIM active AS BOOLEAN = TRUE
 
-' Type inference with LET
-LET x = 42          ' Inferred as INTEGER
-LET message = "Hi"  ' Inferred as STRING
+' The type can come from the value
+DIM total = 0       ' INTEGER
+LET message = "Hi"  ' STRING
+
+' Several at once; classic type suffixes
+DIM x, y AS DOUBLE
+DIM name$, count%
+```
+
+A program does not need a `SUB Main` — it can simply start:
+
+```basic
+DIM total AS INTEGER
+FOR i = 1 TO 10 : total = total + i : NEXT
+PRINT "Total: "; total
 ```
 
 ### Data Types
@@ -403,12 +422,15 @@ The `examples/` directory contains sample programs:
 - `bytes.dbas` - Byte arrays and BSTRING
 - `goroutines.dbas` - Concurrency with SPAWN and channels
 - `new_features.dbas` - Slices, struct literals, APPEND
+- `classic.dbas` - Old-style BASIC: no `SUB Main`, GOSUB, DATA/READ, PRINT USING, `name$` suffixes
+- `go_power.dbas` - The Go side: INTERFACE, ENUM, generics, FOR EACH, SELECT TYPE, function values
 
 ### Application Examples
 - `edit/` - MS-DOS EDIT clone using Bubble Tea (TUI)
 - `contacts/` - Win32 GUI contacts app using Walk
 - `curl_example/` - HTTP client demo with CurlGet/CurlPost
-- `vdbterm/` - Visual Basic-style IDE for terminal UI apps
+- `DBtui/` - Visual Basic-style IDE and form designer for terminal UI apps, written in DBasic; it generates Charm-based programs (see `examples/DBtui/examples/` — including StarWord, a WordStar-style word processor)
+- `termserve/` - Serve any DBasic terminal app over SSH (see `docs/REMOTE_SERVING.md`)
 
 ### Games (`examples/games/`)
 - `bombsquad/` - BombSquad, the Windows minesweeping classic (Ebitengine)
@@ -452,8 +474,12 @@ See [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) for a comprehensive
 - Functions and subroutines
 - User-defined types and methods
 - Concurrency with goroutines and channels
-- 60+ built-in functions
+- 100+ built-in functions
+- Screen, keyboard and file I/O; DATA/READ
 - Go package integration
+- A guide for people coming from classic BASIC
+
+[docs/QUICK_REFERENCE.md](docs/QUICK_REFERENCE.md) is a shorter tour of the core.
 
 ## Project Structure
 
@@ -472,7 +498,7 @@ DBasic/
 │   ├── runtime/        # Runtime helper functions
 │   └── errors/         # Error reporting with source locations
 ├── docs/               # Language reference and integration guides
-├── examples/           # Example programs (and VDBTerm IDE)
+├── examples/           # Example programs (and the DBtui IDE)
 ├── vscode-dbasic/      # VS Code extension (syntax + snippets + LSP integration)
 └── README.md
 ```
@@ -490,9 +516,19 @@ go build -o dbasic ./cmd/dbasic
 go install ./cmd/dbasic
 ```
 
+## Testing
+
+```bash
+GOWORK=off go test ./pkg/... ./cmd/...   # compiler tests, incl. programs that are built and run
+tools/verify.sh                          # all of it: tests, every example, cross-builds,
+                                         # Windows runs under Wine, the DBtui suites
+```
+
+`.github/workflows/ci.yml` runs the tests on Linux, macOS and Windows.
+
 ## License
 
-MIT License
+MIT License — see [LICENSE](LICENSE).
 
 ## Contributing
 

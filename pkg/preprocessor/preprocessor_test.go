@@ -85,3 +85,29 @@ func TestIncludeTraversalAllowedWithFlag(t *testing.T) {
 		t.Fatalf("external include not expanded:\n%s", res.Source)
 	}
 }
+
+// A symbolic link inside the project that points out of it must not be a
+// way round the INCLUDE confinement: a project fetched from elsewhere can
+// carry such a link, and `dbasic check` would then read whatever it names.
+func TestIncludeThroughSymlinkIsConfined(t *testing.T) {
+	outside := t.TempDir()
+	project := t.TempDir()
+	secret := filepath.Join(outside, "secret.dbas")
+	if err := os.WriteFile(secret, []byte("' secret contents\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(project, "link")); err != nil {
+		t.Skip("cannot create symbolic links here: " + err.Error())
+	}
+	main := filepath.Join(project, "main.dbas")
+	src := "INCLUDE \"link/secret.dbas\"\nSUB Main()\nEND SUB\n"
+	if err := os.WriteFile(main, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pp := New(project)
+	result, err := pp.Process(main)
+	if err == nil && result != nil && strings.Contains(string(result.Source), "secret contents") {
+		t.Fatal("INCLUDE followed a symbolic link out of the project directory")
+	}
+}

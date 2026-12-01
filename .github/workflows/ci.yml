@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: test -z "$(gofmt -l pkg cmd)"
+      - name: Vet
+        run: go vet ./pkg/... ./cmd/...
+      # Includes the end-to-end tests, which build and run real DBasic
+      # programs, the damaged-input tests and the code-injection tests.
+      - name: Test
+        run: go test ./pkg/... ./cmd/...
+      - name: Build the compiler and the language server
+        run: |
+          go build -o dbasic ./cmd/dbasic
+          go build -o dbasic-lsp ./cmd/dbasic-lsp
+      - name: Build every tutorial example
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for f in examples/*.dbas; do
+            case "$f" in examples/slice_test.dbas) continue;; esac
+            ./dbasic build "$f" -o /tmp/example_out
+          done

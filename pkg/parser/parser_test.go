@@ -395,8 +395,8 @@ func TestParseImportWithAlias(t *testing.T) {
 
 func TestParsePrintStatement(t *testing.T) {
 	tests := []struct {
-		input         string
-		valueCount    int
+		input          string
+		valueCount     int
 		separatorCount int
 	}{
 		{`PRINT "Hello"`, 1, 0},

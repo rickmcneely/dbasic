@@ -1,0 +1,156 @@
+' Each line here backs a statement made in docs/LANGUAGE_REFERENCE.md.
+OPTION BASE 0
+IMPORT "strings"
+IMPORT "time"
+IMPORT "cmp"
+
+DIM total AS INTEGER
+
+ENUM Color
+    Red
+    Green
+    Blue = 10
+    Violet
+END ENUM
+
+TYPE Account
+    Owner AS STRING `json:"owner"`
+    secret AS STRING `json:"-"`
+    X, Y AS DOUBLE
+END TYPE
+
+TYPE Base
+    ID AS INTEGER
+END TYPE
+SUB (b AS POINTER TO Base) SetID(n AS INTEGER)
+    b.ID = n
+END SUB
+TYPE Customer
+    EMBED Base
+    Name AS STRING
+END TYPE
+
+DEF FNshout$(s$) = UCASE$(s$) + "!"
+
+FUNCTION Same(OF T AS COMPARABLE)(a AS T, b AS T) AS BOOLEAN
+    RETURN a = b
+END FUNCTION
+
+FUNCTION Largest(OF T AS cmp.Ordered)(items AS ...T) AS T
+    DIM best AS T = items[0]
+    FOR EACH item IN items
+        IF item > best THEN best = item
+    NEXT
+    RETURN best
+END FUNCTION
+
+FUNCTION Describe(v AS ANY) AS STRING
+    SELECT TYPE n = v
+        CASE INTEGER
+            RETURN "int " & n + 1
+        CASE ELSE
+            RETURN "other"
+    END SELECT
+END FUNCTION
+
+SUB ShowResult()
+    PRINT "The total is "; total
+END SUB
+
+' --- the program starts here ---
+FOR i = 1 TO 10
+    total = total + i
+NEXT
+ShowResult
+
+IF total GOTO Skip
+PRINT "not reached"
+Skip:
+IF total > 9 THEN 200
+PRINT "not reached either"
+200 PRINT "line 200"
+
+FOR EACH i IN 3 : PRINT i; : NEXT : PRINT
+
+DIM grade AS STRING = "c"
+SELECT CASE grade
+    CASE "a" TO "m"
+        PRINT "first half"
+    CASE ELSE
+        PRINT "second half"
+END SELECT
+
+DIM x, y, z AS INTEGER
+x, y, z = 1, 2, 3
+PRINT x + y + z
+
+DIM hash AS [32]BYTE
+hash[31] = 7
+PRINT Len(hash); hash[31]
+
+DIM a AS DOUBLE, b AS DOUBLE
+INPUT "Point: "; a, b
+PRINT a + b
+DIM count AS INTEGER
+INPUT "Count: "; count
+PRINT count * 2
+
+PRINT USING "###"; 7
+PRINT USING "[##.#]"; 123456.78
+
+DIM ms AS INTEGER = 1500
+DIM d AS time.Duration = time.Duration(ms) * time.Millisecond
+PRINT d
+DIM port AS UINT16 = UINT16(8080)
+DIM letter AS BYTE = BYTE(65)
+PRINT port; " "; letter; " "; STRING([]BYTE{letter})
+
+DIM c AS Color = Green
+IF c = Green THEN PRINT "go "; Violet
+
+PRINT Same(1, 1); Same("a", "b"); " "; Largest(2.5, 1.5); " "; Describe(41); " "; Describe("x")
+PRINT FNshout$("hello")
+
+DIM items = strings.Fields("one two three")
+PRINT Len(items); " "; items[1]
+
+DIM scores(10) AS INTEGER
+scores(10) = 5
+REDIM scores(20)
+PRINT UBound(scores); scores(10)
+DIM names(2) AS STRING
+names(2) = "kept"
+REDIM PRESERVE names(5)
+PRINT names(2); Len(names)
+
+DIM cust AS Customer
+cust.SetID(7)
+PRINT cust.ID
+
+DIM acct AS Account = Account{Owner: "me", secret: "s", X: 1.5}
+PRINT acct.Owner; acct.X + acct.Y
+
+DIM timeout AS CHAN OF BOOLEAN = MAKE_CHAN(CHAN OF BOOLEAN, 1)
+DIM control AS CHAN OF STRING = MAKE_CHAN(STRING, 1)
+SEND TRUE TO timeout
+SELECT
+    CASE RECEIVE FROM timeout
+        PRINT "gave up"
+    CASE RECEIVE msg, ok FROM control
+        PRINT msg; ok
+END SELECT
+CLOSE(control)
+SELECT
+    CASE RECEIVE msg, ok FROM control
+        PRINT "["; msg; "]"; ok
+    CASE ELSE
+        PRINT "nothing ready"
+END SELECT
+
+DIM flags AS INTEGER = 12
+PRINT flags << 2; " "; flags >> 1; " "; BitAnd(flags, 4); " "; "Next: " & flags + 1
+DIM s AS STRING = "ab"
+s &= 3
+s += "c"
+PRINT s; " "; IIf(flags > 10, "big", "small"); " "; IIf(0, 1, 2.5)
+SLEEP 0

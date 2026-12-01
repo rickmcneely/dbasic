@@ -1,0 +1,196 @@
+' ============================================================================
+' go_power.dbas - the Go side of DBasic
+' ============================================================================
+' DBasic programs become Go programs, so everything Go can do is within
+' reach. This example tours the pieces that have no place in 1980s BASIC:
+'
+'     INTERFACE and ENUM          FOR EACH over lists and maps
+'     methods on your own types   SELECT TYPE (what is inside an ANY?)
+'     generic routines and types  function values
+'     any-number-of-arguments     Go packages, used directly
+'
+' Run it with:   dbasic run go_power.dbas
+' ============================================================================
+
+IMPORT "sort"
+IMPORT "strings"
+IMPORT "cmp"
+
+' ---------------------------------------------------------------------------
+' ENUM: a run of whole-number constants, counting up from 0.
+' ---------------------------------------------------------------------------
+ENUM Suit
+    Clubs
+    Diamonds
+    Hearts
+    Spades
+END ENUM
+
+' ---------------------------------------------------------------------------
+' INTERFACE: a list of methods. Any type that has them all "is" a Shape -
+' nothing has to be declared on the type itself.
+' ---------------------------------------------------------------------------
+INTERFACE Shape
+    FUNCTION Area() AS DOUBLE
+    FUNCTION Name() AS STRING
+END INTERFACE
+
+TYPE Circle
+    Radius AS DOUBLE
+END TYPE
+
+TYPE Rect
+    Width, Height AS DOUBLE          ' two fields sharing one type
+END TYPE
+
+FUNCTION (c AS Circle) Area() AS DOUBLE
+    RETURN 3.14159 * c.Radius * c.Radius
+END FUNCTION
+
+FUNCTION (c AS Circle) Name() AS STRING
+    RETURN "circle"
+END FUNCTION
+
+FUNCTION (r AS Rect) Area() AS DOUBLE
+    RETURN r.Width * r.Height
+END FUNCTION
+
+FUNCTION (r AS Rect) Name() AS STRING
+    RETURN "rectangle"
+END FUNCTION
+
+' ---------------------------------------------------------------------------
+' A new type made from an existing one. It can have methods too.
+' ---------------------------------------------------------------------------
+TYPE Celsius AS DOUBLE
+
+FUNCTION (c AS Celsius) Fahrenheit() AS DOUBLE
+    RETURN c * 9 / 5 + 32
+END FUNCTION
+
+' ---------------------------------------------------------------------------
+' A generic type: written once, used for any kind of item. T stands for
+' "whatever type this particular stack holds".
+' ---------------------------------------------------------------------------
+TYPE Stack(OF T)
+    items AS []T
+END TYPE
+
+SUB (s AS POINTER TO Stack OF T) Push(item AS T)
+    APPEND(s.items, item)
+END SUB
+
+FUNCTION (s AS POINTER TO Stack OF T) Pop() AS T
+    DIM top AS T = s.items[Len(s.items) - 1]
+    s.items = s.items[:Len(s.items) - 1]
+    RETURN top
+END FUNCTION
+
+' ---------------------------------------------------------------------------
+' A generic routine that takes any number of arguments. cmp.Ordered is Go's
+' way of saying "a type that < and > work on".
+' ---------------------------------------------------------------------------
+FUNCTION Largest(OF T AS cmp.Ordered)(items AS ...T) AS T
+    DIM best AS T = items[0]
+    FOR EACH item IN items
+        IF item > best THEN best = item
+    NEXT
+    RETURN best
+END FUNCTION
+
+' ---------------------------------------------------------------------------
+' A routine that takes another routine as an argument.
+' ---------------------------------------------------------------------------
+FUNCTION Twice(f AS FUNCTION(INTEGER) AS INTEGER, x AS INTEGER) AS INTEGER
+    RETURN f(f(x))
+END FUNCTION
+
+' ---------------------------------------------------------------------------
+' SELECT TYPE looks inside an ANY value. In each CASE the variable has that
+' CASE's type, so its own operations are available.
+' ---------------------------------------------------------------------------
+FUNCTION Describe(v AS ANY) AS STRING
+    SELECT TYPE v
+        CASE INTEGER
+            RETURN "the whole number " & v
+        CASE STRING
+            RETURN "the text '" & v & "' (" & Len(v) & " letters)"
+        CASE Shape
+            RETURN "a " & v.Name() & " of area " & v.Area()
+        CASE NIL
+            RETURN "nothing at all"
+        CASE ELSE
+            RETURN "something else"
+    END SELECT
+END FUNCTION
+
+SUB Main()
+    PRINT "=== ENUM ==="
+    DIM trump AS Suit = Hearts
+    PRINT "Hearts is number "; trump; "; Spades is "; Spades
+    PRINT
+
+    PRINT "=== INTERFACE ==="
+    ' A list of Shapes may hold any mixture of types that are Shapes.
+    DIM shapes AS []Shape
+    APPEND(shapes, Circle{Radius: 1})
+    APPEND(shapes, Rect{Width: 3, Height: 4})
+    FOR EACH s IN shapes
+        PRINT "A "; s.Name(); " with area "; s.Area()
+    NEXT
+    PRINT
+
+    PRINT "=== FOR EACH over a map ==="
+    DIM ages AS MAP OF STRING TO INTEGER
+    ages["Ann"] = 31
+    ages["Bob"] = 27
+    ages["Cy"] = 45
+    ' A map has no order of its own, so collect the keys and sort them.
+    DIM names AS []STRING
+    FOR EACH name IN ages
+        APPEND(names, name)
+    NEXT
+    sort.Strings(names)
+    FOR EACH name IN names
+        PRINT name; " is "; ages[name]
+    NEXT
+    ' Looking up a key that may not be there:
+    DIM age AS INTEGER, found AS BOOLEAN
+    age, found = ages["Zed"]
+    PRINT "Zed listed? "; found
+    PRINT
+
+    PRINT "=== A type of your own from an existing one ==="
+    DIM oven AS Celsius = 180
+    PRINT oven; " C is "; oven.Fahrenheit(); " F"
+    PRINT
+
+    PRINT "=== Generic type ==="
+    DIM words AS Stack OF STRING
+    words.Push("first")
+    words.Push("second")
+    PRINT "Popped: "; words.Pop(); ", then "; words.Pop()
+    PRINT
+
+    PRINT "=== Generic routine, any number of arguments ==="
+    PRINT Largest(3, 9, 4); " "; Largest("pear", "apple", "zebra"); " "; Largest(2.5, 1.5)
+    PRINT
+
+    PRINT "=== Function values ==="
+    DIM addThree AS FUNCTION(INTEGER) AS INTEGER = FUNCTION(n AS INTEGER) AS INTEGER
+        RETURN n + 3
+    END FUNCTION
+    PRINT "Twice(addThree, 10) = "; Twice(addThree, 10)
+    PRINT
+
+    PRINT "=== SELECT TYPE ==="
+    PRINT Describe(42)
+    PRINT Describe("hello")
+    PRINT Describe(Circle{Radius: 2})
+    PRINT Describe(NIL)
+    PRINT Describe(1.5)
+    PRINT
+
+    PRINT "=== A Go package, used directly ==="
+    PRINT strings.ToUpper("shouting"); " "; strings.Repeat("ab", 3)
+END SUB

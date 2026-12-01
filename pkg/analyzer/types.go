@@ -17,19 +17,19 @@ const (
 	TypeString
 	TypeBoolean
 	TypeJSON
-	TypeBytes     // Byte array (Go []byte) - also BSTRING
+	TypeBytes // Byte array (Go []byte) - also BSTRING
 	TypePointer
 	TypeChannel
 	TypeArray
 	TypeSlice
 	TypeVoid
-	TypeAny       // For Go interface{} interop
-	TypeError     // For Go error type
+	TypeAny   // For Go interface{} interop
+	TypeError // For Go error type
 	TypeFunction
 	TypeSub
-	TypeStruct    // User-defined struct type
-	TypeExternal  // External Go type (e.g., tea.Cmd)
-	TypeMap       // map[K]V
+	TypeStruct   // User-defined struct type
+	TypeExternal // External Go type (e.g., tea.Cmd)
+	TypeMap      // map[K]V
 )
 
 // StructField represents a field in a struct type
@@ -52,6 +52,13 @@ type Type struct {
 	PackageAlias string         // For external types: the alias used in code (e.g., "tea")
 	Variadic     bool           // True if function accepts variable arguments
 	KeyType      *Type          // For map types
+
+	// GoName is the exact Go type for the numeric types that share a Kind
+	// with INTEGER but are not Go's int: "byte", "uint16", "int32" ...
+	// Empty for the plain types, whose Go name follows from Kind.
+	GoName string
+	// Embedded lists the types a struct embeds (EMBED lines), by name.
+	Embedded []string
 }
 
 // Predefined types
@@ -67,7 +74,62 @@ var (
 	VoidType    = &Type{Kind: TypeVoid, Name: "VOID"}
 	AnyType     = &Type{Kind: TypeAny, Name: "ANY"}
 	ErrorType   = &Type{Kind: TypeError, Name: "ERROR"}
+
+	// Go's sized numbers. They behave as integers in DBasic; the code
+	// generator converts between them and INTEGER where the two meet.
+	ByteType = &Type{Kind: TypeInteger, Name: "BYTE", GoName: "byte"}
+	RuneType = &Type{Kind: TypeInteger, Name: "RUNE", GoName: "rune"}
 )
+
+// sizedTypes are the Go number types that have no classic BASIC name.
+var sizedTypes = map[string]*Type{
+	"BYTE":    ByteType,
+	"UINT8":   {Kind: TypeInteger, Name: "UINT8", GoName: "uint8"},
+	"RUNE":    RuneType,
+	"INT8":    {Kind: TypeInteger, Name: "INT8", GoName: "int8"},
+	"INT16":   {Kind: TypeInteger, Name: "INT16", GoName: "int16"},
+	"INT32":   {Kind: TypeInteger, Name: "INT32", GoName: "int32"},
+	"UINT":    {Kind: TypeInteger, Name: "UINT", GoName: "uint"},
+	"UINT16":  {Kind: TypeInteger, Name: "UINT16", GoName: "uint16"},
+	"UINT32":  {Kind: TypeInteger, Name: "UINT32", GoName: "uint32"},
+	"UINT64":  {Kind: TypeInteger, Name: "UINT64", GoName: "uint64"},
+	"UINTPTR": {Kind: TypeInteger, Name: "UINTPTR", GoName: "uintptr"},
+}
+
+// IsCoreTypeName reports whether name is one of DBasic's own type words,
+// which a program cannot redefine. The Go-flavoured names (BYTE, INT64,
+// UINT16 ...) are not core: a program's own TYPE of that name comes first.
+func IsCoreTypeName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "INTEGER", "LONG", "SINGLE", "DOUBLE", "STRING", "BOOLEAN", "JSON",
+		"BYTES", "BSTRING", "VOID", "ANY", "ERROR":
+		return true
+	}
+	return false
+}
+
+// NumGoName returns the Go type of a numeric type ("int", "float64",
+// "byte" ...), or "" if the type is not a number.
+func NumGoName(t *Type) string {
+	if t == nil {
+		return ""
+	}
+	if t.GoName != "" {
+		return t.GoName
+	}
+
+	switch t.Kind {
+	case TypeInteger:
+		return "int"
+	case TypeLong:
+		return "int64"
+	case TypeSingle:
+		return "float32"
+	case TypeDouble:
+		return "float64"
+	}
+	return ""
+}
 
 // TypeFromName returns a Type for the given type name
 func TypeFromName(name string) *Type {
@@ -94,7 +156,18 @@ func TypeFromName(name string) *Type {
 		return AnyType
 	case "ERROR":
 		return ErrorType
+	case "INT":
+		return IntegerType
+	case "INT64":
+		return LongType
+	case "FLOAT32":
+		return SingleType
+	case "FLOAT64":
+		return DoubleType
 	default:
+		if t, ok := sizedTypes[strings.ToUpper(name)]; ok {
+			return t
+		}
 		return nil
 	}
 }
@@ -272,6 +345,10 @@ func (t *Type) GoType() string {
 	if t == nil {
 		return "interface{}"
 	}
+	// BYTE, UINT16 and the like carry their exact Go name.
+	if t.GoName != "" && t.Kind != TypeStruct {
+		return t.GoName
+	}
 
 	switch t.Kind {
 	case TypeInteger:
@@ -307,7 +384,7 @@ func (t *Type) GoType() string {
 	case TypeStruct:
 		return t.Name
 	case TypeExternal:
-		return t.Name  // e.g., "tea.Cmd"
+		return t.Name // e.g., "tea.Cmd"
 	default:
 		return "interface{}"
 	}
@@ -358,6 +435,11 @@ func (t *Type) IsCompatibleWith(other *Type) bool {
 		return true
 	}
 
+	// BYTES and a list of BYTE are the same thing in Go ([]byte).
+	if isByteList(t) && isByteList(other) {
+		return true
+	}
+
 	// Any type is compatible with everything
 	if t.Kind == TypeAny || other.Kind == TypeAny {
 		return true
@@ -380,10 +462,27 @@ func (t *Type) IsCompatibleWith(other *Type) bool {
 	return false
 }
 
+func isByteList(t *Type) bool {
+	if t.Kind == TypeBytes {
+		return true
+	}
+	if (t.Kind == TypeSlice || t.Kind == TypeArray) && t.ElementType != nil {
+		name := NumGoName(t.ElementType)
+		return t.ElementType.Kind == TypeInteger && (name == "byte" || name == "uint8")
+	}
+	return false
+}
+
 // PromoteNumeric returns the promoted type for numeric operations
 func PromoteNumeric(t1, t2 *Type) *Type {
 	if !t1.IsNumeric() || !t2.IsNumeric() {
 		return nil
+	}
+
+	// Two numbers of the very same Go type stay that type (two BYTEs, two
+	// of a program's own TYPE Celsius AS DOUBLE).
+	if NumGoName(t1) == NumGoName(t2) {
+		return t1
 	}
 
 	// If either is double, result is double
@@ -396,12 +495,17 @@ func PromoteNumeric(t1, t2 *Type) *Type {
 		return SingleType
 	}
 
+	// Two whole numbers of the very same Go type stay that type.
+	if NumGoName(t1) == NumGoName(t2) {
+		return t1
+	}
+
 	// If either is long, result is long
 	if t1.Kind == TypeLong || t2.Kind == TypeLong {
 		return LongType
 	}
 
-	// Both are integer
+	// Otherwise (INTEGER with BYTE, UINT16 with INT32 ...) meet at INTEGER.
 	return IntegerType
 }
 

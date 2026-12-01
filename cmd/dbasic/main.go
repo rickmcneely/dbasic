@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,9 +22,10 @@ import (
 	"github.com/zditech/dbasic/pkg/preprocessor"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 var (
+	programArgs           []string // arguments for the program `dbasic run` starts
 	debugMode             bool
 	verboseMode           bool
 	outputFile            string
@@ -53,60 +55,48 @@ func main() {
 	flagSet.BoolVar(&fmtList, "l", false, "List files whose formatting differs from the formatter's output (fmt only)")
 	flagSet.BoolVar(&allowExternalIncludes, "allow-external-includes", false, "Permit INCLUDE of files outside the project directory (absolute paths or ../ traversal). Off by default for safety.")
 
+	// Flags and file names may come in either order: `dbasic fmt -w a.dbas`
+	// and `dbasic fmt a.dbas -w` mean the same.
+	// Everything after a lone `--` belongs to the program being run:
+	//     dbasic run notes.dbas -- todo.txt --verbose
+	cmdArgs := os.Args[2:]
+	for i, a := range cmdArgs {
+		if a == "--" {
+			programArgs = cmdArgs[i+1:]
+			cmdArgs = cmdArgs[:i]
+			break
+		}
+	}
+	flags, files := splitArgs(flagSet, cmdArgs)
+	needFile := func(usage string) string {
+		flagSet.Parse(flags)
+		if len(files) == 0 {
+			errorf("no input file specified")
+			fmt.Fprintln(os.Stderr, "Usage: "+usage)
+			os.Exit(1)
+		}
+		return files[0]
+	}
+
 	switch command {
 	case "build":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic build [-o output] [-debug] <file.dbas>")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		build(os.Args[2], outputFile)
+		build(needFile("dbasic build [-o output] [-debug] [--target os/arch] [--offline] <file.dbas>"), outputFile)
 	case "run":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic run [-debug] <file.dbas>")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		run(os.Args[2])
+		run(needFile("dbasic run [-debug] <file.dbas> [-- program arguments]"))
 	case "emit":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic emit [-debug] <file.dbas>")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		emit(os.Args[2])
+		emit(needFile("dbasic emit [-debug] <file.dbas>"))
 	case "check":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic check <file.dbas>")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		check(os.Args[2])
+		check(needFile("dbasic check <file.dbas>"))
 	case "fmt", "format":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic fmt [-w] [-l] <file.dbas>...")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		formatFiles(append([]string{os.Args[2]}, flagSet.Args()...))
+		needFile("dbasic fmt [-w] [-l] <file.dbas>...")
+		formatFiles(files)
 	case "doc":
-		if len(os.Args) < 3 {
-			errorf("no input file specified")
-			fmt.Fprintln(os.Stderr, "Usage: dbasic doc [-o output.md] <file.dbas>")
-			os.Exit(1)
-		}
-		flagSet.Parse(os.Args[3:])
-		docFile(os.Args[2], outputFile)
+		docFile(needFile("dbasic doc [-o output.md] <file.dbas>"), outputFile)
 	case "test":
+		flagSet.Parse(flags)
 		path := "."
-		if len(os.Args) >= 3 {
-			path = os.Args[2]
-			flagSet.Parse(os.Args[3:])
+		if len(files) > 0 {
+			path = files[0]
 		}
 		testCommand(path)
 	case "version", "-version", "--version":
@@ -116,6 +106,7 @@ func main() {
 	default:
 		// Treat as file if it ends with .dbas
 		if strings.HasSuffix(command, ".dbas") {
+			programArgs = os.Args[2:]
 			run(command)
 		} else {
 			errorf("unknown command: %s", command)
@@ -123,6 +114,36 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+// splitArgs separates a command's flags from its file names, so that they
+// can be given in any order. A flag that takes a value (-o out, --target
+// os/arch) keeps the argument that follows it.
+func splitArgs(fs *flag.FlagSet, args []string) (flags, files []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if len(arg) < 2 || arg[0] != '-' {
+			files = append(files, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		name := strings.TrimLeft(arg, "-")
+		if strings.Contains(name, "=") {
+			continue // -o=out carries its own value
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue // unknown: flag.Parse reports it
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, files
 }
 
 // errorf prints an error message to stderr
@@ -426,6 +447,7 @@ func printUsage() {
 	fmt.Println("  dbasic build hello.dbas           # Creates hello executable")
 	fmt.Println("  dbasic build -o myapp hello.dbas  # Creates myapp executable")
 	fmt.Println("  dbasic run hello.dbas             # Compile and run")
+	fmt.Println("  dbasic run notes.dbas -- a.txt    # ...passing arguments to the program")
 	fmt.Println("  dbasic emit hello.dbas            # Print Go code to stdout")
 	fmt.Println("  dbasic check hello.dbas           # Syntax/semantic check only")
 }
@@ -436,6 +458,39 @@ type CompileResult struct {
 	SourceFile string
 	Errors     []CompileError
 	Warnings   []CompileError
+	// Pins are the module versions the program asked for by writing
+	// IMPORT "path@version", in source order ("path@version" each).
+	Pins []string
+}
+
+// modulePins collects the IMPORT "path@version" requests of a program.
+func modulePins(program *parser.Program) []string {
+	var pins []string
+	for _, st := range program.Statements {
+		if imp, ok := st.(*parser.ImportStatement); ok && imp != nil && imp.Version != "" {
+			pins = append(pins, imp.Package+"@"+imp.Version)
+		}
+	}
+	return pins
+}
+
+// applyModulePins makes the temporary Go module use exactly the versions
+// the program pinned. It runs before `go mod tidy`, which then keeps them
+// (tidy adds what is missing; it does not move what is already required).
+// Without a pin a build takes whatever version is newest that day.
+func applyModulePins(dir string, pins []string, env []string) error {
+	for _, pin := range pins {
+		get := exec.Command("go", "get", pin)
+		get.Dir = dir
+		get.Env = env
+		filter := &goToolFilter{out: os.Stderr}
+		get.Stderr = filter
+		if err := get.Run(); err != nil {
+			filter.Flush()
+			return fmt.Errorf("pinning %s: %v", pin, err)
+		}
+	}
+	return nil
 }
 
 // CompileError represents a compilation error with location
@@ -484,6 +539,7 @@ func compile(filename string) (*CompileResult, error) {
 	// Parse
 	p := parser.New(l)
 	program := p.ParseProgram()
+	p.WrapTopLevel(program)
 
 	if len(p.Errors()) > 0 {
 		for _, e := range p.Errors() {
@@ -529,8 +585,10 @@ func compile(filename string) (*CompileResult, error) {
 	g := codegen.New(program, symbols)
 	g.SetDebugMode(debugMode)
 	g.SetTypeRegistry(a.TypeRegistry())
+	g.SetInfo(a.Info())
 	g.SetSourceFile(filepath.Base(filename)) // Set source file for error messages
 	result.GoCode = g.Generate()
+	result.Pins = modulePins(program)
 
 	infof("generated %d bytes of Go code", len(result.GoCode))
 
@@ -644,6 +702,7 @@ func runTestFile(filename string) (passed, failed int, err error) {
 	l := lexer.New(source)
 	p := parser.New(l)
 	program := p.ParseProgram()
+	p.WrapTopLevel(program)
 	if len(p.Errors()) > 0 {
 		return 0, 0, fmt.Errorf("parse errors: %v", p.Errors())
 	}
@@ -671,6 +730,7 @@ func runTestFile(filename string) (passed, failed int, err error) {
 
 	g := codegen.New(program, symbols)
 	g.SetTypeRegistry(a.TypeRegistry())
+	g.SetInfo(a.Info())
 	g.SetSourceFile(filepath.Base(filename))
 	g.SetTestMode(testNames)
 	goCode := g.Generate()
@@ -687,6 +747,9 @@ func runTestFile(filename string) (passed, failed int, err error) {
 	cmdInit := exec.Command("go", "mod", "init", "dbasic_test")
 	cmdInit.Dir = tempDir
 	if err := cmdInit.Run(); err != nil {
+		return 0, 0, err
+	}
+	if err := applyModulePins(tempDir, modulePins(program), os.Environ()); err != nil {
 		return 0, 0, err
 	}
 	cmdTidy := exec.Command("go", "mod", "tidy")
@@ -776,10 +839,40 @@ func emitDocFor(sb *strings.Builder, st parser.Statement, comments map[int]strin
 		heading = "type " + s.Name.Value
 		line = s.Token.Line
 		sig = "TYPE " + s.Name.Value + "\n"
+		for _, e := range s.Embedded {
+			sig += "    EMBED " + e.TypeName + "\n"
+		}
 		for _, f := range s.Fields {
-			sig += "    DIM " + f.Name.Value + " AS " + typeSpecStr(f.Type) + "\n"
+			sig += "    " + f.Name.Value + " AS " + typeSpecStr(f.Type) + "\n"
 		}
 		sig += "END TYPE"
+	case *parser.InterfaceStatement:
+		heading = "interface " + s.Name.Value
+		line = s.Token.Line
+		sig = "INTERFACE " + s.Name.Value + "\n"
+		for _, e := range s.Embedded {
+			sig += "    EMBED " + e + "\n"
+		}
+		for _, m := range s.Methods {
+			word := "FUNCTION "
+			if len(m.ReturnTypes) == 0 {
+				word = "SUB "
+			}
+			sig += "    " + word + m.Name.Value + paramSigDoc(m.Params) + retSigDoc(m.ReturnTypes) + "\n"
+		}
+		sig += "END INTERFACE"
+	case *parser.EnumStatement:
+		heading = "enum " + s.Name.Value
+		line = s.Token.Line
+		sig = "ENUM " + s.Name.Value + "\n"
+		for _, m := range s.Members {
+			sig += "    " + m.Name.Value
+			if m.Value != nil {
+				sig += " = " + m.Value.String()
+			}
+			sig += "\n"
+		}
+		sig += "END ENUM"
 	case *parser.SubStatement:
 		heading = "sub " + s.Name.Value
 		line = s.Token.Line
@@ -800,11 +893,21 @@ func emitDocFor(sb *strings.Builder, st parser.Statement, comments map[int]strin
 	case *parser.ConstStatement:
 		heading = "const " + s.Name.Value
 		line = s.Token.Line
-		sig = "CONST " + s.Name.Value + " AS " + typeSpecStr(s.Type)
+		sig = "CONST " + s.Name.Value
+		if s.Type != nil {
+			sig += " AS " + typeSpecStr(s.Type)
+		} else if s.Value != nil {
+			sig += " = " + s.Value.String()
+		}
 	case *parser.DimStatement:
 		heading = "var " + s.Name.Value
 		line = s.Token.Line
-		sig = "DIM " + s.Name.Value + " AS " + typeSpecStr(s.Type)
+		sig = "DIM " + s.Name.Value
+		if s.Type != nil {
+			sig += " AS " + typeSpecStr(s.Type)
+		} else if s.Value != nil {
+			sig += " = " + s.Value.String()
+		}
 	default:
 		return
 	}
@@ -989,6 +1092,12 @@ func build(filename, outputName string) {
 			infof("offline: pinned %d cached module(s)", len(requires))
 		}
 		tidyEnv = append(tidyEnv, "GOPROXY=off", "GOSUMDB=off", "GOFLAGS=-mod=mod")
+	}
+
+	// Versions the program pinned with IMPORT "path@version" go in first.
+	if err := applyModulePins(tempDir, result.Pins, tidyEnv); err != nil {
+		errorf("%v", err)
+		os.Exit(1)
 	}
 
 	// Run go mod tidy to fetch dependencies
@@ -1286,6 +1395,12 @@ func run(filename string) {
 		os.Exit(1)
 	}
 
+	// Versions the program pinned with IMPORT "path@version" go in first.
+	if err := applyModulePins(tempDir, result.Pins, os.Environ()); err != nil {
+		errorf("%v", err)
+		os.Exit(1)
+	}
+
 	// Run go mod tidy to fetch dependencies
 	modTidy := exec.Command("go", "mod", "tidy")
 	modTidy.Dir = tempDir
@@ -1300,20 +1415,33 @@ func run(filename string) {
 	tidyFilter.Flush()
 
 	// Run the program
-	cmd := exec.Command("go", "run", ".")
-	cmd.Dir = tempDir
+	// Build, then run the program from the directory the user is in (so the
+	// files it opens are found where they expect) with their arguments.
+	binary := filepath.Join(tempDir, "program")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	buildCmd := exec.Command("go", "build", "-o", binary, ".")
+	buildCmd.Dir = tempDir
+	buildFilter := &goToolFilter{out: os.Stderr}
+	buildCmd.Stderr = buildFilter
+	if err := buildCmd.Run(); err != nil {
+		buildFilter.Flush()
+		errorf("building: %v", err)
+		os.Exit(1)
+	}
+	buildFilter.Flush()
+
+	cmd := exec.Command(binary, programArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
-	runFilter := &goToolFilter{out: os.Stderr}
-	cmd.Stderr = runFilter
+	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		runFilter.Flush()
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			os.Exit(exitErr.ExitCode())
 		}
 		errorf("running program: %v", err)
 		os.Exit(1)
 	}
-	runFilter.Flush()
 }

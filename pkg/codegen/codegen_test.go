@@ -19,6 +19,7 @@ func compile(input string) string {
 	symbols, _ := a.Analyze(program)
 
 	g := New(program, symbols)
+	g.SetInfo(a.Info())
 	return g.Generate()
 }
 
@@ -61,7 +62,8 @@ END FUNCTION`
 
 	code := compile(input)
 
-	if !strings.Contains(code, "func Add(a int, b int) int") {
+	// The result is named so that EXIT FUNCTION and a bare RETURN are valid Go.
+	if !strings.Contains(code, "func Add(a int, b int) (dbResult int)") {
 		t.Errorf("expected function signature, got:\n%s", code)
 	}
 
@@ -416,7 +418,8 @@ func TestGenerateArrayDeclaration(t *testing.T) {
 		t.Errorf("expected slice type, got:\n%s", code)
 	}
 
-	if !strings.Contains(code, "make([]int, 10)") {
+	// DIM arr(10) has elements 0 to 10, as in classic BASIC: eleven of them.
+	if !strings.Contains(code, "make([]int, 11)") {
 		t.Errorf("expected make call, got:\n%s", code)
 	}
 }
@@ -441,7 +444,7 @@ END FUNCTION`
 
 	code := compile(input)
 
-	if !strings.Contains(code, "(int, bool)") {
+	if !strings.Contains(code, "(dbResult1 int, dbResult2 bool)") {
 		t.Errorf("expected multiple return types, got:\n%s", code)
 	}
 
@@ -795,6 +798,10 @@ func TestEveryBuiltinCanBeEmitted(t *testing.T) {
 		"Errorf":   true,
 		"Printf":   true,
 		"Sprintf":  true,
+		// Written out in place: len(x)-1, the option base, clear(x).
+		"UBound": true,
+		"LBound": true,
+		"Erase":  true,
 	}
 
 	var missing []string

@@ -9,11 +9,11 @@ import (
 
 // Analyzer performs semantic analysis on the AST
 type Analyzer struct {
-	symbols  *SymbolTable
-	types    *TypeRegistry
-	errors   []string
-	program  *parser.Program
-	lines    []string // source lines for error context
+	symbols *SymbolTable
+	types   *TypeRegistry
+	errors  []string
+	program *parser.Program
+	lines   []string // source lines for error context
 
 	// Enclosing-function return signature, for RETURN checking. Set on
 	// entry to each SUB/FUNCTION/METHOD/lambda body and restored on exit
@@ -25,6 +25,13 @@ type Analyzer struct {
 	// How many loops enclose the statement being analysed. CONTINUE is only
 	// legal inside a loop, and this is how we know.
 	loopDepth int
+
+	// Side tables for the code generator (see Info).
+	info *Info
+
+	// Type parameters of the generic routine being analysed, upper-cased
+	// name -> the name as declared. Inside it, `T` is a type.
+	typeParams map[string]string
 }
 
 // New creates a new Analyzer
@@ -33,6 +40,10 @@ func New() *Analyzer {
 		symbols: NewSymbolTable(),
 		types:   NewTypeRegistry(),
 		errors:  []string{},
+		info: &Info{
+			ExprTypes:     map[parser.Expression]*Type{},
+			BuiltinValues: map[*parser.Identifier]bool{},
+		},
 	}
 	a.registerBuiltins()
 	return a
@@ -173,18 +184,18 @@ func (a *Analyzer) registerBuiltins() {
 	a.addBuiltin("RmDir", []*Type{StringType}, []*Type{})
 
 	// Shell/exec functions
-	a.addBuiltin("Shell", []*Type{StringType}, []*Type{StringType, IntegerType, StringType})                   // Shell(cmd) -> (output, exitCode, error)
-	a.addBuiltin("ShellExec", []*Type{StringType, StringType}, []*Type{StringType, IntegerType, StringType})   // ShellExec(program, args) -> (output, exitCode, error)
-	a.addBuiltin("ShellStart", []*Type{StringType}, []*Type{IntegerType, StringType})                          // ShellStart(cmd) -> (pid, error) - run in background
+	a.addBuiltin("Shell", []*Type{StringType}, []*Type{StringType, IntegerType, StringType})                 // Shell(cmd) -> (output, exitCode, error)
+	a.addBuiltin("ShellExec", []*Type{StringType, StringType}, []*Type{StringType, IntegerType, StringType}) // ShellExec(program, args) -> (output, exitCode, error)
+	a.addBuiltin("ShellStart", []*Type{StringType}, []*Type{IntegerType, StringType})                        // ShellStart(cmd) -> (pid, error) - run in background
 
 	// Printf functions (variadic - additional args not type-checked)
 	a.addVariadicBuiltin("Printf", []*Type{StringType}, []*Type{})            // fmt.Printf(format, args...)
 	a.addVariadicBuiltin("Sprintf", []*Type{StringType}, []*Type{StringType}) // fmt.Sprintf(format, args...)
 
 	// Error functions
-	a.addBuiltin("NewError", []*Type{StringType}, []*Type{ErrorType})                  // errors.New(message)
-	a.addVariadicBuiltin("Errorf", []*Type{StringType}, []*Type{ErrorType})            // fmt.Errorf(format, args...)
-	a.addBuiltin("WrapError", []*Type{ErrorType, StringType}, []*Type{ErrorType})      // Wrap error with context
+	a.addBuiltin("NewError", []*Type{StringType}, []*Type{ErrorType})             // errors.New(message)
+	a.addVariadicBuiltin("Errorf", []*Type{StringType}, []*Type{ErrorType})       // fmt.Errorf(format, args...)
+	a.addBuiltin("WrapError", []*Type{ErrorType, StringType}, []*Type{ErrorType}) // Wrap error with context
 
 	// JSON functions
 	a.addBuiltin("JSONParse", []*Type{StringType}, []*Type{JSONType})
@@ -196,6 +207,39 @@ func (a *Analyzer) registerBuiltins() {
 	// Struct/JSON conversion functions
 	a.addBuiltin("StructToJSON", []*Type{AnyType}, []*Type{JSONType})
 	a.addBuiltin("JSONToStruct", []*Type{JSONType, AnyType}, []*Type{AnyType})
+
+	// Classic conversions. CInt rounds to the nearest whole number, as it
+	// always has; the others are the familiar names for Lng/Sng/Dbl/Str/Bool.
+	a.addBuiltin("CInt", []*Type{AnyType}, []*Type{IntegerType})
+	a.addBuiltin("CLng", []*Type{AnyType}, []*Type{LongType})
+	a.addBuiltin("CSng", []*Type{AnyType}, []*Type{SingleType})
+	a.addBuiltin("CDbl", []*Type{AnyType}, []*Type{DoubleType})
+	a.addBuiltin("CStr", []*Type{AnyType}, []*Type{StringType})
+	a.addBuiltin("CBool", []*Type{AnyType}, []*Type{BooleanType})
+
+	// More classic string and time functions
+	a.addBuiltin("StringOf", []*Type{IntegerType, AnyType}, []*Type{StringType}) // STRING$(n, c)
+	a.addBuiltin("InstrFrom", []*Type{IntegerType, StringType, StringType}, []*Type{IntegerType})
+	a.addBuiltin("Time", []*Type{}, []*Type{StringType})
+	a.addBuiltin("Tab", []*Type{IntegerType}, []*Type{StringType})
+	a.addBuiltin("Spc", []*Type{IntegerType}, []*Type{StringType})
+
+	// The screen
+	a.addBuiltin("Cls", []*Type{}, []*Type{})
+	a.addBuiltin("Beep", []*Type{}, []*Type{})
+	a.addBuiltin("Locate", []*Type{IntegerType, IntegerType}, []*Type{})
+	a.addBuiltin("Color", []*Type{IntegerType, IntegerType}, []*Type{})
+
+	// Numbered files (OPEN ... AS #n)
+	a.addBuiltin("EOF", []*Type{IntegerType}, []*Type{BooleanType})
+	a.addBuiltin("FreeFile", []*Type{}, []*Type{IntegerType})
+
+	// These three are written out in place by the code generator.
+	a.addBuiltin("UBound", []*Type{AnyType}, []*Type{IntegerType})
+	a.addBuiltin("LBound", []*Type{AnyType}, []*Type{IntegerType})
+	a.addBuiltin("Erase", []*Type{AnyType}, []*Type{})
+	// IIf(condition, a, b) picks a or b. Its result has the type of a.
+	a.addBuiltin("IIf", []*Type{BooleanType, AnyType, AnyType}, []*Type{AnyType})
 }
 
 // builtinNames is every name registered by registerBuiltins, in the order
@@ -232,10 +276,10 @@ func (a *Analyzer) addBuiltin(name string, params []*Type, returns []*Type) {
 	}
 
 	sym := &Symbol{
-		Name: name,
-		Kind: SymFunction,
-		Type: symType,
-			Builtin: true,
+		Name:    name,
+		Kind:    SymFunction,
+		Type:    symType,
+		Builtin: true,
 	}
 	a.symbols.DefineGlobal(sym)
 }
@@ -250,10 +294,10 @@ func (a *Analyzer) addVariadicBuiltin(name string, params []*Type, returns []*Ty
 	}
 
 	sym := &Symbol{
-		Name: name,
-		Kind: SymFunction,
-		Type: symType,
-			Builtin: true,
+		Name:    name,
+		Kind:    SymFunction,
+		Type:    symType,
+		Builtin: true,
 	}
 	a.symbols.DefineGlobal(sym)
 }
@@ -281,9 +325,30 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 	}
 	a.program = program
 
+	// A program that did not parse cleanly has holes in its tree: a SUB
+	// with no name yet, an expression that stops half-way. The parser has
+	// already said what is wrong; the analyzer's job on such a tree is to
+	// report what else it can and skip what it cannot make sense of. So each
+	// statement is analysed on its own, and one that cannot be is left out.
+	each := func(fn func(stmt parser.Statement)) {
+		for _, stmt := range program.Statements {
+			a.guarded(func() { fn(stmt) })
+		}
+	}
+
 	// First pass: collect all imports (must be before type declarations)
 	for _, stmt := range program.Statements {
-		if is, ok := stmt.(*parser.ImportStatement); ok {
+		if is, ok := stmt.(*parser.ImportStatement); ok && is != nil {
+			if !ValidImportPath(is.Package) {
+				a.errorWithHint(is.Token.Line, "IMPORT %q is not a valid Go package path",
+					"a package path looks like \"strings\" or \"github.com/someone/package\"", is.Package)
+				continue
+			}
+			if is.Version != "" && !ValidModuleVersion(is.Version) {
+				a.errorWithHint(is.Token.Line, "IMPORT %q: %q is not a valid module version",
+					"a version looks like v1.2.3, as in IMPORT \"github.com/someone/package@v1.2.3\"", is.Package, is.Version)
+				continue
+			}
 			a.symbols.AddImport(is.Package, is.Alias)
 		}
 	}
@@ -293,33 +358,61 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 	// (mutual recursion) and themselves (e.g. linked-list / tree nodes
 	// with `Children AS []POINTER TO Node`). Sub-pass A registers a
 	// name placeholder for every type; sub-pass B resolves fields.
-	for _, stmt := range program.Statements {
-		if ts, ok := stmt.(*parser.TypeStatement); ok {
+	each(func(stmt parser.Statement) {
+		switch ts := stmt.(type) {
+		case *parser.TypeStatement:
 			a.predeclareType(ts)
+		case *parser.InterfaceStatement:
+			a.declareInterface(ts)
+		case *parser.EnumStatement:
+			a.declareEnum(ts)
 		}
-	}
-	for _, stmt := range program.Statements {
+	})
+	each(func(stmt parser.Statement) {
 		if ts, ok := stmt.(*parser.TypeStatement); ok {
 			a.declareType(ts)
 		}
-	}
+	})
 
 	// Third pass: collect all function/sub/method declarations
-	for _, stmt := range program.Statements {
+	each(func(stmt parser.Statement) {
 		switch s := stmt.(type) {
 		case *parser.SubStatement:
-			a.declareSubOrFunction(s.Name.Value, s.Params, nil, s)
+			a.withTypeParams(s.TypeParams, func() {
+				a.declareSubOrFunction(s.Name.Value, s.Params, nil, s)
+			})
 		case *parser.FunctionStatement:
-			a.declareSubOrFunction(s.Name.Value, s.Params, s.ReturnTypes, s)
+			a.withTypeParams(s.TypeParams, func() {
+				a.declareSubOrFunction(s.Name.Value, s.Params, s.ReturnTypes, s)
+			})
 		case *parser.MethodStatement:
 			a.declareMethod(s)
+		case *parser.InterfaceStatement:
+			a.declareInterfaceMethods(s)
 		}
-	}
+	})
 
 	// Fourth pass: declare global DIM statements (so they're available in all functions)
-	for _, stmt := range program.Statements {
+	each(func(stmt parser.Statement) {
+		// A classic program's top-level variables sit inside the Main the
+		// parser built for it, flagged as belonging to the whole program.
+		if sub, ok := stmt.(*parser.SubStatement); ok && sub.Implicit {
+			a.declareGlobalDims(sub.Body)
+			return
+		}
 		if ds, ok := stmt.(*parser.DimStatement); ok {
-			varType := a.resolveTypeSpec(ds.Type)
+			var varType *Type
+			if ds.Type == nil {
+				saved := len(a.errors)
+				varType = a.analyzeExpression(ds.Value)
+				a.errors = a.errors[:saved]
+				if spec := typeToSpec(varType); spec != nil {
+					spec.Token = ds.Token
+					ds.Type = spec
+				}
+			} else {
+				varType = a.dimType(ds)
+			}
 			sym := &Symbol{
 				Name: ds.Name.Value,
 				Kind: SymVariable,
@@ -327,21 +420,34 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 			}
 			if err := a.symbols.DefineGlobal(sym); err != nil {
 				// Allow rebind only when the type hasn't changed.
-				existing := a.symbols.Resolve(ds.Name.Value)
+				existing := a.resolveName(ds.Name.Value)
 				if existing == nil || existing.Type == nil ||
 					existing.Type.Kind != varType.Kind {
 					a.error(ds.Token.Line, "duplicate definition: %s (cannot rebind with different type)", ds.Name.Value)
 				}
 			}
 		}
-	}
+	})
 
 	// Fifth pass: analyze all statements
-	for _, stmt := range program.Statements {
-		a.analyzeStatement(stmt)
-	}
+	each(a.analyzeStatement)
 
 	return a.symbols, a.errors
+}
+
+// guarded runs one step of the analysis so that a hole in the tree cannot
+// take the whole analysis down with it. If the step trips over one, the
+// analyzer is put back as it was before the step and carries on.
+func (a *Analyzer) guarded(step func()) {
+	scope := a.symbols.CurrentScope
+	rets, inBody, loops, typeParams := a.currentReturnTypes, a.inFunctionBody, a.loopDepth, a.typeParams
+	defer func() {
+		if recover() != nil {
+			a.symbols.CurrentScope = scope
+			a.currentReturnTypes, a.inFunctionBody, a.loopDepth, a.typeParams = rets, inBody, loops, typeParams
+		}
+	}()
+	step()
 }
 
 // TypeRegistry returns the type registry
@@ -396,6 +502,34 @@ func (a *Analyzer) predeclareType(stmt *parser.TypeStatement) {
 }
 
 func (a *Analyzer) declareType(stmt *parser.TypeStatement) {
+	// TYPE Celsius AS DOUBLE: the new type behaves as the one it is made
+	// from, under its own name. For a number that name is also its Go type,
+	// which is what makes the code generator convert between a Celsius and
+	// a plain DOUBLE where they meet.
+	if stmt.Underlying != nil {
+		under := a.resolveTypeSpec(stmt.Underlying)
+		existing := a.types.Lookup(stmt.Name.Value)
+		if existing == nil || under == nil || under == existing {
+			return
+		}
+		named := *under
+		named.Name = stmt.Name.Value
+		named.Fields = nil
+		if under.IsNumeric() {
+			named.GoName = stmt.Name.Value
+		}
+		*existing = named
+		return
+	}
+
+	prevTP := a.typeParams
+	defer func() { a.typeParams = prevTP }()
+	a.withTypeParams(stmt.TypeParams, func() {})
+	a.typeParams = map[string]string{}
+	for _, tp := range stmt.TypeParams {
+		a.typeParams[strings.ToUpper(tp.Name.Value)] = tp.Name.Value
+	}
+
 	var fields []*StructField
 	for _, f := range stmt.Fields {
 		fieldType := a.resolveTypeSpec(f.Type)
@@ -408,9 +542,14 @@ func (a *Analyzer) declareType(stmt *parser.TypeStatement) {
 	// Mutate the placeholder registered in predeclareType so that any
 	// pointer types already constructed against the empty placeholder
 	// see the populated field list.
+	var embedded []string
+	for _, e := range stmt.Embedded {
+		embedded = append(embedded, e.TypeName)
+	}
 	if existing := a.types.Lookup(stmt.Name.Value); existing != nil {
 		existing.Fields = fields
 		existing.Implements = stmt.Implements
+		existing.Embedded = embedded
 		return
 	}
 	structType := NewStructType(stmt.Name.Value, fields)
@@ -418,7 +557,27 @@ func (a *Analyzer) declareType(stmt *parser.TypeStatement) {
 	a.types.Register(stmt.Name.Value, structType)
 }
 
+// receiverTypeParams puts in scope the type parameters a method's receiver
+// names -- the T of `(s AS POINTER TO Stack OF T)`. A receiver's type
+// arguments are parameters, not types that already exist.
+func (a *Analyzer) receiverTypeParams(recv *parser.TypeSpec) (restore func()) {
+	prev := a.typeParams
+	if recv != nil && recv.IsPointer && recv.ElementType != nil {
+		recv = recv.ElementType
+	}
+	a.typeParams = map[string]string{}
+	if recv != nil {
+		for _, ta := range recv.TypeArgs {
+			if ta != nil && ta.Token.Literal != "" {
+				a.typeParams[strings.ToUpper(ta.Token.Literal)] = ta.Token.Literal
+			}
+		}
+	}
+	return func() { a.typeParams = prev }
+}
+
 func (a *Analyzer) declareMethod(stmt *parser.MethodStatement) {
+	defer a.receiverTypeParams(stmt.ReceiverType)()
 	// Get the receiver type name
 	var receiverTypeName string
 	if stmt.ReceiverType.IsPointer {
@@ -456,7 +615,14 @@ func (a *Analyzer) declareMethod(stmt *parser.MethodStatement) {
 
 func (a *Analyzer) declareSubOrFunction(name string, params []*parser.Parameter, returnTypes []*parser.TypeSpec, node parser.Node) {
 	var paramTypes []*Type
+	variadic := false
 	for _, p := range params {
+		if p.Variadic {
+			// The fixed parameters are checked; what follows is open-ended.
+			a.resolveTypeSpec(p.Type)
+			variadic = true
+			break
+		}
 		paramTypes = append(paramTypes, a.resolveTypeSpec(p.Type))
 	}
 
@@ -475,6 +641,7 @@ func (a *Analyzer) declareSubOrFunction(name string, params []*parser.Parameter,
 		symType = NewSubType(paramTypes)
 		symKind = SymSub
 	}
+	symType.Variadic = variadic
 
 	sym := &Symbol{
 		Name: name,
@@ -491,6 +658,31 @@ func (a *Analyzer) declareSubOrFunction(name string, params []*parser.Parameter,
 func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 	if spec == nil {
 		return VoidType
+	}
+
+	if spec.IsFunc {
+		var params, rets []*Type
+		variadic := false
+		for _, p := range spec.FuncParams {
+			if p.Variadic {
+				a.resolveTypeSpec(&parser.TypeSpec{Token: p.Token, Name: p.Name, IsPointer: p.IsPointer,
+					IsChannel: p.IsChannel, ElementType: p.ElementType, IsArray: p.IsArray, IsMap: p.IsMap, KeyType: p.KeyType})
+				variadic = true
+				break
+			}
+			params = append(params, a.resolveTypeSpec(p))
+		}
+		for _, r := range spec.FuncReturns {
+			rets = append(rets, a.resolveTypeSpec(r))
+		}
+		var t *Type
+		if len(rets) > 0 {
+			t = NewFunctionType(params, rets)
+		} else {
+			t = NewSubType(params)
+		}
+		t.Variadic = variadic
+		return t
 	}
 
 	if spec.IsPointer {
@@ -545,11 +737,19 @@ func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 		return NewExternalType(alias, typeName, importInfo.Path)
 	}
 
-	// Try built-in types first
+	// A type parameter of the generic routine we are inside: any type.
+	if declared, ok := a.typeParams[strings.ToUpper(spec.Name)]; ok {
+		spec.Name = declared
+		return &Type{Kind: TypeAny, Name: declared}
+	}
+
+	// A program's own type wins over a built-in of the same name, except
+	// for the classic core types, which cannot be redefined.
 	baseType := TypeFromName(spec.Name)
-	if baseType == nil {
-		// Try user-defined types
-		baseType = a.types.Lookup(spec.Name)
+	if baseType == nil || !IsCoreTypeName(spec.Name) {
+		if user := a.types.Lookup(spec.Name); user != nil {
+			baseType = user
+		}
 	}
 	if baseType == nil {
 		a.error(spec.Token.Line, "unknown type: %s", spec.Name)
@@ -567,7 +767,7 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 		a.analyzeDimStatement(s)
 	case *parser.ReDimStatement:
 		// REDIM resizes an existing slice; verify the name resolves.
-		if a.symbols.Resolve(s.Name.Value) == nil {
+		if a.resolveName(s.Name.Value) == nil {
 			a.error(s.Token.Line, "REDIM target %s was not declared (use DIM %s() AS T first)", s.Name.Value, s.Name.Value)
 		}
 	case *parser.LetStatement:
@@ -626,23 +826,121 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 		if s.Expression != nil {
 			a.analyzeExpression(s.Expression)
 		}
+	case *parser.WithStatement:
+		a.analyzeExpression(s.Receiver)
+		a.analyzeBlockStatement(s.Body)
+	case *parser.LineInputStatement:
+		if s.File != nil {
+			a.analyzeExpression(s.File)
+		}
+		if s.Prompt != nil {
+			a.analyzeExpression(s.Prompt)
+		}
+		if s.Target != nil {
+			if t := a.analyzeExpression(s.Target); t.Kind != TypeString && t.Kind != TypeAny {
+				a.error(s.Token.Line, "LINE INPUT reads into a STRING, not %s", t.String())
+			}
+		}
+	case *parser.ForEachStatement:
+		a.analyzeForEachStatement(s)
+	case *parser.ChanSelectStatement:
+		a.analyzeChanSelectStatement(s)
+	case *parser.TypeSwitchStatement:
+		a.analyzeTypeSwitchStatement(s)
+	case *parser.GosubStatement, *parser.RestoreStatement:
+		// Labels are checked for the routine as a whole (checkLabels).
+	case *parser.OnGotoStatement:
+		if t := a.analyzeExpression(s.Selector); !t.IsNumeric() && t.Kind != TypeAny {
+			a.error(s.Token.Line, "ON ... GOTO/GOSUB needs a number to choose by, got %s", t.String())
+		}
+	case *parser.DataStatement:
+		for _, v := range s.Values {
+			a.analyzeExpression(v)
+		}
+	case *parser.ReadStatement:
+		a.analyzeReadStatement(s)
+	case *parser.OpenStatement:
+		if t := a.analyzeExpression(s.Path); t.Kind != TypeString && t.Kind != TypeAny {
+			a.error(s.Token.Line, "OPEN needs the file name as a STRING, got %s", t.String())
+		}
+		a.analyzeExpression(s.FileNum)
+	case *parser.CloseStatement:
+		for _, n := range s.FileNums {
+			a.analyzeExpression(n)
+		}
+	case *parser.InterfaceStatement:
+		a.withTypeParams(nil, func() {
+			for _, m := range s.Methods {
+				for _, prm := range m.Params {
+					a.resolveTypeSpec(prm.Type)
+				}
+				for _, rt := range m.ReturnTypes {
+					a.resolveTypeSpec(rt)
+				}
+			}
+		})
+	case *parser.EnumStatement:
+		for _, m := range s.Members {
+			if m.Value != nil {
+				if t := a.analyzeExpression(m.Value); !t.IsInteger() && t.Kind != TypeAny {
+					a.error(m.Token.Line, "ENUM values are whole numbers, got %s", t.String())
+				}
+			}
+		}
+	case *parser.BlockStatement:
+		a.analyzeBlockStatement(s)
 	}
 }
 
+// withTypeParams runs body with the given generic type parameters in scope.
+func (a *Analyzer) withTypeParams(params []*parser.TypeParam, body func()) {
+	prev := a.typeParams
+	a.typeParams = map[string]string{}
+	for _, tp := range params {
+		if tp.Constraint != nil && !strings.Contains(tp.Constraint.Name, ".") &&
+			!strings.EqualFold(tp.Constraint.Name, "ANY") && !strings.EqualFold(tp.Constraint.Name, "COMPARABLE") {
+			a.resolveTypeSpec(tp.Constraint)
+		}
+		a.typeParams[strings.ToUpper(tp.Name.Value)] = tp.Name.Value
+	}
+	body()
+	a.typeParams = prev
+}
+
 func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
-	varType := a.resolveTypeSpec(stmt.Type)
-	// `DIM xs(N) AS T` declares a slice of T (codegen lowers it to
-	// `make([]T, N)`); without this wrap the analyzer would record xs
-	// as a scalar T and reject xs[i] with "cannot index type T".
-	if stmt.ArraySize != nil {
-		varType = NewSliceType(varType)
+	for _, d := range stmt.Dims {
+		if t := a.analyzeExpression(d); !t.IsNumeric() && t.Kind != TypeAny {
+			a.error(stmt.Token.Line, "the size of %s must be a number, got %s", stmt.Name.Value, t.String())
+		}
+	}
+	if len(stmt.Dims) == 0 && stmt.ArraySize != nil {
+		a.analyzeExpression(stmt.ArraySize)
 	}
 
-	// Skip defining global variables (they're already defined in the earlier pass).
-	// Otherwise: try to define locally. If a same-name variable already exists in
-	// this scope, allow the rebind silently when the type matches (BASIC-friendly);
+	// `DIM x = value` takes its type from the value.
+	var varType, valueType *Type
+	if stmt.Type == nil {
+		valueType = a.analyzeExpression(stmt.Value)
+		varType = valueType
+		if varType == nil || varType.Kind == TypeVoid {
+			a.error(stmt.Token.Line, "cannot tell the type of %s from its starting value", stmt.Name.Value)
+			varType = AnyType
+		}
+		if spec := typeToSpec(varType); spec != nil {
+			spec.Token = stmt.Token
+			stmt.Type = spec
+		}
+	} else {
+		// `DIM xs(N) AS T` declares a list of T (one list per bound).
+		varType = a.dimType(stmt)
+	}
+
+	// Program-wide variables were defined in the earlier pass. Otherwise:
+	// try to define locally. If a same-name variable already exists in this
+	// scope, allow the rebind silently when the type matches (BASIC-friendly);
 	// only error if the type changed.
-	if !a.symbols.IsGlobalScope() || a.symbols.Resolve(stmt.Name.Value) == nil {
+	alreadyGlobal := stmt.Global || (a.symbols.IsGlobalScope() && a.resolveName(stmt.Name.Value) != nil)
+	if !alreadyGlobal {
 		sym := &Symbol{
 			Name: stmt.Name.Value,
 			Kind: SymVariable,
@@ -651,7 +949,7 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 		}
 
 		if err := a.symbols.Define(sym); err != nil {
-			existing := a.symbols.Resolve(stmt.Name.Value)
+			existing := a.symbols.CurrentScope.ResolveLocal(stmt.Name.Value)
 			if existing == nil || existing.Type == nil ||
 				existing.Type.Kind != varType.Kind {
 				a.error(stmt.Token.Line, "%s (cannot rebind with different type)", err.Error())
@@ -659,8 +957,8 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 		}
 	}
 
-	if stmt.Value != nil {
-		valueType := a.analyzeExpression(stmt.Value)
+	if stmt.Value != nil && valueType == nil {
+		valueType = a.analyzeExpression(stmt.Value)
 		if !varType.IsCompatibleWith(valueType) {
 			a.error(stmt.Token.Line, "type mismatch: cannot assign %s to %s",
 				valueType.String(), varType.String())
@@ -671,6 +969,19 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 func (a *Analyzer) analyzeLetStatement(stmt *parser.LetStatement) {
 	// Infer type from the value expression
 	valueType := a.analyzeExpression(stmt.Value)
+
+	// LET on a variable that already exists simply gives it a new value,
+	// which is all LET ever did in classic BASIC.
+	if existing := a.resolveName(stmt.Name.Value); existing != nil &&
+		(existing.Kind == SymVariable || existing.Kind == SymParameter) {
+		stmt.Reassign = true
+		stmt.Name.Value = existing.Name
+		if existing.Type != nil && !existing.Type.IsCompatibleWith(valueType) {
+			a.error(stmt.Token.Line, "type mismatch in assignment: cannot assign %s to %s",
+				valueType.String(), existing.Type.String())
+		}
+		return
+	}
 
 	sym := &Symbol{
 		Name: stmt.Name.Value,
@@ -685,7 +996,14 @@ func (a *Analyzer) analyzeLetStatement(stmt *parser.LetStatement) {
 }
 
 func (a *Analyzer) analyzeConstStatement(stmt *parser.ConstStatement) {
-	constType := a.resolveTypeSpec(stmt.Type)
+	// CONST X = 5 takes its type from the value.
+	var constType, valueType *Type
+	if stmt.Type == nil {
+		valueType = a.analyzeExpression(stmt.Value)
+		constType = valueType
+	} else {
+		constType = a.resolveTypeSpec(stmt.Type)
+	}
 
 	sym := &Symbol{
 		Name: stmt.Name.Value,
@@ -698,8 +1016,8 @@ func (a *Analyzer) analyzeConstStatement(stmt *parser.ConstStatement) {
 		a.error(stmt.Token.Line, err.Error())
 	}
 
-	if stmt.Value != nil {
-		valueType := a.analyzeExpression(stmt.Value)
+	if stmt.Value != nil && valueType == nil {
+		valueType = a.analyzeExpression(stmt.Value)
 		if !constType.IsCompatibleWith(valueType) {
 			a.error(stmt.Token.Line, "type mismatch in constant declaration")
 		}
@@ -710,6 +1028,20 @@ func (a *Analyzer) analyzeAssignmentStatement(stmt *parser.AssignmentStatement) 
 	leftType := a.analyzeExpression(stmt.Left)
 	rightType := a.analyzeExpression(stmt.Value)
 
+	if id, ok := stmt.Left.(*parser.Identifier); ok {
+		if sym := a.resolveName(id.Value); sym != nil && sym.Kind == SymConstant {
+			a.error(stmt.Token.Line, "%s is a constant and cannot be given a new value", id.Value)
+		}
+	}
+
+	// s &= x  joins text; anything can be joined on.
+	if stmt.Operator == "&" {
+		if leftType.Kind != TypeString && leftType.Kind != TypeAny {
+			a.error(stmt.Token.Line, "&= joins text onto a STRING, not %s", leftType.String())
+		}
+		return
+	}
+
 	if !leftType.IsCompatibleWith(rightType) {
 		a.error(stmt.Token.Line, "type mismatch in assignment: cannot assign %s to %s",
 			rightType.String(), leftType.String())
@@ -717,6 +1049,38 @@ func (a *Analyzer) analyzeAssignmentStatement(stmt *parser.AssignmentStatement) 
 }
 
 func (a *Analyzer) analyzeMultiAssignmentStatement(stmt *parser.MultiAssignmentStatement) {
+	// Tuple assignment: a, b = b, a
+	if len(stmt.Values) > 0 {
+		if len(stmt.Values) != len(stmt.Targets) {
+			a.error(stmt.Token.Line, "%d variables on the left but %d values on the right",
+				len(stmt.Targets), len(stmt.Values))
+		}
+		for i, target := range stmt.Targets {
+			tt := a.analyzeExpression(target)
+			if i < len(stmt.Values) {
+				vt := a.analyzeExpression(stmt.Values[i])
+				if !tt.IsCompatibleWith(vt) {
+					a.error(stmt.Token.Line, "type mismatch in assignment at position %d: cannot assign %s to %s",
+						i+1, vt.String(), tt.String())
+				}
+			}
+		}
+		return
+	}
+
+	// Map lookup that also says whether the key was there: v, ok = m[key]
+	if idx, ok := stmt.Value.(*parser.IndexExpression); ok && !idx.IsSlice {
+		if len(stmt.Targets) != 2 {
+			a.error(stmt.Token.Line, "a map lookup gives two values (value, found)")
+			return
+		}
+		a.analyzeExpression(stmt.Value)
+		a.analyzeExpression(stmt.Targets[0])
+		if okType := a.analyzeExpression(stmt.Targets[1]); !okType.IsCompatibleWith(BooleanType) {
+			a.error(stmt.Token.Line, "the second variable of a map lookup must be BOOLEAN, got %s", okType.String())
+		}
+		return
+	}
 	// Check for type assertion with ok pattern: value, ok = expr.(Type)
 	if typeAssert, ok := stmt.Value.(*parser.TypeAssertionExpression); ok {
 		if len(stmt.Targets) != 2 {
@@ -739,6 +1103,12 @@ func (a *Analyzer) analyzeMultiAssignmentStatement(stmt *parser.MultiAssignmentS
 			return
 		}
 		chanType := a.analyzeExpression(recv.Channel)
+		if chanType.Kind == TypeAny || chanType.Kind == TypeExternal {
+			// A channel handed back by Go code: nothing to check.
+			a.analyzeExpression(stmt.Targets[0])
+			a.analyzeExpression(stmt.Targets[1])
+			return
+		}
 		if chanType.Kind != TypeChannel {
 			a.error(stmt.Token.Line, "cannot receive from non-channel type")
 			return
@@ -763,7 +1133,7 @@ func (a *Analyzer) analyzeMultiAssignmentStatement(stmt *parser.MultiAssignmentS
 	}
 
 	// Check if this is an external Go method call - skip validation
-	if _, isMember := call.Function.(*parser.MemberExpression); isMember {
+	if mem, isMember := call.Function.(*parser.MemberExpression); isMember && a.memberMethod(mem) == nil {
 		// External Go function call - analyze arguments and targets but don't validate return count
 		for _, arg := range call.Arguments {
 			a.analyzeExpression(arg)
@@ -807,34 +1177,58 @@ func (a *Analyzer) analyzeMultiAssignmentStatement(stmt *parser.MultiAssignmentS
 }
 
 func (a *Analyzer) analyzePrintStatement(stmt *parser.PrintStatement) {
+	if stmt.File != nil {
+		a.analyzeExpression(stmt.File)
+	}
+	if stmt.Using != nil {
+		if t := a.analyzeExpression(stmt.Using); t.Kind != TypeString && t.Kind != TypeAny {
+			a.error(stmt.Token.Line, "PRINT USING needs its format as a STRING, got %s", t.String())
+		}
+	}
 	for _, val := range stmt.Values {
 		a.analyzeExpression(val)
 	}
 }
 
 func (a *Analyzer) analyzeInputStatement(stmt *parser.InputStatement) {
+	if stmt.File != nil {
+		a.analyzeExpression(stmt.File)
+	}
 	if stmt.Prompt != nil {
 		a.analyzeExpression(stmt.Prompt)
 	}
-	// Check that variable exists
-	sym := a.symbols.Resolve(stmt.Variable.Value)
-	if sym == nil {
-		a.error(stmt.Token.Line, "undefined variable: %s", stmt.Variable.Value)
+	targets := stmt.Targets
+	if len(targets) == 0 && stmt.Variable != nil {
+		targets = []parser.Expression{stmt.Variable}
+	}
+	for _, target := range targets {
+		// Check that the variable exists, and is something typing can fill.
+		if id, ok := target.(*parser.Identifier); ok && a.resolveName(id.Value) == nil {
+			a.errorWithHint(stmt.Token.Line, "undefined variable: %s",
+				"declare it first, for example: DIM "+id.Value+" AS STRING", id.Value)
+			continue
+		}
+		t := a.analyzeExpression(target)
+		switch t.Kind {
+		case TypeInteger, TypeLong, TypeSingle, TypeDouble, TypeString, TypeBoolean, TypeAny:
+		default:
+			a.error(stmt.Token.Line, "INPUT can fill numbers and strings, not %s", t.String())
+		}
 	}
 }
 
 func (a *Analyzer) analyzeIfStatement(stmt *parser.IfStatement) {
 	condType := a.analyzeExpression(stmt.Condition)
-	if condType.Kind != TypeBoolean && condType.Kind != TypeAny {
-		a.error(stmt.Token.Line, "IF condition must be boolean, got %s", condType.String())
+	if !isTruthy(condType) {
+		a.error(stmt.Token.Line, "IF condition must be boolean or a number, got %s", condType.String())
 	}
 
 	a.analyzeBlockStatement(stmt.Consequence)
 
 	for _, elseif := range stmt.ElseIfs {
 		condType := a.analyzeExpression(elseif.Condition)
-		if condType.Kind != TypeBoolean && condType.Kind != TypeAny {
-			a.error(elseif.Token.Line, "ELSEIF condition must be boolean")
+		if !isTruthy(condType) {
+			a.error(elseif.Token.Line, "ELSEIF condition must be boolean or a number")
 		}
 		a.analyzeBlockStatement(elseif.Consequence)
 	}
@@ -845,31 +1239,46 @@ func (a *Analyzer) analyzeIfStatement(stmt *parser.IfStatement) {
 }
 
 func (a *Analyzer) analyzeForStatement(stmt *parser.ForStatement) {
-	a.symbols.EnterScope("for")
-	defer a.symbols.ExitScope()
-
-	// Define loop variable
-	sym := &Symbol{
-		Name: stmt.Variable.Value,
-		Kind: SymVariable,
-		Type: IntegerType, // FOR loop variables are integers
-		Node: stmt,
-	}
-	a.symbols.Define(sym)
-
 	startType := a.analyzeExpression(stmt.Start)
 	endType := a.analyzeExpression(stmt.End)
 
-	if !startType.IsNumeric() || !endType.IsNumeric() {
+	if (!startType.IsNumeric() && startType.Kind != TypeAny) || (!endType.IsNumeric() && endType.Kind != TypeAny) {
 		a.error(stmt.Token.Line, "FOR loop bounds must be numeric")
 	}
 
+	fractional := startType.IsFloat() || endType.IsFloat()
 	if stmt.Step != nil {
 		stepType := a.analyzeExpression(stmt.Step)
-		if !stepType.IsNumeric() {
+		if !stepType.IsNumeric() && stepType.Kind != TypeAny {
 			a.error(stmt.Token.Line, "FOR loop step must be numeric")
 		}
+		fractional = fractional || stepType.IsFloat()
 	}
+
+	a.symbols.EnterScope("for")
+	defer a.symbols.ExitScope()
+
+	// The loop counter. If the variable already exists the loop uses it as
+	// it is; otherwise the loop creates it, counting in whole numbers unless
+	// a bound or the step is fractional.
+	varType := IntegerType
+	if existing := a.resolveName(stmt.Variable.Value); existing != nil &&
+		(existing.Kind == SymVariable || existing.Kind == SymParameter) && existing.Type != nil {
+		stmt.Variable.Value = existing.Name
+		varType = existing.Type
+		if !varType.IsNumeric() && varType.Kind != TypeAny {
+			a.error(stmt.Token.Line, "FOR needs a numeric counter, but %s is %s", existing.Name, varType.String())
+		}
+	} else if fractional {
+		varType = DoubleType
+		stmt.IsFloat = true
+	}
+	a.symbols.Define(&Symbol{
+		Name: stmt.Variable.Value,
+		Kind: SymVariable,
+		Type: varType,
+		Node: stmt,
+	})
 
 	a.loopDepth++
 	a.analyzeBlockStatement(stmt.Body)
@@ -878,8 +1287,8 @@ func (a *Analyzer) analyzeForStatement(stmt *parser.ForStatement) {
 
 func (a *Analyzer) analyzeWhileStatement(stmt *parser.WhileStatement) {
 	condType := a.analyzeExpression(stmt.Condition)
-	if condType.Kind != TypeBoolean && condType.Kind != TypeAny {
-		a.error(stmt.Token.Line, "WHILE condition must be boolean")
+	if !isTruthy(condType) {
+		a.error(stmt.Token.Line, "WHILE condition must be boolean or a number")
 	}
 
 	a.symbols.EnterScope("while")
@@ -891,9 +1300,11 @@ func (a *Analyzer) analyzeWhileStatement(stmt *parser.WhileStatement) {
 
 func (a *Analyzer) analyzeDoLoopStatement(stmt *parser.DoLoopStatement) {
 	if stmt.Condition != nil {
-		condType := a.analyzeExpression(stmt.Condition)
-		if condType.Kind != TypeBoolean && condType.Kind != TypeAny {
-			a.error(stmt.Token.Line, "DO/LOOP condition must be boolean")
+		if stmt.IsPreCondition {
+			condType := a.analyzeExpression(stmt.Condition)
+			if !isTruthy(condType) {
+				a.error(stmt.Token.Line, "DO/LOOP condition must be boolean or a number")
+			}
 		}
 	}
 
@@ -901,6 +1312,14 @@ func (a *Analyzer) analyzeDoLoopStatement(stmt *parser.DoLoopStatement) {
 	a.loopDepth++
 	a.analyzeBlockStatement(stmt.Body)
 	a.loopDepth--
+	// A LOOP WHILE / LOOP UNTIL condition is tested at the bottom of the
+	// loop, where it can see what the body declared.
+	if stmt.Condition != nil && !stmt.IsPreCondition {
+		condType := a.analyzeExpression(stmt.Condition)
+		if !isTruthy(condType) {
+			a.error(stmt.Token.Line, "DO/LOOP condition must be boolean or a number")
+		}
+	}
 	a.symbols.ExitScope()
 }
 
@@ -908,11 +1327,21 @@ func (a *Analyzer) analyzeSelectStatement(stmt *parser.SelectStatement) {
 	testType := a.analyzeExpression(stmt.TestExpr)
 
 	for _, caseClause := range stmt.Cases {
-		for _, val := range caseClause.Values {
+		check := func(val parser.Expression) {
 			caseType := a.analyzeExpression(val)
 			if !testType.IsCompatibleWith(caseType) {
 				a.error(caseClause.Token.Line, "case value type mismatch")
 			}
+		}
+		for _, val := range caseClause.Values {
+			check(val)
+		}
+		for _, r := range caseClause.Ranges {
+			check(r.Low)
+			check(r.High)
+		}
+		for _, c := range caseClause.Compares {
+			check(c.Value)
 		}
 		a.analyzeBlockStatement(caseClause.Body)
 	}
@@ -922,13 +1351,32 @@ func (a *Analyzer) analyzeSelectStatement(stmt *parser.SelectStatement) {
 	}
 }
 
+// paramType is the type a parameter has inside its routine. A variadic
+// parameter (`nums AS ...INTEGER`) arrives as a list.
+func (a *Analyzer) paramType(param *parser.Parameter) *Type {
+	t := a.resolveTypeSpec(param.Type)
+	if param.Variadic {
+		return NewSliceType(t)
+	}
+	return t
+}
+
 func (a *Analyzer) analyzeSubStatement(stmt *parser.SubStatement) {
+	prevTP := a.typeParams
+	a.withTypeParams(stmt.TypeParams, func() {})
+	a.typeParams = map[string]string{}
+	for _, tp := range stmt.TypeParams {
+		a.typeParams[strings.ToUpper(tp.Name.Value)] = tp.Name.Value
+	}
+	defer func() { a.typeParams = prevTP }()
+
+	a.checkLabels(stmt.Body)
 	a.symbols.EnterScope(stmt.Name.Value)
 	defer a.symbols.ExitScope()
 
 	// Define parameters
 	for _, param := range stmt.Params {
-		paramType := a.resolveTypeSpec(param.Type)
+		paramType := a.paramType(param)
 		sym := &Symbol{
 			Name:    param.Name.Value,
 			Kind:    SymParameter,
@@ -948,12 +1396,13 @@ func (a *Analyzer) analyzeSubStatement(stmt *parser.SubStatement) {
 // Body is analyzed in a nested scope so it can see (close over) variables
 // from enclosing scopes — Go func literals capture automatically at codegen.
 func (a *Analyzer) analyzeFunctionLiteral(lit *parser.FunctionLiteral) *Type {
+	a.checkLabels(lit.Body)
 	a.symbols.EnterScope("__lambda__")
 	defer a.symbols.ExitScope()
 
 	paramTypes := make([]*Type, 0, len(lit.Params))
 	for _, param := range lit.Params {
-		paramType := a.resolveTypeSpec(param.Type)
+		paramType := a.paramType(param)
 		paramTypes = append(paramTypes, paramType)
 		a.symbols.Define(&Symbol{
 			Name:    param.Name.Value,
@@ -979,12 +1428,21 @@ func (a *Analyzer) analyzeFunctionLiteral(lit *parser.FunctionLiteral) *Type {
 }
 
 func (a *Analyzer) analyzeFunctionStatement(stmt *parser.FunctionStatement) {
+	prevTP := a.typeParams
+	a.withTypeParams(stmt.TypeParams, func() {})
+	a.typeParams = map[string]string{}
+	for _, tp := range stmt.TypeParams {
+		a.typeParams[strings.ToUpper(tp.Name.Value)] = tp.Name.Value
+	}
+	defer func() { a.typeParams = prevTP }()
+
+	a.checkLabels(stmt.Body)
 	a.symbols.EnterScope(stmt.Name.Value)
 	defer a.symbols.ExitScope()
 
 	// Define parameters
 	for _, param := range stmt.Params {
-		paramType := a.resolveTypeSpec(param.Type)
+		paramType := a.paramType(param)
 		sym := &Symbol{
 			Name:    param.Name.Value,
 			Kind:    SymParameter,
@@ -998,9 +1456,44 @@ func (a *Analyzer) analyzeFunctionStatement(stmt *parser.FunctionStatement) {
 	for _, rt := range stmt.ReturnTypes {
 		rets = append(rets, a.resolveTypeSpec(rt))
 	}
+
+	// The classic way to return a value is to assign it to the function's
+	// own name. Where a body does that, the name is a variable holding the
+	// result (a call to it, with brackets, is still a call).
+	if len(rets) == 1 && assignsToOwnName(stmt) {
+		a.symbols.Define(&Symbol{Name: stmt.Name.Value, Kind: SymVariable, Type: rets[0], Node: stmt})
+	}
+
 	a.withReturnTypes(rets, func() {
 		a.analyzeBlockStatement(stmt.Body)
 	})
+}
+
+// assignsToOwnName reports whether a FUNCTION's body assigns to its name.
+func assignsToOwnName(stmt *parser.FunctionStatement) bool {
+	found := false
+	parser.Inspect(stmt.Body, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.FunctionLiteral:
+			return false
+		case *parser.AssignmentStatement:
+			if id, ok := s.Left.(*parser.Identifier); ok && strings.EqualFold(id.Value, stmt.Name.Value) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// isResultVariable reports whether a symbol is the variable that stands for
+// a FUNCTION's result inside that function.
+func isResultVariable(sym *Symbol) bool {
+	if sym == nil || sym.Kind != SymVariable {
+		return false
+	}
+	_, ok := sym.Node.(*parser.FunctionStatement)
+	return ok
 }
 
 func (a *Analyzer) analyzeMethodStatement(stmt *parser.MethodStatement) {
@@ -1012,6 +1505,8 @@ func (a *Analyzer) analyzeMethodStatement(stmt *parser.MethodStatement) {
 		receiverTypeName = stmt.ReceiverType.Name
 	}
 
+	defer a.receiverTypeParams(stmt.ReceiverType)()
+	a.checkLabels(stmt.Body)
 	scopeName := receiverTypeName + "." + stmt.Name.Value
 	a.symbols.EnterScope(scopeName)
 	defer a.symbols.ExitScope()
@@ -1027,7 +1522,7 @@ func (a *Analyzer) analyzeMethodStatement(stmt *parser.MethodStatement) {
 
 	// Define parameters
 	for _, param := range stmt.Params {
-		paramType := a.resolveTypeSpec(param.Type)
+		paramType := a.paramType(param)
 		sym := &Symbol{
 			Name:    param.Name.Value,
 			Kind:    SymParameter,
@@ -1145,6 +1640,9 @@ func (a *Analyzer) analyzeSendStatement(stmt *parser.SendStatement) {
 	valType := a.analyzeExpression(stmt.Value)
 	chanType := a.analyzeExpression(stmt.Channel)
 
+	if chanType.Kind == TypeAny || chanType.Kind == TypeExternal {
+		return // a channel from Go code: Go checks it
+	}
 	if chanType.Kind != TypeChannel {
 		a.error(stmt.Token.Line, "SEND target must be a channel")
 		return
@@ -1160,6 +1658,12 @@ func (a *Analyzer) analyzeReceiveStatement(stmt *parser.ReceiveStatement) {
 	varType := a.analyzeExpression(stmt.Variable)
 	chanType := a.analyzeExpression(stmt.Channel)
 
+	if chanType.Kind == TypeAny || chanType.Kind == TypeExternal {
+		if stmt.OkVar != nil {
+			a.analyzeExpression(stmt.OkVar)
+		}
+		return // a channel from Go code: Go checks it
+	}
 	if chanType.Kind != TypeChannel {
 		a.error(stmt.Token.Line, "RECEIVE source must be a channel")
 		return
@@ -1188,11 +1692,21 @@ func (a *Analyzer) analyzeBlockStatement(block *parser.BlockStatement) {
 	}
 }
 
+// analyzeExpression works out the type of an expression, reporting anything
+// wrong with it, and remembers the answer for the code generator.
 func (a *Analyzer) analyzeExpression(expr parser.Expression) *Type {
 	if expr == nil {
 		return VoidType
 	}
+	t := a.typeOfExpression(expr)
+	if t == nil {
+		t = AnyType
+	}
+	a.info.ExprTypes[expr] = t
+	return t
+}
 
+func (a *Analyzer) typeOfExpression(expr parser.Expression) *Type {
 	switch e := expr.(type) {
 	case *parser.Identifier:
 		return a.analyzeIdentifier(e)
@@ -1231,10 +1745,38 @@ func (a *Analyzer) analyzeExpression(expr parser.Expression) *Type {
 		}
 		return innerType.ElementType
 	case *parser.MakeChanExpression:
-		elemType := a.resolveTypeSpec(e.ChannelType)
-		return NewChannelType(elemType)
+		if e.Size != nil {
+			a.analyzeExpression(e.Size)
+		}
+		elem := e.ChannelType
+		if elem != nil && elem.IsChannel && elem.ElementType != nil {
+			elem = elem.ElementType // MAKE_CHAN(CHAN OF T, n) is the same as MAKE_CHAN(T, n)
+		}
+		return NewChannelType(a.resolveTypeSpec(elem))
+	case *parser.ByteStringLiteral:
+		return BytesType
+	case *parser.SliceLiteral:
+		for _, el := range e.Elements {
+			a.analyzeExpression(el)
+		}
+		if e.ElemSpec != nil {
+			return NewSliceType(a.resolveTypeSpec(e.ElemSpec))
+		}
+		if t := TypeFromName(e.ElementType); t != nil {
+			return NewSliceType(t)
+		}
+		if t := a.types.Lookup(e.ElementType); t != nil {
+			return NewSliceType(t)
+		}
+		return NewSliceType(AnyType)
+	case *parser.ConvertExpression:
+		a.analyzeExpression(e.Value)
+		return a.resolveTypeSpec(e.Type)
 	case *parser.ReceiveExpression:
 		chanType := a.analyzeExpression(e.Channel)
+		if chanType.Kind == TypeAny || chanType.Kind == TypeExternal {
+			return AnyType
+		}
 		if chanType.Kind != TypeChannel {
 			a.error(e.Token.Line, "cannot receive from non-channel type")
 			return AnyType
@@ -1257,12 +1799,16 @@ func (a *Analyzer) analyzeExpression(expr parser.Expression) *Type {
 		return a.analyzeFunctionLiteral(e)
 	case *parser.StructLiteral:
 		// Analyze struct literal fields
-		for _, fieldExpr := range e.Fields {
-			a.analyzeExpression(fieldExpr)
+		for _, name := range e.Order {
+			a.analyzeExpression(e.Fields[name])
+		}
+		for _, el := range e.Elements {
+			a.analyzeExpression(el)
 		}
 		// Look up the struct type
 		if a.types != nil {
 			if t := a.types.Lookup(e.TypeName); t != nil {
+				a.canonicalizeStructLiteral(e, t)
 				return t
 			}
 		}
@@ -1278,16 +1824,55 @@ func (a *Analyzer) analyzeIdentifier(ident *parser.Identifier) *Type {
 	if ident.Value == "_" {
 		return AnyType
 	}
-	sym := a.symbols.Resolve(ident.Value)
-	if sym == nil {
-		// Check if it's an imported package
-		if a.symbols.GetImport(ident.Value) != nil {
-			return AnyType // Package reference
-		}
-		a.error(ident.Token.Line, "undefined: %s", ident.Value)
+	// An imported package: `time` in time.Now() is the package, even though
+	// there is also a built-in function called Time.
+	if a.isPackageName(ident.Value) {
 		return AnyType
 	}
+	sym := a.resolveName(ident.Value)
+	if sym == nil {
+		// A classic name for a built-in: DATE$, TIME$ ...
+		sym = a.builtinBySuffix(ident.Value)
+		if sym == nil {
+			a.error(ident.Token.Line, "undefined: %s", ident.Value)
+			return AnyType
+		}
+	}
+	// From here on the name is spelled the way it was declared. BASIC does
+	// not care about letter case; the Go we generate does.
+	ident.Value = sym.Name
+
+	// A built-in that takes nothing may be written without brackets, as
+	// RND, TIMER and DATE$ always were: its value is the result of calling it.
+	if sym.Builtin && sym.Type != nil && sym.Type.Kind == TypeFunction &&
+		len(sym.Type.ParamTypes) == 0 && !sym.Type.Variadic {
+		a.info.BuiltinValues[ident] = true
+		return sym.Type.ReturnTypes[0]
+	}
 	return sym.Type
+}
+
+// canonicalizeStructLiteral respells the field names of a struct literal the
+// way the TYPE declared them, and reports any the type does not have.
+func (a *Analyzer) canonicalizeStructLiteral(lit *parser.StructLiteral, t *Type) {
+	if t.Kind != TypeStruct || len(lit.Order) != len(lit.Fields) {
+		return
+	}
+	fields := make(map[string]parser.Expression, len(lit.Fields))
+	order := make([]string, 0, len(lit.Order))
+	for _, written := range lit.Order {
+		name := written
+		field, known := a.findField(t, written)
+		switch {
+		case field != nil:
+			name = field.Name
+		case known:
+			a.error(lit.Token.Line, "type %s has no field %s", t.Name, written)
+		}
+		fields[name] = lit.Fields[written]
+		order = append(order, name)
+	}
+	lit.Fields, lit.Order = fields, order
 }
 
 func (a *Analyzer) analyzeArrayLiteral(arr *parser.ArrayLiteral) *Type {
@@ -1343,10 +1928,31 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 	rightType := a.analyzeExpression(expr.Right)
 
 	switch expr.Operator {
+	case "<<", ">>":
+		if (!leftType.IsInteger() && leftType.Kind != TypeAny && leftType.Kind != TypeExternal) ||
+			(!rightType.IsInteger() && rightType.Kind != TypeAny && rightType.Kind != TypeExternal) {
+			a.error(expr.Token.Line, "%s shifts whole numbers", expr.Operator)
+		}
+		return leftType
+
 	case "+", "-", "*", "/", "\\":
 		// Allow AnyType for external constants (e.g., walk.MsgBoxYesNo + walk.MsgBoxIconQuestion)
 		if leftType.Kind == TypeAny || rightType.Kind == TypeAny {
 			return AnyType
+		}
+		if leftType.Kind == TypeExternal || rightType.Kind == TypeExternal {
+			// A Go type with arithmetic of its own (time.Duration ...).
+			if leftType.Kind == TypeExternal {
+				return leftType
+			}
+			return rightType
+		}
+		if expr.Operator == "\\" && leftType.IsNumeric() && rightType.IsNumeric() {
+			// Integer division always gives a whole number.
+			if leftType.IsInteger() && rightType.IsInteger() {
+				return PromoteNumeric(leftType, rightType)
+			}
+			return IntegerType
 		}
 		if !leftType.IsNumeric() || !rightType.IsNumeric() {
 			// String concatenation
@@ -1356,7 +1962,7 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 			a.error(expr.Token.Line, "arithmetic operators require numeric operands")
 			return AnyType
 		}
-		return PromoteNumeric(leftType, rightType)
+		return a.arithmeticType(expr.Left, expr.Right, leftType, rightType)
 
 	case "&":
 		// String concatenation
@@ -1390,14 +1996,186 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 	}
 }
 
+// memberMethod returns the symbol of the method a member expression calls
+// when the object is one of the program's own types, respelling the member
+// the way the method was declared. It returns nil for Go methods.
+func (a *Analyzer) memberMethod(mem *parser.MemberExpression) *Symbol {
+	if id, ok := mem.Object.(*parser.Identifier); ok && (a.resolveName(id.Value) == nil || a.isPackageName(id.Value)) {
+		// A bare name we do not know is most likely a package, which we
+		// know only by its import path. Leave it for Go to judge.
+		return nil
+	}
+	objType := a.analyzeExpression(mem.Object)
+	sym := a.methodSymbol(objType, mem.Member.Value)
+	if sym == nil {
+		return nil
+	}
+	if node, ok := sym.Node.(*parser.MethodStatement); ok && node.Name != nil {
+		mem.Member.Value = node.Name.Value
+	} else if i := strings.LastIndex(sym.Name, "."); i >= 0 {
+		mem.Member.Value = sym.Name[i+1:] // an INTERFACE method, as declared
+	}
+	return sym
+}
+
 func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 	// Check if this is an external Go package function call
-	if _, ok := call.Function.(*parser.MemberExpression); ok {
-		// External Go function call - analyze arguments but don't check types
+	if mem, ok := call.Function.(*parser.MemberExpression); ok {
+		// A method of one of the program's own types: we know what it gives
+		// back. Anything else is Go's business -- analyze the arguments but
+		// don't check types.
+		method := a.memberMethod(mem)
 		for _, arg := range call.Arguments {
 			a.analyzeExpression(arg)
 		}
+		if method != nil && method.Type != nil {
+			if len(method.Type.ReturnTypes) > 0 {
+				return method.Type.ReturnTypes[0]
+			}
+			return VoidType
+		}
 		return AnyType
+	}
+
+	if ident, ok := call.Function.(*parser.Identifier); ok {
+		sym := a.resolveName(ident.Value)
+		if isResultVariable(sym) {
+			// Name(...) inside FUNCTION Name is a call to it, not its result.
+			sym = a.symbols.GlobalScope.ResolveLocal(ident.Value)
+		}
+
+		// scores(3): brackets after a list or map variable pick an element,
+		// as they did in every classic BASIC.
+		if sym != nil && (sym.Kind == SymVariable || sym.Kind == SymParameter) && indexableKind(sym.Type) && len(call.Arguments) > 0 {
+			call.IsIndex = true
+			ident.Value = sym.Name
+			a.info.ExprTypes[ident] = sym.Type
+			t := sym.Type
+			for _, arg := range call.Arguments {
+				argType := a.analyzeExpression(arg)
+				if !indexableKind(t) {
+					a.error(call.Token.Line, "too many subscripts for %s", sym.Name)
+					return AnyType
+				}
+				switch t.Kind {
+				case TypeMap:
+					if t.KeyType != nil && !t.KeyType.IsCompatibleWith(argType) {
+						a.error(call.Token.Line, "map key type mismatch: expected %s, got %s", t.KeyType.String(), argType.String())
+					}
+					t = t.ElementType
+				case TypeJSON:
+					t = AnyType
+				case TypeString, TypeBytes:
+					if !argType.IsNumeric() && argType.Kind != TypeAny {
+						a.error(call.Token.Line, "array index must be a number")
+					}
+					t = ByteType
+				default:
+					if !argType.IsNumeric() && argType.Kind != TypeAny {
+						a.error(call.Token.Line, "array index must be a number")
+					}
+					t = t.ElementType
+				}
+				if t == nil {
+					t = AnyType
+				}
+			}
+			return t
+		}
+
+		// Celsius(x), Names(list): converting to one of the program's own
+		// types works the same way as converting to a built-in one.
+		if sym == nil && len(call.Arguments) == 1 {
+			if t := a.types.Lookup(ident.Value); t != nil && t.Name != "" {
+				a.analyzeExpression(call.Arguments[0])
+				call.ConvertTo = t.Name
+				return t
+			}
+		}
+
+		// DOUBLE(n), UINT16(x), STRING(bytes): a type name used as a
+		// function converts to that type.
+		if sym == nil && len(call.Arguments) == 1 {
+			if t := convertibleTypeName(ident.Value); t != nil {
+				a.analyzeExpression(call.Arguments[0])
+				if !strings.EqualFold(ident.Value, "STRING") {
+					call.ConvertTo = t.GoType()
+				}
+				return t
+			}
+		}
+
+		// The built-ins whose shape a plain signature cannot describe.
+		if sym == nil {
+			sym = a.builtinBySuffix(ident.Value)
+			if sym != nil {
+				ident.Value = sym.Name
+			}
+		}
+		if sym != nil && sym.Builtin {
+			switch sym.Name {
+			case "IIf":
+				ident.Value = sym.Name
+				if len(call.Arguments) != 3 {
+					a.error(call.Token.Line, "IIf takes three arguments: IIf(condition, valueIfTrue, valueIfFalse)")
+					return AnyType
+				}
+				if ct := a.analyzeExpression(call.Arguments[0]); !isTruthy(ct) {
+					a.error(call.Token.Line, "the first argument of IIf must be a condition")
+				}
+				t := a.analyzeExpression(call.Arguments[1])
+				other := a.analyzeExpression(call.Arguments[2])
+				if t.IsNumeric() && other.IsNumeric() {
+					return PromoteNumeric(t, other)
+				}
+				return t
+			case "Mid":
+				// MID$(s, start) runs to the end of the string.
+				if len(call.Arguments) == 2 {
+					ident.Value = sym.Name
+					a.analyzeExpression(call.Arguments[0])
+					a.analyzeExpression(call.Arguments[1])
+					return StringType
+				}
+			case "Instr":
+				// INSTR(start, s, find) begins looking part-way along.
+				if len(call.Arguments) == 3 {
+					ident.Value = "InstrFrom"
+					for _, arg := range call.Arguments {
+						a.analyzeExpression(arg)
+					}
+					return IntegerType
+				}
+			case "Rnd":
+				// RND(1): the argument was always decoration.
+				if len(call.Arguments) == 1 {
+					ident.Value = sym.Name
+					a.analyzeExpression(call.Arguments[0])
+					call.Arguments = nil
+					return DoubleType
+				}
+			case "Abs":
+				// The absolute value of a whole number is a whole number.
+				if len(call.Arguments) == 1 {
+					ident.Value = sym.Name
+					if t := a.analyzeExpression(call.Arguments[0]); t.IsNumeric() {
+						return t
+					}
+					return DoubleType
+				}
+			case "Min", "Max":
+				// Likewise the smaller or larger of two whole numbers.
+				if len(call.Arguments) == 2 {
+					ident.Value = sym.Name
+					l := a.analyzeExpression(call.Arguments[0])
+					r := a.analyzeExpression(call.Arguments[1])
+					if l.IsNumeric() && r.IsNumeric() {
+						return PromoteNumeric(l, r)
+					}
+					return DoubleType
+				}
+			}
+		}
 	}
 
 	// Check for Go builtin functions that need special handling
@@ -1486,7 +2264,12 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 		return AnyType
 	}
 
-	if sym.Type == nil {
+	if sym.Type == nil || (sym.Type.Kind != TypeFunction && sym.Type.Kind != TypeSub) {
+		// A variable holding a Go function value, or something else we
+		// cannot see into: leave the call to Go.
+		for _, arg := range call.Arguments {
+			a.analyzeExpression(arg)
+		}
 		return AnyType
 	}
 
@@ -1529,13 +2312,25 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 func (a *Analyzer) resolveFunctionCall(call *parser.CallExpression) *Symbol {
 	switch fn := call.Function.(type) {
 	case *parser.Identifier:
-		sym := a.symbols.Resolve(fn.Value)
+		sym := a.resolveName(fn.Value)
+		if isResultVariable(sym) {
+			sym = a.symbols.GlobalScope.ResolveLocal(fn.Value)
+		}
+		if sym == nil {
+			sym = a.builtinBySuffix(fn.Value)
+		}
 		if sym == nil {
 			a.error(call.Token.Line, "undefined function: %s", fn.Value)
 			return nil
 		}
+		// Spell the name the way it was declared (see analyzeIdentifier).
+		fn.Value = sym.Name
+		a.info.ExprTypes[fn] = sym.Type
 		return sym
 	case *parser.MemberExpression:
+		if method := a.memberMethod(fn); method != nil {
+			return method
+		}
 		// Package.Function call
 		// For Go package calls, we return a placeholder
 		return &Symbol{
@@ -1544,6 +2339,8 @@ func (a *Analyzer) resolveFunctionCall(call *parser.CallExpression) *Symbol {
 			Type: NewFunctionType(nil, []*Type{AnyType}),
 		}
 	default:
+		// Calling whatever an expression gives back -- f(1)(2), handlers[i]()
+		a.analyzeExpression(call.Function)
 		return nil
 	}
 }
@@ -1560,7 +2357,7 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 				a.error(expr.Token.Line, "map key type mismatch: expected %s, got %s",
 					leftType.KeyType.String(), indexType.String())
 			}
-		} else if !indexType.IsInteger() {
+		} else if !indexType.IsInteger() && indexType.Kind != TypeAny && indexType.Kind != TypeExternal {
 			a.error(expr.Token.Line, "array index must be integer")
 		}
 	}
@@ -1568,7 +2365,7 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 	// Analyze end index if present (for slice operations)
 	if expr.End != nil {
 		endType := a.analyzeExpression(expr.End)
-		if !endType.IsInteger() {
+		if !endType.IsInteger() && endType.Kind != TypeAny && endType.Kind != TypeExternal {
 			a.error(expr.Token.Line, "slice end index must be integer")
 		}
 	}
@@ -1582,6 +2379,8 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 			return StringType
 		case TypeBytes:
 			return BytesType
+		case TypeAny, TypeExternal:
+			return AnyType // a Go value we cannot see into: Go checks it
 		default:
 			a.error(expr.Token.Line, "cannot slice type %s", leftType.String())
 			return AnyType
@@ -1595,15 +2394,19 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 	case TypeMap:
 		return leftType.ElementType
 	case TypeString:
-		return IntegerType // character code
+		return ByteType // character code
 	case TypeBytes:
-		return IntegerType // byte value
-	case TypeJSON:
+		return ByteType // byte value
+	case TypeJSON, TypeAny, TypeExternal:
+		// JSON, or a Go value we cannot see into: Go checks it.
 		return AnyType
-	default:
-		a.error(expr.Token.Line, "cannot index type %s", leftType.String())
-		return AnyType
+	case TypePointer:
+		if leftType.ElementType != nil && leftType.ElementType.Kind == TypeExternal {
+			return AnyType
+		}
 	}
+	a.error(expr.Token.Line, "cannot index type %s", leftType.String())
+	return AnyType
 }
 
 func (a *Analyzer) analyzeMemberExpression(expr *parser.MemberExpression) *Type {
@@ -1611,7 +2414,7 @@ func (a *Analyzer) analyzeMemberExpression(expr *parser.MemberExpression) *Type 
 
 	// Check for package access
 	if ident, ok := expr.Object.(*parser.Identifier); ok {
-		if a.symbols.GetImport(ident.Value) != nil {
+		if a.isPackageName(ident.Value) {
 			// This is a package member access
 			return AnyType
 		}
@@ -1621,24 +2424,27 @@ func (a *Analyzer) analyzeMemberExpression(expr *parser.MemberExpression) *Type 
 		return AnyType
 	}
 
-	// Handle struct field access
-	if objType.Kind == TypeStruct {
-		for _, field := range objType.Fields {
-			if strings.EqualFold(field.Name, expr.Member.Value) {
-				return field.Type
-			}
-		}
-		a.error(expr.Token.Line, "type %s has no field %s", objType.Name, expr.Member.Value)
-		return AnyType
-	}
-
-	// Handle pointer to struct field access
+	// Handle struct field access, directly or through a pointer
+	structType := objType
 	if objType.Kind == TypePointer && objType.ElementType != nil && objType.ElementType.Kind == TypeStruct {
-		structType := objType.ElementType
-		for _, field := range structType.Fields {
-			if strings.EqualFold(field.Name, expr.Member.Value) {
-				return field.Type
+		structType = objType.ElementType
+	}
+	if structType.Kind == TypeStruct {
+		field, known := a.findField(structType, expr.Member.Value)
+		if field != nil {
+			// Spell the field the way the TYPE declared it.
+			expr.Member.Value = field.Name
+			return field.Type
+		}
+		// Not a field: a method used as a value, perhaps.
+		if method := a.methodSymbol(structType, expr.Member.Value); method != nil {
+			if node, ok := method.Node.(*parser.MethodStatement); ok && node.Name != nil {
+				expr.Member.Value = node.Name.Value
 			}
+			return method.Type
+		}
+		if !known || structType.Implements != "" {
+			return AnyType // may come from an embedded Go type
 		}
 		a.error(expr.Token.Line, "type %s has no field %s", structType.Name, expr.Member.Value)
 		return AnyType

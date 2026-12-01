@@ -69,10 +69,40 @@ type TypeSpec struct {
 	ArraySize   Expression  // Array size expression (can be nil for dynamic)
 	IsMap       bool        // MAP OF K TO V
 	KeyType     *TypeSpec   // Map key type (when IsMap)
+
+	// Function types: `FUNCTION(INTEGER, STRING) AS BOOLEAN` / `SUB(STRING)`.
+	IsFunc      bool
+	FuncParams  []*TypeSpec
+	FuncReturns []*TypeSpec
+	// Variadic marks the last parameter type of a function type (`...T`).
+	Variadic bool
+	// TypeArgs instantiates a generic Go type: `atomic.Pointer OF Config`.
+	TypeArgs []*TypeSpec
 }
 
 func (t *TypeSpec) TokenLiteral() string { return t.Token.Literal }
 func (t *TypeSpec) String() string {
+	if t == nil {
+		return ""
+	}
+	if t.IsFunc {
+		parts := make([]string, len(t.FuncParams))
+		for i, p := range t.FuncParams {
+			parts[i] = p.String()
+		}
+		if len(t.FuncReturns) == 0 {
+			return "SUB(" + strings.Join(parts, ", ") + ")"
+		}
+		rets := make([]string, len(t.FuncReturns))
+		for i, r := range t.FuncReturns {
+			rets[i] = r.String()
+		}
+		ret := rets[0]
+		if len(rets) > 1 {
+			ret = "(" + strings.Join(rets, ", ") + ")"
+		}
+		return "FUNCTION(" + strings.Join(parts, ", ") + ") AS " + ret
+	}
 	if t.IsPointer {
 		return "POINTER TO " + t.ElementType.String()
 	}
@@ -89,12 +119,38 @@ func (t *TypeSpec) String() string {
 		return "MAP OF " + t.KeyType.String() + " TO " + t.ElementType.String()
 	}
 	if t.IsArray {
+		if t.ElementType != nil {
+			if t.ArraySize != nil {
+				return "[" + t.ArraySize.String() + "]" + t.ElementType.String()
+			}
+			return "[]" + t.ElementType.String()
+		}
 		if t.ArraySize != nil {
 			return t.Name + "(" + t.ArraySize.String() + ")"
 		}
 		return t.Name + "()"
 	}
-	return t.Name
+	name := t.Name
+	// A program's own type is shown the way it was written (Rect, not RECT);
+	// the parser keeps names upper-cased for looking them up.
+	if lit := t.Token.Literal; lit != "" && strings.EqualFold(lit, name) && lexer.LookupIdent(strings.ToUpper(lit)) == lexer.TOKEN_IDENT {
+		name = lit
+	}
+	if len(t.TypeArgs) > 0 {
+		args := make([]string, len(t.TypeArgs))
+		for i, a := range t.TypeArgs {
+			args[i] = a.String()
+		}
+		if len(args) == 1 {
+			name += " OF " + args[0]
+		} else {
+			name += " OF (" + strings.Join(args, ", ") + ")"
+		}
+	}
+	if t.Variadic {
+		return "..." + name
+	}
+	return name
 }
 
 // --- Statements ---
@@ -104,6 +160,9 @@ type ImportStatement struct {
 	Token   lexer.Token // IMPORT token
 	Package string      // Package path
 	Alias   string      // Optional alias
+	// Version pins the Go module the package comes from, when the path was
+	// written with one: IMPORT "github.com/some/pkg@v1.2.3".
+	Version string
 }
 
 func (is *ImportStatement) statementNode()       {}
@@ -123,6 +182,18 @@ type DimStatement struct {
 	Value     Expression // Optional initial value
 	ArraySize Expression // For array declarations
 	IsStatic  bool       // true for `STATIC x AS T`: persists across sub calls
+	// Dims holds every bound of `DIM grid(3, 4) AS INTEGER`. ArraySize is
+	// always Dims[0]; a plain one-dimensional array has just the one entry.
+	Dims []Expression
+	// Type is nil for `DIM x = 5`: the type comes from the value. The
+	// analyzer fills it in when the value has a simple built-in type.
+
+	// EmptyParens is true for `DIM xs() AS T`: a list with nothing in it yet.
+	EmptyParens bool
+	// Global marks a DIM written at the top level of a program that has no
+	// SUB Main of its own. Such a program's loose statements become Main,
+	// but its variables stay visible to every SUB and FUNCTION.
+	Global bool
 }
 
 // WithStatement represents `WITH expr ... END WITH`. Inside the body,
@@ -146,8 +217,10 @@ func (ws *WithStatement) String() string {
 // whole line from stdin including embedded spaces. The prompt is optional.
 type LineInputStatement struct {
 	Token  lexer.Token
-	Prompt Expression  // optional string literal or expression
+	Prompt Expression // optional string literal or expression
 	Var    *Identifier
+	Target Expression // what is read into (Var, when it is a plain name)
+	File   Expression // LINE INPUT #n, ...
 }
 
 func (li *LineInputStatement) statementNode()       {}
@@ -203,8 +276,9 @@ type ReDimStatement struct {
 	Token     lexer.Token
 	Name      *Identifier
 	ArraySize Expression
-	Type      *TypeSpec
+	Type      *TypeSpec // nil when the element type was left off
 	Preserve  bool
+	Dims      []Expression // every bound of REDIM grid(3, 4); ArraySize is Dims[0]
 }
 
 func (rd *ReDimStatement) statementNode()       {}
@@ -218,8 +292,11 @@ func (rd *ReDimStatement) String() string {
 	sb.WriteString(rd.Name.String())
 	sb.WriteString("(")
 	sb.WriteString(rd.ArraySize.String())
-	sb.WriteString(") AS ")
-	sb.WriteString(rd.Type.String())
+	sb.WriteString(")")
+	if rd.Type != nil {
+		sb.WriteString(" AS ")
+		sb.WriteString(rd.Type.String())
+	}
 	return sb.String()
 }
 
@@ -234,8 +311,10 @@ func (ds *DimStatement) String() string {
 		sb.WriteString(ds.ArraySize.String())
 		sb.WriteString(")")
 	}
-	sb.WriteString(" AS ")
-	sb.WriteString(ds.Type.String())
+	if ds.Type != nil {
+		sb.WriteString(" AS ")
+		sb.WriteString(ds.Type.String())
+	}
 	if ds.Value != nil {
 		sb.WriteString(" = ")
 		sb.WriteString(ds.Value.String())
@@ -248,6 +327,9 @@ type LetStatement struct {
 	Token lexer.Token // LET token
 	Name  *Identifier
 	Value Expression
+	// Reassign is set by the analyzer when the variable already exists, so
+	// this LET gives it a new value rather than creating it.
+	Reassign bool
 }
 
 func (ls *LetStatement) statementNode()       {}
@@ -267,6 +349,9 @@ type ConstStatement struct {
 func (cs *ConstStatement) statementNode()       {}
 func (cs *ConstStatement) TokenLiteral() string { return cs.Token.Literal }
 func (cs *ConstStatement) String() string {
+	if cs.Type == nil {
+		return "CONST " + cs.Name.String() + " = " + cs.Value.String()
+	}
 	return "CONST " + cs.Name.String() + " AS " + cs.Type.String() + " = " + cs.Value.String()
 }
 
@@ -275,6 +360,9 @@ type AssignmentStatement struct {
 	Token lexer.Token
 	Left  Expression // Can be Identifier, IndexExpression, or MemberExpression
 	Value Expression
+	// Operator is "" for plain `=`, or the arithmetic part of a compound
+	// assignment: "+" for `x += 1`, "&" for `s &= "more"`, and so on.
+	Operator string
 }
 
 func (as *AssignmentStatement) statementNode()       {}
@@ -288,6 +376,9 @@ type MultiAssignmentStatement struct {
 	Token   lexer.Token
 	Targets []Expression
 	Value   Expression // Usually a CallExpression
+	// Values is set instead of Value for a tuple assignment with several
+	// values on the right: `a, b = b, a`.
+	Values []Expression
 	// LastTargetIsError is set by the analyzer when the final target
 	// resolves to type ERROR. Codegen uses it to emit ONERR auto-checks.
 	LastTargetIsError bool
@@ -308,6 +399,28 @@ type PrintStatement struct {
 	Token      lexer.Token
 	Values     []Expression
 	Separators []string // ";" or "," between values
+	// Items is the full picture for the classic forms: each entry is a value
+	// or a separator, in source order, so `PRINT a;; b,` survives intact.
+	Items []PrintItem
+	Using Expression // PRINT USING "format"; ...
+	File  Expression // PRINT #n, ...
+	// IsWrite is true for `WRITE #n, a, b`: values separated by commas, with
+	// strings in quotes, so INPUT # can read them back.
+	IsWrite bool
+}
+
+// PrintItem is one piece of a PRINT statement: either a value (Sep == "")
+// or a separator (";" keeps going on the same spot, "," moves to the next
+// print zone).
+type PrintItem struct {
+	Value Expression
+	Sep   string
+}
+
+// EndsWithSeparator reports whether the statement finished on ";" or ",",
+// which is how BASIC says "do not start a new line afterwards".
+func (ps *PrintStatement) EndsWithSeparator() bool {
+	return len(ps.Items) > 0 && ps.Items[len(ps.Items)-1].Sep != ""
 }
 
 func (ps *PrintStatement) statementNode()       {}
@@ -329,6 +442,10 @@ type InputStatement struct {
 	Token    lexer.Token
 	Prompt   Expression // Optional prompt string
 	Variable *Identifier
+	// Targets is everything being read into: `INPUT a, b$, scores(i)`.
+	// Variable stays set to the first one when it is a plain name.
+	Targets []Expression
+	File    Expression // INPUT #n, ...
 }
 
 func (is *InputStatement) statementNode()       {}
@@ -385,6 +502,9 @@ type ForStatement struct {
 	End      Expression
 	Step     Expression // Optional, defaults to 1
 	Body     *BlockStatement
+	// IsFloat is set by the analyzer when the loop creates its own counter
+	// and counts in fractions (FOR x = 0 TO 1 STEP 0.25).
+	IsFloat bool
 }
 
 func (fs *ForStatement) statementNode()       {}
@@ -428,10 +548,10 @@ func (ws *WhileStatement) String() string {
 
 // DoLoopStatement represents a DO/LOOP with optional WHILE/UNTIL
 type DoLoopStatement struct {
-	Token         lexer.Token
-	Condition     Expression
-	Body          *BlockStatement
-	IsWhile       bool // true for WHILE, false for UNTIL
+	Token          lexer.Token
+	Condition      Expression
+	Body           *BlockStatement
+	IsWhile        bool // true for WHILE, false for UNTIL
 	IsPreCondition bool // true if condition is at DO, false if at LOOP
 }
 
@@ -471,9 +591,22 @@ type SelectStatement struct {
 }
 
 type CaseClause struct {
-	Token  lexer.Token
-	Values []Expression
-	Body   *BlockStatement
+	Token    lexer.Token
+	Values   []Expression
+	Ranges   []*CaseRange   // CASE 1 TO 5
+	Compares []*CaseCompare // CASE IS > 5
+	Body     *BlockStatement
+}
+
+// NeedsConditions reports whether any CASE in the statement uses a range or
+// an IS comparison, in which case it cannot be a plain value switch.
+func (ss *SelectStatement) NeedsConditions() bool {
+	for _, c := range ss.Cases {
+		if len(c.Ranges) > 0 || len(c.Compares) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (ss *SelectStatement) statementNode()       {}
@@ -611,16 +744,21 @@ func (cs *ContinueStatement) String() string {
 
 // SubStatement represents a SUB definition
 type SubStatement struct {
-	Token  lexer.Token
-	Name   *Identifier
-	Params []*Parameter
-	Body   *BlockStatement
+	Token      lexer.Token
+	Name       *Identifier
+	Params     []*Parameter
+	Body       *BlockStatement
+	TypeParams []*TypeParam // generic: SUB Show(OF T)(x AS T)
+	// Implicit marks the Main that the parser builds from a program's loose
+	// top-level statements.
+	Implicit bool
 }
 
 type Parameter struct {
-	Name   *Identifier
-	Type   *TypeSpec
-	ByRef  bool // Pass by reference
+	Name     *Identifier
+	Type     *TypeSpec
+	ByRef    bool // Pass by reference
+	Variadic bool // `nums AS ...INTEGER`: takes any number of arguments
 }
 
 func (ss *SubStatement) statementNode()       {}
@@ -654,6 +792,7 @@ type FunctionStatement struct {
 	Params      []*Parameter
 	ReturnTypes []*TypeSpec // Multiple return types
 	Body        *BlockStatement
+	TypeParams  []*TypeParam // generic: FUNCTION Largest(OF T)(a AS T) AS T
 }
 
 func (fs *FunctionStatement) statementNode()       {}
@@ -759,6 +898,12 @@ type TypeStatement struct {
 	Implements string // Go interface this type implements (e.g., "tea.Model")
 	Embedded   []*EmbeddedDeclaration
 	Fields     []*FieldDeclaration
+	// TypeParams makes the type generic: TYPE Stack(OF T) ... END TYPE.
+	TypeParams []*TypeParam
+	// Underlying is set for a one-line type that is a new name for an
+	// existing one -- TYPE Celsius AS DOUBLE, TYPE Names AS []STRING -- which
+	// can then have methods of its own. Such a type has no fields.
+	Underlying *TypeSpec
 }
 
 func (ts *TypeStatement) statementNode()       {}
@@ -791,6 +936,7 @@ type FieldDeclaration struct {
 	Token lexer.Token
 	Name  *Identifier
 	Type  *TypeSpec
+	Tag   string // Go struct tag, written in backticks after the type
 }
 
 func (fd *FieldDeclaration) statementNode()       {}
@@ -820,13 +966,15 @@ func (ds *DeferStatement) TokenLiteral() string { return ds.Token.Literal }
 func (ds *DeferStatement) String() string       { return "DEFER " + ds.Call.String() }
 
 // FunctionLiteral represents an anonymous function expression:
-//   FUNCTION(args) AS Type ... END FUNCTION
-//   SUB(args) ... END SUB
+//
+//	FUNCTION(args) AS Type ... END FUNCTION
+//	SUB(args) ... END SUB
+//
 // Maps to a Go func literal. Captures variables from enclosing scopes naturally
 // (Go closures handle the capture).
 type FunctionLiteral struct {
-	Token       lexer.Token  // FUNCTION or SUB
-	IsSub       bool         // true if SUB (no return type), false if FUNCTION
+	Token       lexer.Token // FUNCTION or SUB
+	IsSub       bool        // true if SUB (no return type), false if FUNCTION
 	Params      []*Parameter
 	ReturnTypes []*TypeSpec
 	Body        *BlockStatement
@@ -890,6 +1038,9 @@ type ReceiveStatement struct {
 	Variable Expression
 	OkVar    Expression // optional; the ", ok" comma-ok target
 	Channel  Expression
+	// Declare is set by the analyzer for a CASE RECEIVE whose variable does
+	// not exist yet: the CASE creates it, for use inside that CASE only.
+	Declare bool
 }
 
 func (rs *ReceiveStatement) statementNode()       {}
@@ -921,6 +1072,10 @@ func (es *ExpressionStatement) String() string {
 type BlockStatement struct {
 	Token      lexer.Token
 	Statements []Statement
+	// Inline marks a block that only exists because one source statement
+	// produced several (`DIM a, b AS INTEGER`, `10 PRINT "x"`). Its
+	// statements are spliced into the surrounding list.
+	Inline bool
 }
 
 func (bs *BlockStatement) statementNode()       {}
@@ -1055,6 +1210,9 @@ type StructLiteral struct {
 	Fields   map[string]Expression // field: value pairs
 	// Field names in the order they were written; see JSONLiteral.Order.
 	Order []string
+	// Elements holds a literal written without field names: Names{"a", "b"}
+	// for a type that is a list, or Point{1, 2} giving fields in order.
+	Elements []Expression
 }
 
 func (sl *StructLiteral) expressionNode()      {}
@@ -1072,6 +1230,9 @@ type SliceLiteral struct {
 	Token       lexer.Token
 	ElementType string       // The element type name
 	Elements    []Expression // The elements
+	// ElemSpec is the element type in full, for the ones a bare name cannot
+	// express: []POINTER TO Node{...}, [][]INTEGER{...}.
+	ElemSpec *TypeSpec
 }
 
 func (sl *SliceLiteral) expressionNode()      {}
@@ -1117,6 +1278,12 @@ type CallExpression struct {
 	Function  Expression // Identifier or MemberExpression
 	Arguments []Expression
 	TypeArgs  []*TypeSpec // Explicit generic instantiation: pkg.Func(OF T1, T2)(args)
+	// IsIndex is set by the analyzer when the "function" is really a list or
+	// map variable: scores(3) in classic BASIC is scores[3].
+	IsIndex bool
+	// ConvertTo is set by the analyzer when this is a conversion written as
+	// a call to a type name -- DOUBLE(n), UINT8(x) -- and holds the Go type.
+	ConvertTo string
 }
 
 func (ce *CallExpression) expressionNode()      {}

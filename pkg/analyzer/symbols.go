@@ -24,12 +24,12 @@ type Symbol struct {
 	Name       string
 	Kind       SymbolKind
 	Type       *Type
-	Node       parser.Node   // The AST node that defined this symbol
+	Node       parser.Node // The AST node that defined this symbol
 	Scope      *Scope
-	IsByRef    bool          // For parameters passed by reference
-	IsExported bool          // For Go package interop
-	GoName     string        // The Go identifier name (for imports)
-	Builtin    bool          // True for the language's own built-in functions
+	IsByRef    bool   // For parameters passed by reference
+	IsExported bool   // For Go package interop
+	GoName     string // The Go identifier name (for imports)
+	Builtin    bool   // True for the language's own built-in functions
 }
 
 // Scope represents a scope in the symbol table

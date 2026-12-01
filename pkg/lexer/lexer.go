@@ -8,11 +8,11 @@ import (
 // Lexer tokenizes DBasic source code
 type Lexer struct {
 	input        string
-	position     int  // current position in input (points to current char)
-	readPosition int  // current reading position in input (after current char)
-	ch           byte // current char under examination
-	line         int  // current line number
-	column       int  // current column number
+	position     int      // current position in input (points to current char)
+	readPosition int      // current reading position in input (after current char)
+	ch           byte     // current char under examination
+	line         int      // current line number
+	column       int      // current column number
 	lines        []string // source lines for error reporting
 }
 
@@ -96,9 +96,15 @@ func (l *Lexer) NextToken() Token {
 	case '=':
 		tok = l.newToken(TOKEN_ASSIGN, l.ch)
 	case '+':
-		tok = l.newToken(TOKEN_PLUS, l.ch)
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_PLUS_ASSIGN)
+		} else {
+			tok = l.newToken(TOKEN_PLUS, l.ch)
+		}
 	case '-':
-		if l.peekChar() == '>' {
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_MINUS_ASSIGN)
+		} else if l.peekChar() == '>' {
 			ch := l.ch
 			l.readChar()
 			tok = Token{Type: TOKEN_ARROW, Literal: string(ch) + string(l.ch), Line: l.line, Column: l.column}
@@ -106,9 +112,32 @@ func (l *Lexer) NextToken() Token {
 			tok = l.newToken(TOKEN_MINUS, l.ch)
 		}
 	case '*':
-		tok = l.newToken(TOKEN_ASTERISK, l.ch)
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_MUL_ASSIGN)
+		} else {
+			tok = l.newToken(TOKEN_ASTERISK, l.ch)
+		}
 	case '/':
-		tok = l.newToken(TOKEN_SLASH, l.ch)
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_DIV_ASSIGN)
+		} else {
+			tok = l.newToken(TOKEN_SLASH, l.ch)
+		}
+	case '#':
+		tok = l.newToken(TOKEN_HASH, l.ch)
+	case '?':
+		tok = l.newToken(TOKEN_QUESTION, l.ch)
+	case '`':
+		// Raw string: everything up to the closing backtick, verbatim.
+		l.readChar()
+		start := l.position
+		for l.ch != '`' && l.ch != 0 {
+			l.readChar()
+		}
+		tok.Type = TOKEN_RAW_STRING
+		tok.Literal = l.input[start:l.position]
+		tok.Line = startLine
+		tok.Column = startCol
 	case '\\':
 		tok = l.newToken(TOKEN_BACKSLASH, l.ch)
 	case '^':
@@ -116,7 +145,17 @@ func (l *Lexer) NextToken() Token {
 	case '@':
 		tok = l.newToken(TOKEN_AT, l.ch)
 	case '&':
-		tok = l.newToken(TOKEN_AMPERSAND, l.ch)
+		// Classic radix literals: &HFF (hex), &O17 (octal), &B1010 (binary).
+		if lit, ok := l.readRadixLiteral(); ok {
+			tok.Type = TOKEN_INT
+			tok.Literal = lit
+			return tok
+		}
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_AMP_ASSIGN)
+		} else {
+			tok = l.newToken(TOKEN_AMPERSAND, l.ch)
+		}
 	case '<':
 		if l.peekChar() == '>' {
 			ch := l.ch
@@ -126,6 +165,8 @@ func (l *Lexer) NextToken() Token {
 			ch := l.ch
 			l.readChar()
 			tok = Token{Type: TOKEN_LTE, Literal: string(ch) + string(l.ch), Line: l.line, Column: l.column}
+		} else if l.peekChar() == '<' {
+			tok = l.twoCharToken(TOKEN_SHL)
 		} else if l.peekChar() == '-' {
 			// Channel receive operator `<-`. As in Go, the two characters
 			// are tokenized together whenever adjacent, so a comparison
@@ -141,6 +182,8 @@ func (l *Lexer) NextToken() Token {
 			ch := l.ch
 			l.readChar()
 			tok = Token{Type: TOKEN_GTE, Literal: string(ch) + string(l.ch), Line: l.line, Column: l.column}
+		} else if l.peekChar() == '>' {
+			tok = l.twoCharToken(TOKEN_SHR)
 		} else {
 			tok = l.newToken(TOKEN_GT, l.ch)
 		}
@@ -204,6 +247,7 @@ func (l *Lexer) NextToken() Token {
 				return tok
 			}
 			tok.Literal = l.readIdentifier()
+			tok.Literal += l.readTypeSuffix(tok.Literal)
 			// REM acts as a comment-to-end-of-line: when an identifier
 			// "REM" is followed by whitespace or end-of-line, swallow the
 			// rest of the line and emit it as a TOKEN_COMMENT.
@@ -225,7 +269,7 @@ func (l *Lexer) NextToken() Token {
 			return tok
 		} else if isDigit(l.ch) {
 			tok.Literal = l.readNumber()
-			if strings.Contains(tok.Literal, ".") {
+			if isFloatLiteral(tok.Literal) {
 				tok.Type = TOKEN_FLOAT
 			} else {
 				tok.Type = TOKEN_INT
@@ -240,6 +284,91 @@ func (l *Lexer) NextToken() Token {
 
 	l.readChar()
 	return tok
+}
+
+// twoCharToken builds a token from the current character and the one after
+// it, leaving the cursor on the second so the shared readChar at the end of
+// NextToken steps past both.
+func (l *Lexer) twoCharToken(tokenType TokenType) Token {
+	ch := l.ch
+	col := l.column
+	l.readChar()
+	return Token{Type: tokenType, Literal: string(ch) + string(l.ch), Line: l.line, Column: col}
+}
+
+// readRadixLiteral reads a classic BASIC radix literal -- &HFF, &O17 or
+// &B1010 -- and returns it spelled the way Go (and strconv) understand:
+// 0xFF, 0o17, 0b1010. The cursor is on the '&'. If what follows is not a
+// radix literal nothing is consumed and ok is false, so '&' stays the
+// string-concatenation operator.
+func (l *Lexer) readRadixLiteral() (string, bool) {
+	var prefix string
+	var valid func(byte) bool
+	switch l.peekChar() {
+	case 'H', 'h':
+		prefix, valid = "0x", isHexDigit
+	case 'O', 'o':
+		prefix, valid = "0o", func(c byte) bool { return c >= '0' && c <= '7' }
+	case 'B', 'b':
+		prefix, valid = "0b", func(c byte) bool { return c == '0' || c == '1' }
+	default:
+		return "", false
+	}
+	// There must be at least one digit, and the literal must not run straight
+	// into more identifier characters -- `a &Hello` is concatenation with a
+	// variable called Hello, not a hex number.
+	i := l.readPosition + 1
+	j := i
+	for j < len(l.input) && valid(l.input[j]) {
+		j++
+	}
+	if j == i || (j < len(l.input) && (isLetter(l.input[j]) || isDigit(l.input[j]))) {
+		return "", false
+	}
+	lit := prefix + l.input[i:j]
+	for l.position < j {
+		l.readChar()
+	}
+	return lit, true
+}
+
+func isHexDigit(c byte) bool {
+	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// isFloatLiteral reports whether a number, as read by readNumber, is a
+// floating-point one. Hex/octal/binary literals are never floats even though
+// a hex number may well contain the letter 'e'.
+func isFloatLiteral(lit string) bool {
+	if len(lit) > 1 && lit[0] == '0' {
+		switch lit[1] {
+		case 'x', 'X', 'b', 'B', 'o', 'O':
+			return false
+		}
+	}
+	return strings.ContainsAny(lit, ".eE")
+}
+
+// readTypeSuffix consumes a classic BASIC type-suffix character directly
+// after a name -- name$ (string), count% (integer), total# (double),
+// ratio! (single) -- and returns it (or ""). The suffix is part of the name.
+//
+// '#' needs care because it also introduces a file number: `PRINT #1` has a
+// space, but `PRINT#1` does not, so a keyword never takes a '#' suffix.
+func (l *Lexer) readTypeSuffix(name string) string {
+	switch l.ch {
+	case '$', '%', '!':
+		ch := l.ch
+		l.readChar()
+		return string(ch)
+	case '#':
+		if _, isKeyword := Keywords[strings.ToUpper(name)]; isKeyword {
+			return ""
+		}
+		l.readChar()
+		return "#"
+	}
+	return ""
 }
 
 // newToken creates a new token with the given type and character
@@ -309,6 +438,27 @@ func (l *Lexer) readNumber() string {
 	position := l.position
 	hasDecimal := false
 
+	// Go-style radix prefixes: 0x1F, 0b1010, 0o17.
+	if l.ch == '0' {
+		var valid func(byte) bool
+		switch l.peekChar() {
+		case 'x', 'X':
+			valid = isHexDigit
+		case 'b', 'B':
+			valid = func(c byte) bool { return c == '0' || c == '1' }
+		case 'o', 'O':
+			valid = func(c byte) bool { return c >= '0' && c <= '7' }
+		}
+		if valid != nil && l.readPosition+1 < len(l.input) && valid(l.input[l.readPosition+1]) {
+			l.readChar() // 0
+			l.readChar() // x / b / o
+			for valid(l.ch) {
+				l.readChar()
+			}
+			return l.input[position:l.position]
+		}
+	}
+
 	// Handle leading decimal point
 	if l.ch == '.' {
 		hasDecimal = true
@@ -328,13 +478,19 @@ func (l *Lexer) readNumber() string {
 	}
 
 	// Check for exponent
+	// An exponent only counts when digits actually follow, so a name that
+	// starts with e right after a number is left alone.
 	if l.ch == 'e' || l.ch == 'E' {
-		l.readChar()
-		if l.ch == '+' || l.ch == '-' {
+		next := l.peekChar()
+		signed := (next == '+' || next == '-') && l.readPosition+1 < len(l.input) && isDigit(l.input[l.readPosition+1])
+		if isDigit(next) || signed {
 			l.readChar()
-		}
-		for isDigit(l.ch) {
-			l.readChar()
+			if l.ch == '+' || l.ch == '-' {
+				l.readChar()
+			}
+			for isDigit(l.ch) {
+				l.readChar()
+			}
 		}
 	}
 
@@ -346,7 +502,18 @@ func (l *Lexer) readString() string {
 	var sb strings.Builder
 	l.readChar() // skip opening quote
 
-	for l.ch != '"' && l.ch != 0 {
+	for l.ch != 0 {
+		if l.ch == '"' {
+			// Classic BASIC writes a quote inside a string by doubling it.
+			// A lone quote ends the string.
+			if l.peekChar() == '"' {
+				sb.WriteByte('"')
+				l.readChar()
+				l.readChar()
+				continue
+			}
+			break
+		}
 		if l.ch == '\\' {
 			l.readChar()
 			switch l.ch {
@@ -380,7 +547,13 @@ func (l *Lexer) readComment() string {
 	for l.ch != '\n' && l.ch != 0 {
 		l.readChar()
 	}
-	return strings.TrimSpace(l.input[position:l.position])
+	// Keep the comment's own indentation. Only the single space that
+	// conventionally follows the apostrophe is dropped, so an example or a
+	// table laid out inside a comment survives being formatted:
+	//     '     IF x THEN
+	//     '         y = 1
+	text := strings.TrimRight(l.input[position:l.position], " \t\r")
+	return strings.TrimPrefix(text, " ")
 }
 
 // isLetter checks if a character is a letter

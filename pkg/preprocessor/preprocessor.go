@@ -52,14 +52,29 @@ func (p *Preprocessor) SetAllowExternal(v bool) {
 }
 
 // escapesRoot reports whether the given (possibly relative) include path
-// resolves to a location outside the project root. Comparison is lexical
-// (after filepath.Abs + Clean); symlinks are not resolved.
+// resolves to a location outside the project root.
+//
+// Symbolic links are followed before comparing. A purely lexical check can
+// be walked around by a link that sits inside the project and points out of
+// it -- and a project fetched from somewhere else can bring such a link with
+// it, so that `dbasic check` would read a file its author chose.
 func (p *Preprocessor) escapesRoot(path string) (bool, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false, err
 	}
-	rel, err := filepath.Rel(p.rootDir, abs)
+	root := p.rootDir
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	} else if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		// The file itself may not exist (that is reported elsewhere); its
+		// directory still decides where it would be.
+		abs = filepath.Join(resolvedDir, filepath.Base(abs))
+	}
+	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		// Different volume (e.g. C:\ vs D:\ on Windows) — treat as an escape.
 		return true, nil

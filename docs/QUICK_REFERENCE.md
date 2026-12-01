@@ -1,6 +1,14 @@
-# DBasic Language Reference
+# DBasic Quick Reference
 
-This document provides a complete reference for the DBasic programming language.
+A compact tour of the core of the language. The complete reference — every
+statement, including the classic-BASIC ones (`GOSUB`, `DATA`/`READ`,
+`PRINT USING`, numbered files) and the Go-facing ones (`INTERFACE`, `ENUM`,
+`FOR EACH`, `SELECT TYPE`, generics) — is
+[LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md).
+
+(This file used to be called `language_reference.md`, which differed from
+the full reference only in the case of its name and so could not sit beside
+it on Windows or macOS.)
 
 ## Table of Contents
 
@@ -387,7 +395,7 @@ LOOP WHILE n < 100
 
 `CONTINUE` is only legal inside a loop. It is a contextual keyword, so a
 program that already uses `CONTINUE` as a name keeps working. See the full
-reference in `LANGUAGE_REFERENCE.md` for the details.
+reference in [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md) for the details.
 
 ### GOTO Statement
 
@@ -998,7 +1006,9 @@ END SUB
 
 ## Keywords
 
-Reserved keywords in DBasic:
+The words below have a meaning in the language. Most of them can still be
+used as ordinary names wherever the two uses can be told apart — see
+"Reserved Words as Names" in the full reference.
 
 ```
 AND       APPEND    AS        BOOLEAN   BSTRING   BYREF

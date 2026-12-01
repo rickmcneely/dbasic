@@ -1,0 +1,72 @@
+IMPORT "sort"
+
+' A new type made from an existing one can have methods of its own.
+TYPE Celsius AS DOUBLE
+TYPE Names AS []STRING
+
+FUNCTION (c AS Celsius) Fahrenheit() AS DOUBLE
+    RETURN c * 9 / 5 + 32
+END FUNCTION
+
+' Three methods are all sort.Sort asks of a list.
+FUNCTION (n AS Names) Len() AS INTEGER
+    RETURN Len(n)
+END FUNCTION
+FUNCTION (n AS Names) Less(i AS INTEGER, j AS INTEGER) AS BOOLEAN
+    RETURN Len(n[i]) < Len(n[j])
+END FUNCTION
+SUB (n AS Names) Swap(i AS INTEGER, j AS INTEGER)
+    n[i], n[j] = n[j], n[i]
+END SUB
+
+' A generic type: one stack for any kind of item.
+TYPE Stack(OF T)
+    items AS []T
+END TYPE
+
+SUB (s AS POINTER TO Stack OF T) Push(item AS T)
+    APPEND(s.items, item)
+END SUB
+
+FUNCTION (s AS POINTER TO Stack OF T) Pop() AS T
+    DIM top AS T = s.items[Len(s.items) - 1]
+    s.items = s.items[:Len(s.items) - 1]
+    RETURN top
+END FUNCTION
+
+FUNCTION (s AS POINTER TO Stack OF T) Count() AS INTEGER
+    RETURN Len(s.items)
+END FUNCTION
+
+TYPE Pair(OF K AS COMPARABLE, V)
+    Key AS K
+    Value AS V
+END TYPE
+
+SUB Main()
+    DIM boiling AS Celsius = 100
+    DIM room AS DOUBLE = 21.5
+    DIM c AS Celsius = room                ' a DOUBLE goes into a Celsius
+    PRINT boiling.Fahrenheit(); " "; c.Fahrenheit(); " "; Celsius(37).Fahrenheit()
+    DIM back AS DOUBLE = boiling + 0.5     ' and a Celsius into a DOUBLE
+    PRINT back
+
+    DIM who AS Names = Names{"Christopher", "Al", "Dorothy"}
+    sort.Sort(who)
+    PRINT who[0]; " "; who[2]; " "; who.Len()
+
+    DIM numbers AS Stack OF INTEGER
+    numbers.Push(1)
+    numbers.Push(2)
+    numbers.Push(3)
+    PRINT numbers.Pop(); numbers.Pop(); " left: "; numbers.Count()
+
+    DIM words AS Stack OF STRING
+    words.Push("hello")
+    PRINT words.Pop()
+
+    DIM p AS Pair OF (STRING, INTEGER)
+    p.Key = "answer"
+    p.Value = 42
+    PRINT p.Key; " = "; p.Value
+END SUB

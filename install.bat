@@ -56,6 +56,15 @@ if %errorlevel% neq 0 (
 )
 echo Installed dbasic.exe
 
+:: The language server (editor support). Optional: the compiler works without it.
+go build -o dbasic-lsp.exe ./cmd/dbasic-lsp
+if %errorlevel% equ 0 (
+    copy /y dbasic-lsp.exe "%INSTALL_DIR%\dbasic-lsp.exe" >nul
+    echo Installed dbasic-lsp.exe
+) else (
+    echo dbasic-lsp was not built; editor support will be unavailable.
+)
+
 :: Check if already in PATH
 echo %PATH% | findstr /i /c:"%INSTALL_DIR%" >nul
 if %errorlevel% equ 0 (

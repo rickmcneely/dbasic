@@ -1,6 +1,6 @@
 # DBasic Language Reference
 
-**Version 0.2.0**
+**Version 0.3.0**
 
 DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC syntax with Go's powerful type system, concurrency features, and package ecosystem.
 
@@ -11,13 +11,17 @@ DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC
 1. [Program Structure](#program-structure)
 2. [Comments](#comments)
 3. [Data Types](#data-types)
-4. [Variables and Constants](#variables-and-constants) — DIM, REDIM, STATIC, SHARED, OPTION, reserved-word relaxation
-5. [Operators](#operators)
-6. [Control Flow](#control-flow) — IF/SELECT CASE/FOR/WHILE/DO, EXIT/CONTINUE, single-line IF, WITH
-7. [Functions and Subroutines](#functions-and-subroutines) — SUB, FUNCTION, DECLARE, CALL, lambdas
-8. [User-Defined Types](#user-defined-types)
-9. [Arrays and Slices](#arrays-and-slices)
+4. [Variables and Constants](#variables-and-constants) — DIM, REDIM, STATIC, SHARED, OPTION, type suffixes, names and letter case
+5. [Operators](#operators) — arithmetic, mixing number types, `&`, shifts, `+=`
+6. [Control Flow](#control-flow) — IF/SELECT CASE/SELECT TYPE/FOR/FOR EACH/WHILE/DO, EXIT/CONTINUE, GOTO/GOSUB/ON, WITH
+7. [Functions and Subroutines](#functions-and-subroutines) — SUB, FUNCTION, BYREF, DEF FN, variadic and generic routines, function types, lambdas
+8. [User-Defined Types](#user-defined-types) — TYPE, methods, INTERFACE, ENUM
+9. [Arrays and Slices](#arrays-and-slices) — DIM a(n), grids, UBOUND, ERASE
 10. [Maps](#maps)
+    - [Screen and Keyboard](#screen-and-keyboard) — PRINT, PRINT USING, INPUT, CLS/LOCATE/COLOR
+    - [Files](#files) — OPEN, PRINT #, INPUT #, LINE INPUT #, CLOSE
+    - [DATA, READ and RESTORE](#data-read-and-restore)
+    - [Coming from Classic BASIC](#coming-from-classic-basic) — what carries over and what differs
 11. [Deferred Calls](#deferred-calls)
 12. [Pointers](#pointers)
 13. [Error Handling](#error-handling) — explicit checks; `ONERR GOTO`/`GOFUNC` sugar (no try/catch)
@@ -33,9 +37,32 @@ DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC
 
 ## Program Structure
 
-A DBasic program consists of:
+There are two ways to lay a program out, and you can use whichever suits it.
 
-1. Import statements (must come first)
+**The classic way: just start.** A program with no `SUB Main` begins at its
+first statement and runs downward, as BASIC programs always have. Variables
+`DIM`med at this top level belong to the whole program — every `SUB` and
+`FUNCTION` can use them.
+
+```basic
+DIM total AS INTEGER
+
+PRINT "Adding up..."
+FOR i = 1 TO 10
+    total = total + i
+NEXT
+ShowResult
+END
+
+SUB ShowResult()
+    PRINT "The total is "; total
+END SUB
+```
+
+**The structured way: `SUB Main()`.** Larger programs put everything in
+routines and name the starting one `Main`:
+
+1. Import statements
 2. Type definitions
 3. Global variable/constant declarations
 4. Function and subroutine definitions
@@ -48,18 +75,36 @@ IMPORT "os" AS os
 
 ' Type definitions
 TYPE Person
-    DIM Name AS STRING
-    DIM Age AS INTEGER
+    Name AS STRING
+    Age AS INTEGER
 END TYPE
 
 ' Global constants
-CONST MAX_SIZE AS INTEGER = 100
+CONST MAX_SIZE = 100
 
 ' Entry point
 SUB Main()
     PRINT "Hello, World!"
 END SUB
 ```
+
+A program is one or the other. If it has a `SUB Main()`, a statement left
+outside every routine is an error rather than something silently never run.
+
+Several statements may share a line, separated by colons, and a long
+statement may continue on the next line after a trailing underscore:
+
+```basic
+x = 1 : y = 2 : PRINT x + y
+
+total = firstPart + secondPart + _
+        thirdPart
+```
+
+**Letter case does not matter** for anything declared in DBasic: `Total`,
+`total` and `TOTAL` are one variable, and `print`, `Print` and `PRINT` one
+keyword. The exception is names that come from Go packages — `strings.ToUpper`
+must be spelled the way Go spells it.
 
 ---
 
@@ -85,12 +130,29 @@ REM REM is recognized when followed by whitespace or end of line
 
 | Type | Description | Go Equivalent |
 |------|-------------|---------------|
-| `INTEGER` | 32-bit signed integer | `int` |
-| `LONG` | 64-bit signed integer | `int64` |
+| `INTEGER` | Whole number (64-bit on today's machines) | `int` |
+| `LONG` | 64-bit whole number | `int64` |
 | `SINGLE` | 32-bit floating point | `float32` |
 | `DOUBLE` | 64-bit floating point | `float64` |
 | `STRING` | Unicode text string | `string` |
-| `BOOLEAN` | Boolean value | `bool` |
+| `BOOLEAN` | `TRUE` or `FALSE` | `bool` |
+
+Go's other number types are available under their Go names, for when a Go
+package asks for one:
+
+| Type | Go Equivalent | | Type | Go Equivalent |
+|------|---------------|-|------|---------------|
+| `BYTE`, `UINT8` | `byte` | | `INT8` | `int8` |
+| `RUNE`, `INT32` | `rune` | | `INT16` | `int16` |
+| `UINT` | `uint` | | `UINT16` | `uint16` |
+| `UINT32` | `uint32` | | `UINT64` | `uint64` |
+| `INT`, `INT64` | `int`, `int64` | | `FLOAT32`, `FLOAT64` | `float32`, `float64` |
+
+**Numbers mix freely.** You may add an `INTEGER` to a `DOUBLE`, store a
+`DOUBLE` in an `INTEGER`, or pass an `INTEGER` where a `DOUBLE` is wanted;
+the compiler writes the conversion for you. Storing a fraction in a
+whole-number variable rounds to the nearest whole number (halves go to the
+even one, as `CINT` always did): `DIM n AS INTEGER = 7.6` makes `n` 8.
 
 ### Complex Types
 
@@ -105,19 +167,32 @@ REM REM is recognized when followed by whitespace or end of line
 | `RECEIVE CHAN OF T` | Receive-only channel | `<-chan T` |
 | `SEND CHAN OF T` | Send-only channel | `chan<- T` |
 | `[]T` | Slice/dynamic array | `[]T` |
+| `[N]T` | Fixed-size Go array of N elements | `[N]T` |
 | `MAP OF K TO V` | Lookup table from key K to value V | `map[K]V` |
+| `FUNCTION(T1, T2) AS R` | A function taking T1, T2 and returning R | `func(T1, T2) R` |
+| `SUB(T1)` | A routine taking T1 and returning nothing | `func(T1)` |
+| `pkg.Type OF T` | A generic Go type with its type argument | `pkg.Type[T]` |
 
 ### Type Literals
 
 ```basic
-' Integer
+' Integer -- decimal, hexadecimal, octal or binary
 DIM i AS INTEGER = 42
+DIM mask AS INTEGER = &HFF        ' classic hex; 0xFF works too
+DIM bits AS INTEGER = &B1010      ' binary; 0b1010 works too
+DIM perms AS INTEGER = &O755      ' octal; 0o755 works too
 
 ' Float
 DIM f AS DOUBLE = 3.14159
+DIM big AS DOUBLE = 6.02e23
 
-' String
+' String. A quote inside a string is written twice, or with a backslash.
 DIM s AS STRING = "Hello"
+DIM q AS STRING = "She said ""hi"""
+DIM e AS STRING = "line one\nline two"
+
+' Raw string: backticks, nothing inside is special
+DIM pattern AS STRING = `C:\temp\*.txt`
 
 ' Byte string
 DIM b AS BYTES = B"raw bytes"
@@ -142,22 +217,38 @@ DIM name AS STRING
 ' Declaration with initialization
 DIM count AS INTEGER = 0
 
-' Type inference with LET
-LET message = "Hello"  ' Inferred as STRING
+' The type can be taken from the starting value
+DIM total = 0              ' INTEGER
+DIM title = "Report"       ' STRING
+DIM items = strings.Fields(text)   ' whatever the Go function returns
 
-' Multiple variables (separate statements)
-DIM x AS INTEGER
-DIM y AS INTEGER
-DIM z AS INTEGER
+' Several at once. A type covers the names to its left that have none.
+DIM x, y, z AS INTEGER
+DIM first AS STRING, age AS INTEGER, ratio AS DOUBLE = 0.5
+
+' Classic type suffixes say the type without AS
+DIM name$, count%, total#, ratio!    ' STRING, INTEGER, DOUBLE, SINGLE
+
+' LET creates a variable from a value, or gives an existing one a new value
+LET message = "Hello"
+LET message = "Goodbye"
 ```
+
+A variable must be declared before it is used — there are no variables
+conjured up by a misspelling. A variable that is declared and then never
+used is fine.
+
+A suffix is part of the name: `name$` and `name` are different variables.
 
 ### Constants
 
 ```basic
 CONST PI AS DOUBLE = 3.14159
-CONST MAX_USERS AS INTEGER = 100
-CONST APP_NAME AS STRING = "MyApp"
+CONST MAX_USERS = 100                 ' type taken from the value
+CONST APP_NAME = "MyApp", VERSION = 3 ' several on one line
 ```
+
+For a run of related whole-number constants see [ENUM](#enum).
 
 ### STATIC Variables
 
@@ -184,15 +275,30 @@ SUB Bump()
 END SUB
 ```
 
-### Reserved Words as Identifiers
+### Reserved Words as Names
 
-`STEP`, `BYTES`, `STRING`, `TYPE`, and `CONTINUE` may be used as variable, parameter, field, or sub/function names. They retain their keyword meaning in syntactic positions (e.g. `FOR i = 1 TO 10 STEP 2`, or `CONTINUE FOR` at the start of a statement).
+Most of DBasic's reserved words can also be used as ordinary names — for a
+variable, a field, a routine, or the short name of a Go package — wherever
+the two uses can be told apart. So `DIM step AS INTEGER`, a field called
+`From` or `To`, a type called `Base`, and `json.Marshal(...)` all work.
 
 ```basic
-DIM TYPE AS INTEGER = 99       ' a variable named TYPE
-DIM BYTES AS INTEGER = 16
-PRINT TYPE; BYTES
+DIM step AS INTEGER = 2        ' a variable named STEP
+DIM type AS STRING = "report"
+FOR i = 1 TO 10 STEP step      ' the keyword, then the variable
 ```
+
+The words that can never be names are the ones that shape a statement:
+`DIM`, `AS`, `LET`, `CONST`, `IF`, `THEN`, `ELSE`, `ELSEIF`, `END`, `ENDIF`,
+`FOR`, `NEXT`, `WHILE`, `WEND`, `DO`, `LOOP`, `SELECT`, `CASE`, `GOTO`,
+`GOSUB`, `RETURN`, `SUB`, `FUNCTION`, `BYREF`, `BYVAL`, `OF`, `AND`, `OR`,
+`NOT`, `XOR`, `MOD`, `TRUE`, `FALSE`, `NIL`, `PRINT`, `IMPORT`.
+
+The classic statement words — `SWAP`, `DATA`, `READ`, `OPEN`, `CLOSE`,
+`CLS`, `LOCATE`, `COLOR`, `SLEEP`, `EACH`, `IN`, `USING`, `INTERFACE`,
+`ENUM` and the like — are not reserved at all. They are recognised only
+where they begin a statement, so a program that already has a variable
+called `data` or a `SUB Swap` keeps working.
 
 ### REDIM
 
@@ -208,8 +314,13 @@ REDIM PRESERVE xs(8) AS INTEGER ' grow to 8, keep first 5 values
 
 - Variables declared at module level are global
 - Variables declared in functions/subs are local
-- FOR loop variables are scoped to the loop
+- A variable `DIM`med inside an `IF`, a loop or a `CASE` lasts until the end
+  of that block. Declare it before the block if you need it afterwards.
+- A `FOR` loop creates its counter if no variable of that name exists yet;
+  the counter is then still there, holding its final value, after the loop.
 - `STATIC` variables are local in name but persistent across calls
+- In a routine that uses `GOTO` or `GOSUB` every variable belongs to the
+  whole routine, wherever it is `DIM`med (see [GOTO](#goto-gosub-and-line-numbers)).
 
 ### OPTION Pragmas
 
@@ -230,10 +341,27 @@ REDIM PRESERVE xs(8) AS INTEGER ' grow to 8, keep first 5 values
 | `+` | Addition | `a + b` |
 | `-` | Subtraction | `a - b` |
 | `*` | Multiplication | `a * b` |
-| `/` | Division (float) | `a / b` |
+| `/` | Division | `a / b` |
 | `\` | Integer division | `a \ b` |
-| `^` | Exponentiation | `a ^ b` |
-| `MOD` | Modulo | `a MOD b` |
+| `^` | Exponentiation (the result is a `DOUBLE`) | `a ^ b` |
+| `MOD` | Remainder | `a MOD b` |
+| `<<` `>>` | Shift bits left / right | `flags << 2` |
+
+**Division.** `/` between two whole numbers gives a whole number, as in Go:
+`7 / 2` is 3. If either side has a fraction so has the result: `7 / 2.0` is
+3.5, and so is `DOUBLE(n) / 2`. `\` always gives a whole number, rounding
+fractional operands first: `7.5 \ 2` is 4.
+
+**Mixing types.** The two sides of an operator may be different kinds of
+number; the lesser is raised to the greater (`INTEGER` + `DOUBLE` is a
+`DOUBLE`, `INTEGER` + `LONG` a `LONG`).
+
+**Assignment shorthand.** `x += 1`, `x -= 1`, `x *= 2`, `x /= 2`, and
+`s &= "more"` each change the variable on the left.
+
+**Bit operations** on whole numbers are functions: `BitAnd(a, b)`,
+`BitOr(a, b)`, `BitXor(a, b)`, `BitNot(a)` (plus the `<<` and `>>`
+operators). `AND`, `OR`, `XOR` and `NOT` are the *logical* operators.
 
 ### Comparison Operators
 
@@ -276,6 +404,11 @@ strict bool semantics still apply there. Use a comparison
 | Operator | Description | Example |
 |----------|-------------|---------|
 | `&` | Concatenation | `"Hello" & " World"` |
+| `+` | Concatenation of two strings | `first$ + last$` |
+
+`&` joins anything onto text, turning numbers and booleans into text as it
+goes: `"Total: " & 42 & " items"`. It is done after the arithmetic around
+it, so `"Next: " & n + 1` shows n + 1.
 
 ### Pointer Operators
 
@@ -288,14 +421,17 @@ strict bool semantics still apply there. Use a comparison
 
 1. Function calls, indexing `()`, `[]`
 2. Member access `.`
-3. Unary operators `-`, `NOT`, `@`, `^`
+3. `@`, `^` (address-of, dereference)
 4. Exponentiation `^`
-5. Multiplication `*`, `/`, `\`, `MOD`
-6. Addition `+`, `-`, `&`
-7. Comparison `<`, `>`, `<=`, `>=`
-8. Equality `=`, `<>`
-9. `AND`
-10. `OR`, `XOR`
+5. Negation `-`  — so `-2 ^ 2` is −4
+6. Multiplication `*`, `/`, `\`, `MOD`, `<<`, `>>`
+7. Addition `+`, `-`
+8. String concatenation `&`
+9. Comparison `<`, `>`, `<=`, `>=`
+10. Equality `=`, `<>`
+11. `NOT`  — so `NOT a = b` is `NOT (a = b)`
+12. `AND`
+13. `OR`, `XOR`
 
 ---
 
@@ -334,7 +470,20 @@ ELSE
 ENDIF
 ```
 
-`AND`, `OR`, `XOR`, and `NOT` accept boolean OR numeric operands; `0` is false, non-zero is true. Use a comparison (`x = TRUE`, `x <> 0`) for explicit checks against function-call results.
+A condition may be a `BOOLEAN` or a number: zero is false, anything else is
+true, so `IF count THEN ...` and `WHILE remaining` work as they always have.
+`AND`, `OR`, `XOR`, and `NOT` likewise accept boolean or numeric operands.
+
+A single-line `IF` may hold several statements separated by colons, on
+either side of the `ELSE`; a bare line number after `THEN` or `ELSE` means
+`GOTO` that line; and `IF x GOTO label` is accepted:
+
+```basic
+IF lives = 0 THEN PRINT "Game over" : playing = FALSE ELSE lives = lives - 1
+IF n > 9 THEN 200
+```
+
+`END IF` and `ENDIF` are the same thing.
 
 ### FOR Loop
 
@@ -368,7 +517,59 @@ FOR i = 1 TO 100
     ENDIF
     PRINT i          ' odd numbers only
 NEXT
+
+' Counting in fractions: the counter is a DOUBLE
+FOR x = 0 TO 1 STEP 0.25
+    PRINT x
+NEXT
 ```
+
+The counter need not be declared: the loop creates it (a whole number, or a
+`DOUBLE` if a bound or the step has a fraction). `NEXT` may name the counter
+(`NEXT i`) or not.
+
+### FOR EACH
+
+`FOR EACH` walks through a collection without an index.
+
+```basic
+' A list: each element in turn
+FOR EACH name IN names
+    PRINT name
+NEXT
+
+' ... with its position
+FOR EACH i, name IN names
+    PRINT i; ": "; name
+NEXT
+
+' A map: each key, or each key with its value
+FOR EACH key IN ages
+    PRINT key
+NEXT
+FOR EACH key, age IN ages
+    PRINT key; " is "; age
+NEXT
+
+' A string: one character at a time
+FOR EACH ch IN "hello"
+    PRINT ch
+NEXT
+
+' A channel: every value sent, until the channel is closed
+FOR EACH job IN jobs
+    Process(job)
+NEXT
+
+' A number n: 0, 1, ... n-1
+FOR EACH i IN 3
+    PRINT i
+NEXT
+```
+
+The loop variables are created by the loop and exist only inside it.
+(A map is walked in no particular order; sort the keys first if the order
+matters.)
 
 ### WHILE Loop
 
@@ -433,10 +634,44 @@ SELECT CASE expression
         ' statements
     CASE value2, value3
         ' statements for multiple values
+    CASE 10 TO 20
+        ' a range, ends included
+    CASE IS >= 100
+        ' a comparison
+    CASE 1, 3, 5 TO 9, IS > 50
+        ' any mixture
     CASE ELSE
         ' default case
 END SELECT
 ```
+
+The first matching `CASE` runs and the rest are skipped. Ranges and `IS`
+comparisons work on strings too (`CASE "a" TO "m"`).
+
+### SELECT TYPE
+
+`SELECT TYPE` branches on what is actually inside an `ANY` value (or behind
+an interface). Inside each `CASE` the variable has that `CASE`'s type.
+
+```basic
+FUNCTION Describe(v AS ANY) AS STRING
+    SELECT TYPE v
+        CASE INTEGER
+            RETURN "the number " & v + 1     ' v is an INTEGER here
+        CASE STRING, BYTES
+            RETURN "some text"
+        CASE Shape
+            RETURN "a shape of area " & v.Area()
+        CASE NIL
+            RETURN "nothing at all"
+        CASE ELSE
+            RETURN "something else"
+    END SELECT
+END FUNCTION
+```
+
+Write `SELECT TYPE n = expression` to give the narrowed value a name of its
+own when the thing being tested is not a plain variable.
 
 ### EXIT and CONTINUE
 
@@ -507,14 +742,52 @@ of a statement, standing alone or followed by `FOR`, `WHILE` or `DO`. A
 program that already uses `CONTINUE` as a variable or field name keeps
 working.
 
-### GOTO (Use Sparingly)
+### GOTO, GOSUB and line numbers
+
+A label is a name followed by a colon. A line may instead begin with a line
+number, which is a label too.
 
 ```basic
-GOTO label
+GOTO Finish
 
-label:
-    ' statements
+Finish:
+    PRINT "done"
+
+10 PRINT "Hello"
+20 GOTO 10
 ```
+
+`GOSUB label` runs the subroutine that starts at the label and comes back at
+its `RETURN`. The subroutine shares the variables of the routine it is in.
+
+```basic
+FOR i = 1 TO 3
+    n = i
+    GOSUB ShowSquare
+NEXT
+END
+
+ShowSquare:
+    PRINT n; " squared is "; n * n
+    RETURN
+```
+
+`ON n GOTO a, b, c` jumps to the first, second or third label according to
+`n` (and carries straight on if `n` matches none); `ON n GOSUB a, b, c` calls
+one the same way.
+
+`END` (also `STOP` or `SYSTEM`) on its own stops the program.
+
+Some rules, which come from the Go underneath:
+
+- A `GOSUB` subroutine — its label through to its `RETURN` — must sit at the
+  outer level of its routine, not inside an `IF` or a loop. (Calling it
+  *from* inside one is fine.)
+- `GOTO` may leave a block but may not jump into the middle of one.
+- Labels belong to the routine they are written in.
+
+For new code a `SUB` is nearly always the better subroutine: it has a name,
+it takes arguments, and it can be called from anywhere.
 
 ### WITH
 
@@ -589,6 +862,14 @@ DIM r AS INTEGER
 q, r = Divide(17, 5)
 ```
 
+Several values can be assigned at once from several expressions, too, which
+is the easy way to exchange two variables (`SWAP a, b` says the same):
+
+```basic
+a, b = b, a
+x, y, z = 1, 2, 3
+```
+
 ### Parameter Passing
 
 ```basic
@@ -597,15 +878,58 @@ SUB ModifyValue(x AS INTEGER)
     x = x + 1  ' Only modifies local copy
 END SUB
 
-' By reference - changes affect original
+' By reference - changes affect original. BYREF goes before the name or
+' after the type, as you prefer.
 SUB ModifyRef(x AS INTEGER BYREF)
     x = x + 1  ' Modifies original variable
+END SUB
+
+SUB Swap2(BYREF a AS STRING, BYREF b AS STRING)
+    SWAP a, b
 END SUB
 
 DIM num AS INTEGER = 10
 ModifyValue(num)  ' num is still 10
 ModifyRef(num)    ' num is now 11
 ```
+
+A `SUB` may also be called the classic way, with its arguments after the
+name and no brackets: `ModifyRef num`, `Greet "World", 3`.
+
+**Any number of arguments.** Put `...` before the type of the last
+parameter and it takes however many are given, arriving as a list:
+
+```basic
+FUNCTION Total(nums AS ...INTEGER) AS INTEGER
+    DIM sum AS INTEGER
+    FOR EACH n IN nums
+        sum += n
+    NEXT
+    RETURN sum
+END FUNCTION
+
+PRINT Total(1, 2, 3)        ' 6
+PRINT Total(scores...)      ' spread a list out into the arguments
+```
+
+**Type suffixes** can stand in for `AS`: `FUNCTION Initial$(name$)` takes a
+`STRING` and returns one.
+
+### Returning a Value
+
+`RETURN value` hands the value back at once. The classic way also works:
+assign to the function's own name, and that is the result when the function
+ends (or reaches `EXIT FUNCTION`).
+
+```basic
+FUNCTION Largest(a AS INTEGER, b AS INTEGER) AS INTEGER
+    Largest = a
+    IF b > a THEN Largest = b
+END FUNCTION
+```
+
+A function that reaches its end without returning anything gives back zero
+(or `""`, `FALSE`, `NIL`, according to its type).
 
 ### Early Exit
 
@@ -619,11 +943,72 @@ END SUB
 
 FUNCTION Calculate() AS INTEGER
     IF invalid THEN
-        EXIT FUNCTION  ' Returns zero value
+        EXIT FUNCTION  ' Returns the result so far (zero if not set)
     ENDIF
     RETURN result
 END FUNCTION
 ```
+
+### DEF FN
+
+The classic one-line function. Parameters and result are `DOUBLE` unless a
+type suffix (or `AS type`) says otherwise.
+
+```basic
+DEF FNarea(w, h) = w * h
+DEF FNshout$(s$) = UCASE$(s$) + "!"
+
+PRINT FNarea(3, 4); " "; FNshout$("hello")
+```
+
+### Function Types
+
+A function is a value. Its type is written like its heading, without the
+names:
+
+```basic
+TYPE Button
+    Label AS STRING
+    OnClick AS SUB(STRING)                      ' a routine taking a STRING
+END TYPE
+
+FUNCTION Apply(f AS FUNCTION(INTEGER) AS INTEGER, x AS INTEGER) AS INTEGER
+    RETURN f(x)
+END FUNCTION
+
+FUNCTION MakeAdder(n AS INTEGER) AS FUNCTION(INTEGER) AS INTEGER
+    RETURN FUNCTION(x AS INTEGER) AS INTEGER
+        RETURN x + n
+    END FUNCTION
+END FUNCTION
+
+DIM add5 AS FUNCTION(INTEGER) AS INTEGER = MakeAdder(5)
+PRINT Apply(add5, 10)      ' 15
+```
+
+### Generic Routines
+
+A routine can be written once for many types. Its type parameters go in a
+first pair of brackets after `OF`, each with an optional constraint saying
+what the type must be able to do:
+
+```basic
+IMPORT "cmp"
+
+FUNCTION Largest(OF T AS cmp.Ordered)(items AS ...T) AS T
+    DIM best AS T = items[0]
+    FOR EACH item IN items
+        IF item > best THEN best = item
+    NEXT
+    RETURN best
+END FUNCTION
+
+PRINT Largest(3, 9, 4)          ' 9
+PRINT Largest("pear", "apple")  ' pear
+```
+
+With no constraint (`OF T`) the type may be anything; `AS COMPARABLE` allows
+`=` and `<>`; a Go constraint such as `cmp.Ordered` allows `<` and `>`.
 
 ### Anonymous Functions (Lambdas)
 
@@ -722,9 +1107,9 @@ CALL Hello("Rick")    ' equivalent to: Hello("Rick")
 
 ```basic
 TYPE Person
-    DIM Name AS STRING
-    DIM Age AS INTEGER
-    DIM Email AS STRING
+    Name AS STRING
+    Age AS INTEGER
+    Email AS STRING
 END TYPE
 
 ' Creating instance
@@ -734,6 +1119,21 @@ p.Age = 30
 
 ' Struct literal
 DIM p2 AS Person = Person{Name: "Jane", Age: 25}
+```
+
+Each field is `name AS type`. Several names may share a type
+(`X, Y AS DOUBLE`), and a `DIM` in front of a field is allowed but not
+needed.
+
+A field may carry a Go struct tag, in backticks after its type — this is how
+you control the names `encoding/json` and similar packages use:
+
+```basic
+TYPE Account
+    Owner AS STRING `json:"owner"`
+    Balance AS DOUBLE `json:"balance,omitempty"`
+    secret AS STRING `json:"-"`
+END TYPE
 ```
 
 ### Methods
@@ -783,14 +1183,154 @@ FUNCTION (m AS MyModel) View() AS STRING
 END FUNCTION
 ```
 
-### Embedding External Types
+### A New Type from an Existing One
+
+`TYPE Name AS type`, on one line, makes a new type out of an existing one.
+It behaves like the type it is made from, but it is a type in its own right
+and can have methods.
 
 ```basic
+TYPE Celsius AS DOUBLE
+TYPE Names AS []STRING
+
+FUNCTION (c AS Celsius) Fahrenheit() AS DOUBLE
+    RETURN c * 9 / 5 + 32
+END FUNCTION
+
+FUNCTION (n AS Names) Longest() AS STRING
+    DIM best AS STRING
+    FOR EACH name IN n
+        IF Len(name) > Len(best) THEN best = name
+    NEXT
+    RETURN best
+END FUNCTION
+
+DIM temp AS Celsius = 21.5
+PRINT temp.Fahrenheit()
+DIM crew AS Names = Names{"Ann", "Roberto", "Li"}
+PRINT crew.Longest()
+PRINT Celsius(100).Fahrenheit()      ' the type's name converts to it
+```
+
+This is how to give a list the methods a Go package asks for — the three
+methods of `sort.Interface`, say.
+
+### Generic Types
+
+A type can be written once for many kinds of content. Its type parameters
+go in brackets after `OF`; a method names them again on its receiver.
+
+```basic
+TYPE Stack(OF T)
+    items AS []T
+END TYPE
+
+SUB (s AS POINTER TO Stack OF T) Push(item AS T)
+    APPEND(s.items, item)
+END SUB
+
+FUNCTION (s AS POINTER TO Stack OF T) Pop() AS T
+    DIM top AS T = s.items[Len(s.items) - 1]
+    s.items = s.items[:Len(s.items) - 1]
+    RETURN top
+END FUNCTION
+
+DIM numbers AS Stack OF INTEGER
+numbers.Push(1)
+numbers.Push(2)
+PRINT numbers.Pop()                 ' 2
+
+DIM pair AS Pair OF (STRING, INTEGER)   ' two type arguments go in brackets
+```
+
+A type parameter may have a constraint, as in a generic routine:
+`TYPE Pair(OF K AS COMPARABLE, V)`.
+
+### Embedding Types
+
+`EMBED` puts one type inside another so that its fields and methods can be
+used directly. It works with the program's own types and with Go's.
+
+```basic
+TYPE Base
+    ID AS INTEGER
+END TYPE
+
+SUB (b AS POINTER TO Base) SetID(n AS INTEGER)
+    b.ID = n
+END SUB
+
+TYPE Customer
+    EMBED Base
+    Name AS STRING
+END TYPE
+
+DIM c AS Customer
+c.SetID(7)        ' Base's method
+PRINT c.ID        ' Base's field
+
 TYPE MyWidget
     EMBED externalpackage.Widget
-    DIM CustomField AS STRING
+    CustomField AS STRING
 END TYPE
 ```
+
+### INTERFACE
+
+An interface names a set of methods. Any type that has those methods can be
+used where the interface is asked for — there is nothing to declare on the
+type itself.
+
+```basic
+INTERFACE Shape
+    FUNCTION Area() AS DOUBLE
+    FUNCTION Name() AS STRING
+END INTERFACE
+
+TYPE Circle
+    R AS DOUBLE
+END TYPE
+
+FUNCTION (c AS Circle) Area() AS DOUBLE
+    RETURN 3.14159 * c.R * c.R
+END FUNCTION
+
+FUNCTION (c AS Circle) Name() AS STRING
+    RETURN "circle"
+END FUNCTION
+
+SUB Describe(s AS Shape)
+    PRINT s.Name(); " with area "; s.Area()
+END SUB
+
+DIM c AS Circle
+c.R = 2
+Describe(c)
+```
+
+An interface may `EMBED` another (`EMBED io.Reader`) to include its methods.
+Interfaces declared here and Go's own (`io.Writer`, `fmt.Stringer`,
+`error`) are the same kind of thing and mix freely.
+
+### ENUM
+
+A run of whole-number constants. Each member is one more than the one
+before, starting from 0, unless given a value.
+
+```basic
+ENUM Color
+    Red          ' 0
+    Green        ' 1
+    Blue = 10    ' 10
+    Violet       ' 11
+END ENUM
+
+DIM c AS Color = Green
+IF c = Green THEN PRINT "go"
+```
+
+The enum's name is another name for `INTEGER`, so members work anywhere a
+whole number does.
 
 ---
 
@@ -837,11 +1377,62 @@ DIM sub3 AS []INTEGER = arr[2:]    ' Elements from index 2 to end
 DIM copy AS []INTEGER = arr[:]     ' Full copy
 ```
 
-### Fixed-Size Arrays
+### Arrays with DIM
+
+`DIM name(n)` makes an array whose subscripts run from 0 to n — the classic
+rule, so both the count-from-zero and the count-from-one habit work.
 
 ```basic
-' Legacy syntax
-DIM fixedArray(10) AS INTEGER  ' 10-element array
+DIM scores(10) AS INTEGER      ' scores(0) ... scores(10)
+DIM names(3) AS STRING
+
+FOR i = 1 TO 10
+    scores(i) = i * i          ' round brackets or square: scores[i]
+NEXT
+
+PRINT UBound(scores)           ' 10 -- the highest subscript
+PRINT LBound(scores)           ' 0  -- the lowest
+```
+
+Several bounds make a grid (or a cube, and so on):
+
+```basic
+DIM board(7, 7) AS INTEGER
+board(3, 4) = 1                ' also board[3][4] or board[3, 4]
+```
+
+`REDIM` gives an array new bounds; `REDIM PRESERVE` keeps what was in it.
+The element type may be left off.
+
+```basic
+REDIM scores(20)               ' a fresh array, all zero
+REDIM PRESERVE names(5)        ' longer, contents kept
+```
+
+`ERASE scores` sets every element back to zero (or `""`).
+
+An array made this way is an ordinary list underneath: `Len`, `APPEND`,
+`FOR EACH` and slicing all work on it, and it can be passed to anything
+that takes a `[]INTEGER`. (`Len(scores)` above is 11.)
+
+With `OPTION BASE 1`, `DIM a(10)` has subscripts 1 to 10 and every index
+anywhere in the program counts from 1.
+
+### Fixed-Size Go Arrays
+
+`[N]T` is Go's fixed-size array type, for the Go APIs that need one. It has
+exactly N elements, numbered from 0.
+
+```basic
+DIM hash AS [32]BYTE
+```
+
+### Converting Between Text and Lists
+
+```basic
+DIM raw AS BYTES = []BYTE("héllo")      ' the bytes of the text (6 of them)
+DIM chars AS []RUNE = []RUNE("héllo")   ' its characters (5 of them)
+DIM back AS STRING = STRING(raw)
 ```
 
 ---
@@ -864,8 +1455,21 @@ phoneBook["Bob"]   = "555-0102"
 ' Read
 PRINT phoneBook["Alice"]
 
+' Read, and find out whether the key was there at all
+DIM number AS STRING, found AS BOOLEAN
+number, found = phoneBook["Carol"]
+IF NOT found THEN PRINT "no entry for Carol"
+
+' Remove
+DELETE(phoneBook, "Bob")
+
 ' Number of entries
 PRINT Len(phoneBook)
+
+' Every entry
+FOR EACH who, number IN phoneBook
+    PRINT who; ": "; number
+NEXT
 ```
 
 ### Map of Structs
@@ -1206,6 +1810,31 @@ SUB Produce(ch AS SEND CHAN OF INTEGER)
 END SUB
 ```
 
+### Waiting on Several Channels
+
+A `SELECT` with no `CASE` expression after it waits until one of its
+channels is ready, then runs that `CASE`. `CASE ELSE` runs at once if none
+is ready.
+
+```basic
+SELECT
+    CASE RECEIVE job FROM jobs          ' creates `job` for this CASE
+        Process(job)
+    CASE RECEIVE msg, ok FROM control   ' ok is FALSE once it is closed
+        IF NOT ok THEN EXIT DO
+    CASE SEND result TO results
+        PRINT "sent"
+    CASE RECEIVE FROM timeout           ' wait for it, ignore the value
+        PRINT "gave up"
+    CASE ELSE
+        PRINT "nothing ready"
+END SELECT
+```
+
+A `CASE RECEIVE` variable that does not exist yet is created by the `CASE`
+and lasts for that `CASE` only. `FOR EACH value IN channel` reads everything
+sent until the channel is closed.
+
 ### Channel Example
 
 ```basic
@@ -1252,7 +1881,20 @@ IMPORT "github.com/charmbracelet/lipgloss" AS lipgloss
 
 ' Blank import (for side effects)
 IMPORT _ "image/png"
+
+' A particular version of a third-party package
+IMPORT "github.com/google/uuid@v1.6.0" AS uuid
 ```
+
+The short name defaults to the last part of the path (`"encoding/json"` is
+`json`); give one with `AS` when you want a different name or the path's
+last part is not a usable name.
+
+**Versions.** A build fetches the newest version of each third-party
+package unless told otherwise, so the same program can build differently
+next month. Writing `@version` after the path pins it: a release
+(`@v1.6.0`), or any other version `go get` understands. Pin a package when
+a build must be repeatable or a newer release has broken something.
 
 ### Using Go Types and Functions
 
@@ -1351,7 +1993,7 @@ practice and is not currently part of the DBasic surface.
 
 | Function | Description |
 |----------|-------------|
-| `Abs(x)` | Absolute value |
+| `Abs(x)` | Absolute value (of a whole number, a whole number) |
 | `Sqr(x)` | Square root |
 | `Sin(x)` | Sine (radians) |
 | `Cos(x)` | Cosine (radians) |
@@ -1367,8 +2009,10 @@ practice and is not currently part of the DBasic surface.
 | `Floor(x)` | Floor (round down) |
 | `Ceil(x)` | Ceiling (round up) |
 | `Round(x)` | Round to nearest |
-| `Min(a, b)` | Minimum |
-| `Max(a, b)` | Maximum |
+| `Min(a, b)` | Minimum (of whole numbers, a whole number) |
+| `Max(a, b)` | Maximum (likewise) |
+| `IIf(cond, a, b)` | `a` if the condition is true, otherwise `b` |
+| `UBound(xs)` / `LBound(xs)` | Highest / lowest subscript of an array |
 | `Clamp(x, min, max)` | Clamp to range |
 | `PI()` | Value of pi |
 
@@ -1385,12 +2029,23 @@ practice and is not currently part of the DBasic surface.
 
 | Function | Description |
 |----------|-------------|
-| `Int(x)` | Convert to INTEGER |
+| `Int(x)` | Whole number, rounding **down**: `Int(3.7)` is 3, `Int(-3.7)` is −4 |
+| `Fix(x)` | Whole number, cutting the fraction off: `Fix(-3.7)` is −3 |
+| `CInt(x)`, `CLng(x)` | Whole number, rounding to the nearest |
 | `Lng(x)` | Convert to LONG |
-| `Sng(x)` | Convert to SINGLE |
-| `Dbl(x)` | Convert to DOUBLE |
-| `Bool(x)` | Convert to BOOLEAN |
+| `Sng(x)`, `CSng(x)` | Convert to SINGLE |
+| `Dbl(x)`, `CDbl(x)` | Convert to DOUBLE |
+| `Bool(x)`, `CBool(x)` | Convert to BOOLEAN |
+| `Str(x)`, `CStr(x)` | Convert to STRING |
 | `Val(s)` | Parse string to number |
+
+A type's name used as a function converts to exactly that type, which is how
+to produce a particular Go number type: `DOUBLE(n)`, `INTEGER(x)`,
+`UINT16(port)`, `BYTE(65)`, `time.Duration(ms)`. (Converting to a
+whole-number type this way cuts the fraction off, as Go does.)
+
+Most of the time no conversion needs writing at all — see
+[Primitive Types](#primitive-types).
 
 ### Byte Functions
 
@@ -1454,27 +2109,14 @@ practice and is not currently part of the DBasic surface.
 
 | Function | Description |
 |----------|-------------|
-| `PRINT expr, ...` | Print to console |
-| `INPUT var` | Read whitespace-delimited token from stdin |
-| `LINE INPUT [prompt$,] var$` | Read a whole line including embedded spaces |
-| `Printf(fmt, args...)` | Formatted print |
+| `PRINT ...` | Print to the screen — see [Screen and Keyboard](#screen-and-keyboard) |
+| `INPUT var, ...` | Read values typed at the keyboard |
+| `LINE INPUT [prompt$,] var$` | Read a whole line exactly as typed |
+| `Printf(fmt, args...)` | Formatted print (Go's format verbs) |
 | `Sprintf(fmt, args...)` | Formatted string |
 
-`LINE INPUT` accepts an optional prompt followed by `,` or `;` and a target variable. With no prompt, it just reads:
-
-```basic
-DIM name AS STRING
-LINE INPUT "What is your name? ", name
-PRINT "Hello, "; name
-
-DIM line AS STRING
-LINE INPUT line
-```
-
 `Input`, `InputInt`, `InputFloat`, the `INPUT` statement and `LINE INPUT`
-all read through one shared reader, so they can be mixed freely. (They used
-to make one reader each, and a buffered reader takes far more than a single
-line from the keyboard, so mixing them quietly lost input.)
+all read through one shared reader, so they can be mixed freely.
 
 ### More built-ins
 
@@ -1516,6 +2158,20 @@ ENDIF
 PRINT Join(names, ", ")
 ```
 
+### Classic names
+
+Every string function also answers to its classic name with a dollar sign,
+and a function that takes nothing may be written without brackets:
+
+| Classic | Same as | | Classic | Same as |
+|---------|---------|-|---------|---------|
+| `LEFT$`, `RIGHT$`, `MID$` | `Left`, `Right`, `Mid` | | `STR$`, `CHR$` | `Str`, `Chr` |
+| `UCASE$`, `LCASE$` | `UCase`, `LCase` | | `LTRIM$`, `RTRIM$` | `LTrim`, `RTrim` |
+| `HEX$`, `OCT$` | `Hex`, `Oct` | | `SPACE$(n)` | `Space(n)` |
+| `STRING$(n, c)` | n copies of a character | | `DATE$`, `TIME$` | today's date, the time now |
+| `TIMER` | seconds since midnight | | `RND` | a random number, 0 up to 1 |
+| `INSTR(start, s, find)` | search from a position | | `MID$(s, start)` | from there to the end |
+
 **Your own definitions win.** A program may define a function with the same
 name as any built-in, and its own is used — so adding built-ins cannot break
 an existing program that happened to use one of these names.
@@ -1523,6 +2179,172 @@ an existing program that happened to use one of these names.
 `Input` and `Exit` are also statement keywords. They are told apart by the
 bracket: `INPUT name` is the statement, `Input("Name? ")` is the function;
 `EXIT FOR` is the statement, `Exit(1)` is the function.
+
+---
+
+## Screen and Keyboard
+
+### PRINT
+
+```basic
+PRINT "Hello"                 ' text, then a new line
+PRINT                         ' just a new line
+PRINT "Total: "; total        ' ; joins with nothing in between
+PRINT name, age, city         ' , moves on to the next print zone
+PRINT "Enter a number: ";     ' ending with ; (or ,) stays on the line
+? "shorthand"                 ' ? means PRINT
+```
+
+A semicolon puts the next item directly after the last one; put a space
+inside the quotes where you want one. A comma moves to the next *print
+zone* — zones are 14 characters wide — which lines values up in columns.
+
+`TAB(n)` moves to column n and `SPC(n)` prints n spaces:
+
+```basic
+PRINT "Name"; TAB(20); "Score"
+PRINT "A"; SPC(5); "B"
+```
+
+Numbers print the way you would write them: `1000000`, not `1e+06`.
+
+### PRINT USING
+
+`PRINT USING` lays values out according to a picture:
+
+```basic
+PRINT USING "Total: #,###.## units"; 1234.5     ' Total: 1,234.50 units
+PRINT USING "###"; 7                            ' "  7"
+PRINT USING "+##.#"; 3.14159                    ' " +3.1"
+PRINT USING "$$###.##"; 42.5                    ' "  $42.50"
+PRINT USING "[\    \] [&] [!]"; "abcdefgh"; "xyz"; "Q"   ' [abcdef] [xyz] [Q]
+```
+
+| In the picture | Means |
+|----------------|-------|
+| `#` | a digit position; the number is right-aligned in the field |
+| `.` | where the decimal point goes |
+| `,` (before the point) | separate the thousands |
+| `+` (in front) | always show the sign |
+| `$$` (in front) | a dollar sign right before the number |
+| `&` | a whole string |
+| `!` | the first character of a string |
+| `\  \` | a string cut or padded to the width of the field, backslashes included |
+| `_x` | the character `x` itself |
+
+Anything else is printed as it stands. A number too big for its field is
+shown in full with a `%` in front. If there are more values than fields the
+picture is used again.
+
+### INPUT
+
+```basic
+DIM name AS STRING
+DIM age AS INTEGER
+DIM x, y AS DOUBLE
+
+INPUT name                          ' read a line into name
+INPUT "How old are you? "; age      ' prompt, then read a number
+INPUT "Point (x, y): "; x, y        ' several values, typed with commas between
+
+LINE INPUT "Address: ", address$    ' the whole line, commas and all
+```
+
+`INPUT` converts what is typed to the type of each variable. If a number
+does not make sense it says `?Redo from start` and asks again.
+
+### The screen
+
+| Statement | Effect |
+|-----------|--------|
+| `CLS` | Clear the screen |
+| `LOCATE row, col` | Move the cursor (both count from 1) |
+| `COLOR fg[, bg]` | Text colours 0–15: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 white; 8–15 are the bright versions |
+| `BEEP` | Sound the terminal bell |
+| `SLEEP n` | Pause for n seconds (the *function* `Sleep(ms)` takes milliseconds) |
+| `RANDOMIZE [seed]` | Seed the random numbers; `RANDOMIZE TIMER` is the usual form |
+
+These work in any terminal that understands ANSI escape codes, which today
+is nearly all of them. For full-screen programs with windows, menus and
+mouse support, use the Charm packages — see `examples/DBtui`.
+
+---
+
+## Files
+
+The classic numbered-file statements read and write text files.
+
+```basic
+' Write
+OPEN "scores.txt" FOR OUTPUT AS #1
+PRINT #1, "High scores"
+PRINT #1, name; ","; score
+WRITE #1, name, score, 98.6        ' quoted and comma-separated, for INPUT #
+CLOSE #1
+
+' Add to the end
+OPEN "log.txt" FOR APPEND AS #2
+PRINT #2, "another line"
+CLOSE #2
+
+' Read
+OPEN "scores.txt" FOR INPUT AS #1
+LINE INPUT #1, heading$             ' a whole line
+WHILE NOT EOF(1)
+    INPUT #1, name$, score          ' comma-separated values
+    PRINT name$; ": "; score
+WEND
+CLOSE #1
+```
+
+| Statement | Effect |
+|-----------|--------|
+| `OPEN path FOR INPUT AS #n` | Open an existing file for reading |
+| `OPEN path FOR OUTPUT AS #n` | Create the file (or empty it) for writing |
+| `OPEN path FOR APPEND AS #n` | Open for writing at the end, creating it if need be |
+| `PRINT #n, ...` | Write, with all the rules of `PRINT` |
+| `WRITE #n, a, b, ...` | Write values separated by commas, strings in quotes |
+| `INPUT #n, a, b, ...` | Read comma-separated values from the next line |
+| `LINE INPUT #n, s$` | Read the next whole line |
+| `EOF(n)` | `TRUE` when there is nothing left to read |
+| `CLOSE #n, ...` | Close those files; `CLOSE` alone closes them all |
+| `FreeFile` | The lowest file number not in use |
+
+`OPEN` on a file that cannot be opened stops the program with a message
+saying why, as it does in classic BASIC. Check `FileExists(path)` first if
+the file may be missing — or, when you want to handle the failure yourself,
+use the [File Functions](#file-functions) or Go's `os` package, which hand
+back an `ERROR` you can test.
+
+---
+
+## DATA, READ and RESTORE
+
+`DATA` lines hold values inside the program; `READ` takes them in order.
+
+```basic
+DIM planet AS STRING
+DIM moons AS INTEGER
+
+FOR i = 1 TO 3
+    READ planet, moons
+    PRINT planet; " has "; moons; " moons"
+NEXT
+
+DATA Earth, 1
+DATA Mars, 2, "Jupiter", 95
+
+RESTORE            ' start again from the first DATA value
+RESTORE Outer      ' or from the first DATA after a label
+Outer:
+DATA Saturn, 146
+```
+
+`DATA` may appear anywhere in the program — it is never "executed" — and
+all the `DATA` in the program forms one list. Text does not need quotes
+unless it contains a comma. `READ` converts each value to the type of the
+variable it is filling, and stops the program with `out of DATA` if it runs
+past the end.
 
 ---
 
@@ -1728,6 +2550,75 @@ pid, err = ShellStart("python -m http.server 8080")
 ## Keywords Reference
 
 ### Declaration Keywords
+`DIM`, `LET`, `CONST`, `TYPE`, `AS`, `EMBED`, `IMPLEMENTS`, `REDIM`, `PRESERVE`, `STATIC`, `SHARED`, `OPTION`, `EXPLICIT`, `BASE`, `INTERFACE`\*, `ENUM`\*, `DEF`\*
+
+### Data Type Keywords
+`INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING`, `BOOLEAN`, `BYTES`, `BSTRING`, `JSON`, `POINTER`, `CHAN`, `MAP`, `ANY`, `ERROR`, and Go's `BYTE`, `RUNE`, `INT8`…`INT64`, `UINT`…`UINT64`, `FLOAT32`, `FLOAT64`
+
+### Control Flow Keywords
+`IF`, `THEN`, `ELSE`, `ELSEIF`, `ENDIF`, `FOR`, `EACH`\*, `IN`\*, `TO`, `STEP`, `NEXT`, `WHILE`, `WEND`, `DO`, `LOOP`, `UNTIL`, `EXIT`, `CONTINUE`, `SELECT`, `CASE`, `IS`\*, `END`, `GOTO`, `GOSUB`, `ON`\*, `RETURN`, `DEFER`, `WITH`, `STOP`\*, `SYSTEM`\*
+
+### Function Keywords
+`SUB`, `FUNCTION`, `BYREF`, `BYVAL`, `DECLARE`, `CALL`
+
+### Error-Handling Keywords
+`ONERR`, `GOFUNC` — see [Error Handling → ONERR](#onerr--automatic-err-checks). `ON ERROR GOTO label` is accepted as another spelling of `ONERR GOTO label`. DBasic has no `TRY`/`CATCH`/`FINALLY`, and no `ON ERROR RESUME NEXT`.
+
+### Logical Keywords
+`AND`, `OR`, `NOT`, `XOR`, `MOD`
+
+### Value Keywords
+`TRUE`, `FALSE`, `NIL`
+
+### I/O Keywords
+`PRINT`, `?`, `USING`\*, `INPUT`, `LINE INPUT`, `OPEN`\*, `CLOSE`\*, `WRITE`\*, `DATA`\*, `READ`\*, `RESTORE`\*, `CLS`\*, `LOCATE`\*, `COLOR`\*, `BEEP`\*, `SLEEP`\*, `RANDOMIZE`\*, `SWAP`\*, `ERASE`\*, `REM`
+
+### Go Integration Keywords
+`IMPORT`, `SPAWN`, `SEND`, `RECEIVE`, `FROM`, `MAKE_CHAN`, `OF`, `INCLUDE`
+
+\* Recognised only where it begins a statement (or in its one fixed place),
+and otherwise free to use as a name. See
+[Reserved Words as Names](#reserved-words-as-names).
+
+---
+
+## Coming from Classic BASIC
+
+Programs written for QBasic, GW-BASIC and their relatives mostly read as
+DBasic already. What carries over:
+
+- A program that just starts at the top, with no `SUB Main`
+- Line numbers, `GOTO`, `GOSUB`…`RETURN`, `ON n GOTO/GOSUB`, `IF x THEN 100`
+- Colons between statements; `?` for `PRINT`; `REM`
+- `PRINT` with `;` and `,`, `TAB`, `SPC`, `PRINT USING`
+- `INPUT` of several values, `LINE INPUT`
+- `DATA`, `READ`, `RESTORE`
+- `DIM a(10)` with subscripts 0 to 10, grids, `REDIM`, `ERASE`, `UBOUND`
+- `OPEN`/`PRINT #`/`INPUT #`/`LINE INPUT #`/`EOF`/`CLOSE`
+- `name$`, `count%`, `total#` type suffixes; `LEFT$`, `MID$`, `CHR$` and friends
+- `DEF FN`, `SWAP`, `RANDOMIZE TIMER`, `RND`, `TIMER`, `CLS`, `LOCATE`, `COLOR`, `BEEP`, `SLEEP`
+- Returning a value by assigning to the function's name
+- Calling a `SUB` without brackets; `CALL`; `DECLARE`
+- Names in any mixture of upper and lower case
+
+What is different, and why:
+
+| Classic BASIC | DBasic |
+|---------------|--------|
+| A variable springs into being when first mentioned | Every variable is declared with `DIM` (or `LET`). A misspelt name is an error, not a new variable holding zero. |
+| `/` always gives a fraction | `/` between two whole numbers gives a whole number (`7 / 2` is 3). Write `7 / 2.0`, or `DOUBLE(a) / b`. |
+| `AND`, `OR`, `NOT` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`. |
+| `PRINT 5` shows ` 5 ` with spaces around it | Numbers print with no padding; put the spaces in your strings. |
+| `GOSUB` routines can sit anywhere | A subroutine's label must be at the outer level of its routine (see [GOTO, GOSUB and line numbers](#goto-gosub-and-line-numbers)). |
+| `GOTO` can jump into a loop | `GOTO` can leave a block but not enter one. |
+| `ON ERROR GOTO` traps any run-time error | Errors are values handed back by the call that failed. `ON ERROR GOTO label` jumps when such a call fails; it does not trap things like dividing by zero. |
+| `INKEY$`, `SCREEN`, `PSET`, `LINE`, `PLAY` | Not built in. For single keypresses and full-screen text use the Charm packages (`examples/DBtui`); for graphics and sound, Ebitengine (`examples/games`). |
+| `DIM a(1 TO 10)` | Not supported; use `DIM a(10)` or `OPTION BASE 1`. |
+| Fixed-length strings, `TYPE` records written to random-access files | Not supported; use `encoding/json`, `encoding/binary` or a database package. |
+
+---
+
+### Declaration Keywords
 `DIM`, `LET`, `CONST`, `TYPE`, `AS`, `EMBED`, `IMPLEMENTS`, `REDIM`, `PRESERVE`, `STATIC`, `SHARED`, `OPTION`, `EXPLICIT`, `BASE`
 
 ### Data Type Keywords
@@ -1764,6 +2655,7 @@ dbasic build program.dbas -o program
 
 # Compile and run
 dbasic run program.dbas
+dbasic run program.dbas -- notes.txt --verbose   # arguments for the program go after --
 
 # Output generated Go code
 dbasic emit program.dbas

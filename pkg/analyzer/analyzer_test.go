@@ -240,10 +240,12 @@ END SUB`
 	}
 }
 
+// A condition must be something that can be true or false. A number can
+// (zero is false, as in every BASIC); a string cannot.
 func TestAnalyzeIfCondition(t *testing.T) {
 	input := `SUB Main()
-    DIM x AS INTEGER = 5
-    IF x THEN
+    DIM s AS STRING = "five"
+    IF s THEN
         PRINT "yes"
     ENDIF
 END SUB`
@@ -253,7 +255,18 @@ END SUB`
 	_, errors := a.Analyze(program)
 
 	if len(errors) == 0 {
-		t.Error("expected condition must be boolean error")
+		t.Error("expected an error for a STRING used as an IF condition")
+	}
+
+	numeric := `SUB Main()
+    DIM x AS INTEGER = 5
+    IF x THEN
+        PRINT "yes"
+    ENDIF
+END SUB`
+	a = New()
+	if _, errors := a.Analyze(parse(numeric)); len(errors) != 0 {
+		t.Errorf("a number should be accepted as an IF condition, got: %v", errors)
 	}
 }
 

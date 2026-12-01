@@ -7,12 +7,12 @@ import (
 
 // CompileError represents a compilation error with source context
 type CompileError struct {
-	Phase    string // "lexer", "parser", "analyzer"
-	Line     int
-	Column   int
-	Message  string
-	Source   string // The source line where the error occurred
-	Hint     string // Optional hint for fixing the error
+	Phase   string // "lexer", "parser", "analyzer"
+	Line    int
+	Column  int
+	Message string
+	Source  string // The source line where the error occurred
+	Hint    string // Optional hint for fixing the error
 }
 
 func (e *CompileError) Error() string {

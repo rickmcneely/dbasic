@@ -18,39 +18,49 @@ const (
 	TOKEN_FLOAT       // float literal
 	TOKEN_STRING      // string literal
 	TOKEN_BYTE_STRING // byte string literal B"..."
+	TOKEN_RAW_STRING  // raw string literal in backticks (no escapes; used for struct tags)
 	TOKEN_LABEL       // label (identifier followed by :)
 
 	// Operators
-	TOKEN_PLUS       // +
-	TOKEN_MINUS      // -
-	TOKEN_ASTERISK   // *
-	TOKEN_SLASH      // /
-	TOKEN_BACKSLASH  // \ (integer division)
-	TOKEN_CARET      // ^ (pointer dereference / exponentiation)
-	TOKEN_AT         // @ (address-of)
-	TOKEN_AMPERSAND  // & (string concatenation)
-	TOKEN_ASSIGN     // =
-	TOKEN_EQ         // = (comparison)
-	TOKEN_NEQ        // <>
-	TOKEN_LT         // <
-	TOKEN_GT         // >
-	TOKEN_LTE        // <=
-	TOKEN_GTE        // >=
-	TOKEN_ARROW      // ->
-	TOKEN_LARROW     // <-  (channel receive operator)
+	TOKEN_PLUS         // +
+	TOKEN_MINUS        // -
+	TOKEN_ASTERISK     // *
+	TOKEN_SLASH        // /
+	TOKEN_BACKSLASH    // \ (integer division)
+	TOKEN_CARET        // ^ (pointer dereference / exponentiation)
+	TOKEN_AT           // @ (address-of)
+	TOKEN_AMPERSAND    // & (string concatenation)
+	TOKEN_ASSIGN       // =
+	TOKEN_EQ           // = (comparison)
+	TOKEN_NEQ          // <>
+	TOKEN_LT           // <
+	TOKEN_GT           // >
+	TOKEN_LTE          // <=
+	TOKEN_GTE          // >=
+	TOKEN_ARROW        // ->
+	TOKEN_LARROW       // <-  (channel receive operator)
+	TOKEN_SHL          // <<  (bit shift left)
+	TOKEN_SHR          // >>  (bit shift right)
+	TOKEN_PLUS_ASSIGN  // +=
+	TOKEN_MINUS_ASSIGN // -=
+	TOKEN_MUL_ASSIGN   // *=
+	TOKEN_DIV_ASSIGN   // /=
+	TOKEN_AMP_ASSIGN   // &=
+	TOKEN_HASH         // #  (file number marker: PRINT #1, ...)
+	TOKEN_QUESTION     // ?  (classic shorthand for PRINT)
 
 	// Delimiters
-	TOKEN_LPAREN     // (
-	TOKEN_RPAREN     // )
-	TOKEN_LBRACKET   // [
-	TOKEN_RBRACKET   // ]
-	TOKEN_LBRACE     // {
-	TOKEN_RBRACE     // }
-	TOKEN_COMMA      // ,
-	TOKEN_COLON      // :
-	TOKEN_SEMICOLON  // ;
-	TOKEN_DOT        // .
-	TOKEN_ELLIPSIS   // ...  (variadic spread)
+	TOKEN_LPAREN    // (
+	TOKEN_RPAREN    // )
+	TOKEN_LBRACKET  // [
+	TOKEN_RBRACKET  // ]
+	TOKEN_LBRACE    // {
+	TOKEN_RBRACE    // }
+	TOKEN_COMMA     // ,
+	TOKEN_COLON     // :
+	TOKEN_SEMICOLON // ;
+	TOKEN_DOT       // .
+	TOKEN_ELLIPSIS  // ...  (variadic spread)
 
 	// Keywords - Declarations
 	TOKEN_DIM
@@ -86,9 +96,9 @@ const (
 	TOKEN_MAP
 	TOKEN_TO
 	TOKEN_OF
-	TOKEN_ANY         // ANY type (maps to interface{})
-	TOKEN_ERROR_TYPE  // ERROR type (maps to error)
-	TOKEN_EMBED       // EMBED keyword for type embedding
+	TOKEN_ANY        // ANY type (maps to interface{})
+	TOKEN_ERROR_TYPE // ERROR type (maps to error)
+	TOKEN_EMBED      // EMBED keyword for type embedding
 
 	// Keywords - Control Flow
 	TOKEN_IF
@@ -153,206 +163,216 @@ const (
 )
 
 var tokenNames = map[TokenType]string{
-	TOKEN_EOF:         "EOF",
-	TOKEN_ILLEGAL:     "ILLEGAL",
-	TOKEN_NEWLINE:     "NEWLINE",
-	TOKEN_COMMENT:     "COMMENT",
-	TOKEN_IDENT:       "IDENT",
-	TOKEN_INT:         "INT",
-	TOKEN_FLOAT:       "FLOAT",
-	TOKEN_STRING:      "STRING",
-	TOKEN_BYTE_STRING: "BYTE_STRING",
-	TOKEN_LABEL:       "LABEL",
-	TOKEN_PLUS:        "+",
-	TOKEN_MINUS:       "-",
-	TOKEN_ASTERISK:    "*",
-	TOKEN_SLASH:       "/",
-	TOKEN_BACKSLASH:   "\\",
-	TOKEN_CARET:       "^",
-	TOKEN_AT:          "@",
-	TOKEN_AMPERSAND:   "&",
-	TOKEN_ASSIGN:      "=",
-	TOKEN_EQ:          "==",
-	TOKEN_NEQ:         "<>",
-	TOKEN_LT:          "<",
-	TOKEN_GT:          ">",
-	TOKEN_LTE:         "<=",
-	TOKEN_GTE:         ">=",
-	TOKEN_ARROW:       "->",
-	TOKEN_LARROW:      "<-",
-	TOKEN_LPAREN:      "(",
-	TOKEN_RPAREN:      ")",
-	TOKEN_LBRACKET:    "[",
-	TOKEN_RBRACKET:    "]",
-	TOKEN_LBRACE:      "{",
-	TOKEN_RBRACE:      "}",
-	TOKEN_COMMA:       ",",
-	TOKEN_COLON:       ":",
-	TOKEN_SEMICOLON:   ";",
-	TOKEN_DOT:         ".",
-	TOKEN_ELLIPSIS:    "...",
-	TOKEN_DIM:         "DIM",
-	TOKEN_AS:          "AS",
-	TOKEN_LET:         "LET",
-	TOKEN_CONST:       "CONST",
-	TOKEN_TYPE:        "TYPE",
-	TOKEN_REDIM:       "REDIM",
-	TOKEN_PRESERVE:    "PRESERVE",
-	TOKEN_STATIC:      "STATIC",
-	TOKEN_SHARED:      "SHARED",
-	TOKEN_OPTION:      "OPTION",
-	TOKEN_EXPLICIT:    "EXPLICIT",
-	TOKEN_BASE:        "BASE",
-	TOKEN_DECLARE:     "DECLARE",
-	TOKEN_CALL:        "CALL",
-	TOKEN_WITH:        "WITH",
-	TOKEN_ONERR:       "ONERR",
-	TOKEN_GOFUNC:      "GOFUNC",
-	TOKEN_INTEGER:     "INTEGER",
-	TOKEN_LONG:        "LONG",
-	TOKEN_SINGLE:      "SINGLE",
-	TOKEN_DOUBLE:      "DOUBLE",
-	TOKEN_STRING_TYPE: "STRING",
-	TOKEN_BOOLEAN:     "BOOLEAN",
-	TOKEN_JSON:        "JSON",
-	TOKEN_BYTES:       "BYTES",
-	TOKEN_BSTRING:     "BSTRING",
-	TOKEN_POINTER:     "POINTER",
-	TOKEN_CHAN:        "CHAN",
-	TOKEN_MAP:         "MAP",
-	TOKEN_TO:          "TO",
-	TOKEN_OF:          "OF",
-	TOKEN_ANY:         "ANY",
-	TOKEN_ERROR_TYPE:  "ERROR",
-	TOKEN_EMBED:       "EMBED",
-	TOKEN_IF:          "IF",
-	TOKEN_THEN:        "THEN",
-	TOKEN_ELSE:        "ELSE",
-	TOKEN_ELSEIF:      "ELSEIF",
-	TOKEN_ENDIF:       "ENDIF",
-	TOKEN_FOR:         "FOR",
-	TOKEN_STEP:        "STEP",
-	TOKEN_NEXT:        "NEXT",
-	TOKEN_WHILE:       "WHILE",
-	TOKEN_WEND:        "WEND",
-	TOKEN_DO:          "DO",
-	TOKEN_LOOP:        "LOOP",
-	TOKEN_UNTIL:       "UNTIL",
-	TOKEN_EXIT:        "EXIT",
-	TOKEN_CONTINUE:    "CONTINUE",
-	TOKEN_SELECT:      "SELECT",
-	TOKEN_CASE:        "CASE",
-	TOKEN_END:         "END",
-	TOKEN_GOTO:        "GOTO",
-	TOKEN_GOSUB:       "GOSUB",
-	TOKEN_RETURN:      "RETURN",
-	TOKEN_SUB:         "SUB",
-	TOKEN_FUNCTION:    "FUNCTION",
-	TOKEN_BYREF:       "BYREF",
-	TOKEN_BYVAL:       "BYVAL",
-	TOKEN_DEFER:       "DEFER",
-	TOKEN_AND:         "AND",
-	TOKEN_OR:          "OR",
-	TOKEN_NOT:         "NOT",
-	TOKEN_XOR:         "XOR",
-	TOKEN_MOD:         "MOD",
-	TOKEN_TRUE:        "TRUE",
-	TOKEN_FALSE:       "FALSE",
-	TOKEN_NIL:         "NIL",
-	TOKEN_PRINT:       "PRINT",
-	TOKEN_INPUT:       "INPUT",
-	TOKEN_IMPORT:      "IMPORT",
-	TOKEN_SPAWN:       "SPAWN",
-	TOKEN_IMPLEMENTS:  "IMPLEMENTS",
-	TOKEN_INCLUDE:     "INCLUDE",
-	TOKEN_CHANNEL:     "CHANNEL",
-	TOKEN_SEND:        "SEND",
-	TOKEN_RECEIVE:     "RECEIVE",
-	TOKEN_FROM:        "FROM",
-	TOKEN_MAKE_CHAN:   "MAKE_CHAN",
+	TOKEN_EOF:          "EOF",
+	TOKEN_ILLEGAL:      "ILLEGAL",
+	TOKEN_RAW_STRING:   "RAWSTRING",
+	TOKEN_NEWLINE:      "NEWLINE",
+	TOKEN_COMMENT:      "COMMENT",
+	TOKEN_IDENT:        "IDENT",
+	TOKEN_INT:          "INT",
+	TOKEN_FLOAT:        "FLOAT",
+	TOKEN_STRING:       "STRING",
+	TOKEN_BYTE_STRING:  "BYTE_STRING",
+	TOKEN_LABEL:        "LABEL",
+	TOKEN_PLUS:         "+",
+	TOKEN_MINUS:        "-",
+	TOKEN_ASTERISK:     "*",
+	TOKEN_SLASH:        "/",
+	TOKEN_BACKSLASH:    "\\",
+	TOKEN_CARET:        "^",
+	TOKEN_AT:           "@",
+	TOKEN_AMPERSAND:    "&",
+	TOKEN_ASSIGN:       "=",
+	TOKEN_EQ:           "==",
+	TOKEN_NEQ:          "<>",
+	TOKEN_LT:           "<",
+	TOKEN_GT:           ">",
+	TOKEN_LTE:          "<=",
+	TOKEN_GTE:          ">=",
+	TOKEN_ARROW:        "->",
+	TOKEN_LARROW:       "<-",
+	TOKEN_SHL:          "<<",
+	TOKEN_SHR:          ">>",
+	TOKEN_PLUS_ASSIGN:  "+=",
+	TOKEN_MINUS_ASSIGN: "-=",
+	TOKEN_MUL_ASSIGN:   "*=",
+	TOKEN_DIV_ASSIGN:   "/=",
+	TOKEN_AMP_ASSIGN:   "&=",
+	TOKEN_HASH:         "#",
+	TOKEN_QUESTION:     "?",
+	TOKEN_LPAREN:       "(",
+	TOKEN_RPAREN:       ")",
+	TOKEN_LBRACKET:     "[",
+	TOKEN_RBRACKET:     "]",
+	TOKEN_LBRACE:       "{",
+	TOKEN_RBRACE:       "}",
+	TOKEN_COMMA:        ",",
+	TOKEN_COLON:        ":",
+	TOKEN_SEMICOLON:    ";",
+	TOKEN_DOT:          ".",
+	TOKEN_ELLIPSIS:     "...",
+	TOKEN_DIM:          "DIM",
+	TOKEN_AS:           "AS",
+	TOKEN_LET:          "LET",
+	TOKEN_CONST:        "CONST",
+	TOKEN_TYPE:         "TYPE",
+	TOKEN_REDIM:        "REDIM",
+	TOKEN_PRESERVE:     "PRESERVE",
+	TOKEN_STATIC:       "STATIC",
+	TOKEN_SHARED:       "SHARED",
+	TOKEN_OPTION:       "OPTION",
+	TOKEN_EXPLICIT:     "EXPLICIT",
+	TOKEN_BASE:         "BASE",
+	TOKEN_DECLARE:      "DECLARE",
+	TOKEN_CALL:         "CALL",
+	TOKEN_WITH:         "WITH",
+	TOKEN_ONERR:        "ONERR",
+	TOKEN_GOFUNC:       "GOFUNC",
+	TOKEN_INTEGER:      "INTEGER",
+	TOKEN_LONG:         "LONG",
+	TOKEN_SINGLE:       "SINGLE",
+	TOKEN_DOUBLE:       "DOUBLE",
+	TOKEN_STRING_TYPE:  "STRING",
+	TOKEN_BOOLEAN:      "BOOLEAN",
+	TOKEN_JSON:         "JSON",
+	TOKEN_BYTES:        "BYTES",
+	TOKEN_BSTRING:      "BSTRING",
+	TOKEN_POINTER:      "POINTER",
+	TOKEN_CHAN:         "CHAN",
+	TOKEN_MAP:          "MAP",
+	TOKEN_TO:           "TO",
+	TOKEN_OF:           "OF",
+	TOKEN_ANY:          "ANY",
+	TOKEN_ERROR_TYPE:   "ERROR",
+	TOKEN_EMBED:        "EMBED",
+	TOKEN_IF:           "IF",
+	TOKEN_THEN:         "THEN",
+	TOKEN_ELSE:         "ELSE",
+	TOKEN_ELSEIF:       "ELSEIF",
+	TOKEN_ENDIF:        "ENDIF",
+	TOKEN_FOR:          "FOR",
+	TOKEN_STEP:         "STEP",
+	TOKEN_NEXT:         "NEXT",
+	TOKEN_WHILE:        "WHILE",
+	TOKEN_WEND:         "WEND",
+	TOKEN_DO:           "DO",
+	TOKEN_LOOP:         "LOOP",
+	TOKEN_UNTIL:        "UNTIL",
+	TOKEN_EXIT:         "EXIT",
+	TOKEN_CONTINUE:     "CONTINUE",
+	TOKEN_SELECT:       "SELECT",
+	TOKEN_CASE:         "CASE",
+	TOKEN_END:          "END",
+	TOKEN_GOTO:         "GOTO",
+	TOKEN_GOSUB:        "GOSUB",
+	TOKEN_RETURN:       "RETURN",
+	TOKEN_SUB:          "SUB",
+	TOKEN_FUNCTION:     "FUNCTION",
+	TOKEN_BYREF:        "BYREF",
+	TOKEN_BYVAL:        "BYVAL",
+	TOKEN_DEFER:        "DEFER",
+	TOKEN_AND:          "AND",
+	TOKEN_OR:           "OR",
+	TOKEN_NOT:          "NOT",
+	TOKEN_XOR:          "XOR",
+	TOKEN_MOD:          "MOD",
+	TOKEN_TRUE:         "TRUE",
+	TOKEN_FALSE:        "FALSE",
+	TOKEN_NIL:          "NIL",
+	TOKEN_PRINT:        "PRINT",
+	TOKEN_INPUT:        "INPUT",
+	TOKEN_IMPORT:       "IMPORT",
+	TOKEN_SPAWN:        "SPAWN",
+	TOKEN_IMPLEMENTS:   "IMPLEMENTS",
+	TOKEN_INCLUDE:      "INCLUDE",
+	TOKEN_CHANNEL:      "CHANNEL",
+	TOKEN_SEND:         "SEND",
+	TOKEN_RECEIVE:      "RECEIVE",
+	TOKEN_FROM:         "FROM",
+	TOKEN_MAKE_CHAN:    "MAKE_CHAN",
 }
 
 // Keywords maps keyword strings to token types
 var Keywords = map[string]TokenType{
-	"DIM":       TOKEN_DIM,
-	"AS":        TOKEN_AS,
-	"LET":       TOKEN_LET,
-	"CONST":     TOKEN_CONST,
-	"TYPE":      TOKEN_TYPE,
-	"REDIM":    TOKEN_REDIM,
-	"PRESERVE": TOKEN_PRESERVE,
-	"STATIC":   TOKEN_STATIC,
-	"SHARED":   TOKEN_SHARED,
-	"OPTION":   TOKEN_OPTION,
-	"EXPLICIT": TOKEN_EXPLICIT,
-	"BASE":     TOKEN_BASE,
-	"DECLARE":  TOKEN_DECLARE,
-	"CALL":     TOKEN_CALL,
-	"WITH":     TOKEN_WITH,
-	"ONERR":    TOKEN_ONERR,
-	"GOFUNC":   TOKEN_GOFUNC,
-	"INTEGER":   TOKEN_INTEGER,
-	"LONG":      TOKEN_LONG,
-	"SINGLE":    TOKEN_SINGLE,
-	"DOUBLE":    TOKEN_DOUBLE,
-	"STRING":    TOKEN_STRING_TYPE,
-	"BOOLEAN":   TOKEN_BOOLEAN,
-	"JSON":      TOKEN_JSON,
-	"BYTES":     TOKEN_BYTES,
-	"BSTRING":   TOKEN_BSTRING,
-	"POINTER":   TOKEN_POINTER,
-	"CHAN":      TOKEN_CHAN,
-	"MAP":       TOKEN_MAP,
-	"TO":        TOKEN_TO,
-	"OF":        TOKEN_OF,
-	"ANY":       TOKEN_ANY,
-	"ERROR":     TOKEN_ERROR_TYPE,
-	"EMBED":     TOKEN_EMBED,
-	"IF":        TOKEN_IF,
-	"THEN":      TOKEN_THEN,
-	"ELSE":      TOKEN_ELSE,
-	"ELSEIF":    TOKEN_ELSEIF,
-	"ENDIF":     TOKEN_ENDIF,
-	"END":       TOKEN_END,
-	"FOR":       TOKEN_FOR,
-	"STEP":      TOKEN_STEP,
-	"NEXT":      TOKEN_NEXT,
-	"WHILE":     TOKEN_WHILE,
-	"WEND":      TOKEN_WEND,
-	"DO":        TOKEN_DO,
-	"LOOP":      TOKEN_LOOP,
-	"UNTIL":     TOKEN_UNTIL,
-	"EXIT":      TOKEN_EXIT,
-	"CONTINUE":  TOKEN_CONTINUE,
-	"SELECT":    TOKEN_SELECT,
-	"CASE":      TOKEN_CASE,
-	"GOTO":      TOKEN_GOTO,
-	"GOSUB":     TOKEN_GOSUB,
-	"RETURN":    TOKEN_RETURN,
-	"SUB":       TOKEN_SUB,
-	"FUNCTION":  TOKEN_FUNCTION,
-	"BYREF":     TOKEN_BYREF,
-	"BYVAL":     TOKEN_BYVAL,
-	"DEFER":     TOKEN_DEFER,
-	"AND":       TOKEN_AND,
-	"OR":        TOKEN_OR,
-	"NOT":       TOKEN_NOT,
-	"XOR":       TOKEN_XOR,
-	"MOD":       TOKEN_MOD,
-	"TRUE":      TOKEN_TRUE,
-	"FALSE":     TOKEN_FALSE,
-	"NIL":       TOKEN_NIL,
-	"PRINT":     TOKEN_PRINT,
-	"INPUT":     TOKEN_INPUT,
-	"IMPORT":    TOKEN_IMPORT,
+	"DIM":        TOKEN_DIM,
+	"AS":         TOKEN_AS,
+	"LET":        TOKEN_LET,
+	"CONST":      TOKEN_CONST,
+	"TYPE":       TOKEN_TYPE,
+	"REDIM":      TOKEN_REDIM,
+	"PRESERVE":   TOKEN_PRESERVE,
+	"STATIC":     TOKEN_STATIC,
+	"SHARED":     TOKEN_SHARED,
+	"OPTION":     TOKEN_OPTION,
+	"EXPLICIT":   TOKEN_EXPLICIT,
+	"BASE":       TOKEN_BASE,
+	"DECLARE":    TOKEN_DECLARE,
+	"CALL":       TOKEN_CALL,
+	"WITH":       TOKEN_WITH,
+	"ONERR":      TOKEN_ONERR,
+	"GOFUNC":     TOKEN_GOFUNC,
+	"INTEGER":    TOKEN_INTEGER,
+	"LONG":       TOKEN_LONG,
+	"SINGLE":     TOKEN_SINGLE,
+	"DOUBLE":     TOKEN_DOUBLE,
+	"STRING":     TOKEN_STRING_TYPE,
+	"BOOLEAN":    TOKEN_BOOLEAN,
+	"JSON":       TOKEN_JSON,
+	"BYTES":      TOKEN_BYTES,
+	"BSTRING":    TOKEN_BSTRING,
+	"POINTER":    TOKEN_POINTER,
+	"CHAN":       TOKEN_CHAN,
+	"MAP":        TOKEN_MAP,
+	"TO":         TOKEN_TO,
+	"OF":         TOKEN_OF,
+	"ANY":        TOKEN_ANY,
+	"ERROR":      TOKEN_ERROR_TYPE,
+	"EMBED":      TOKEN_EMBED,
+	"IF":         TOKEN_IF,
+	"THEN":       TOKEN_THEN,
+	"ELSE":       TOKEN_ELSE,
+	"ELSEIF":     TOKEN_ELSEIF,
+	"ENDIF":      TOKEN_ENDIF,
+	"END":        TOKEN_END,
+	"FOR":        TOKEN_FOR,
+	"STEP":       TOKEN_STEP,
+	"NEXT":       TOKEN_NEXT,
+	"WHILE":      TOKEN_WHILE,
+	"WEND":       TOKEN_WEND,
+	"DO":         TOKEN_DO,
+	"LOOP":       TOKEN_LOOP,
+	"UNTIL":      TOKEN_UNTIL,
+	"EXIT":       TOKEN_EXIT,
+	"CONTINUE":   TOKEN_CONTINUE,
+	"SELECT":     TOKEN_SELECT,
+	"CASE":       TOKEN_CASE,
+	"GOTO":       TOKEN_GOTO,
+	"GOSUB":      TOKEN_GOSUB,
+	"RETURN":     TOKEN_RETURN,
+	"SUB":        TOKEN_SUB,
+	"FUNCTION":   TOKEN_FUNCTION,
+	"BYREF":      TOKEN_BYREF,
+	"BYVAL":      TOKEN_BYVAL,
+	"DEFER":      TOKEN_DEFER,
+	"AND":        TOKEN_AND,
+	"OR":         TOKEN_OR,
+	"NOT":        TOKEN_NOT,
+	"XOR":        TOKEN_XOR,
+	"MOD":        TOKEN_MOD,
+	"TRUE":       TOKEN_TRUE,
+	"FALSE":      TOKEN_FALSE,
+	"NIL":        TOKEN_NIL,
+	"PRINT":      TOKEN_PRINT,
+	"INPUT":      TOKEN_INPUT,
+	"IMPORT":     TOKEN_IMPORT,
 	"SPAWN":      TOKEN_SPAWN,
 	"IMPLEMENTS": TOKEN_IMPLEMENTS,
 	"INCLUDE":    TOKEN_INCLUDE,
-	"CHANNEL":   TOKEN_CHANNEL,
-	"SEND":      TOKEN_SEND,
-	"RECEIVE":   TOKEN_RECEIVE,
-	"FROM":      TOKEN_FROM,
-	"MAKE_CHAN": TOKEN_MAKE_CHAN,
+	"CHANNEL":    TOKEN_CHANNEL,
+	"SEND":       TOKEN_SEND,
+	"RECEIVE":    TOKEN_RECEIVE,
+	"FROM":       TOKEN_FROM,
+	"MAKE_CHAN":  TOKEN_MAKE_CHAN,
 }
 
 // Token represents a lexical token
@@ -404,4 +424,24 @@ func LookupIdent(ident string) TokenType {
 		return tok
 	}
 	return TOKEN_IDENT
+}
+
+// SoftKeywords are reserved words that may also be used as ordinary names.
+// A keyword qualifies when the places it carries its keyword meaning can be
+// told apart from the places a name can appear.
+var SoftKeywords = map[TokenType]bool{
+	TOKEN_STEP: true, TOKEN_BYTES: true, TOKEN_STRING_TYPE: true,
+	TOKEN_TYPE: true, TOKEN_CONTINUE: true,
+	TOKEN_BASE: true, TOKEN_EXPLICIT: true, TOKEN_PRESERVE: true,
+	TOKEN_FROM: true, TOKEN_TO: true, TOKEN_JSON: true,
+	TOKEN_MAP: true, TOKEN_CHAN: true, TOKEN_POINTER: true,
+	TOKEN_SEND: true, TOKEN_RECEIVE: true, TOKEN_CHANNEL: true,
+	TOKEN_SHARED: true, TOKEN_STATIC: true, TOKEN_CALL: true,
+	TOKEN_DECLARE: true, TOKEN_WITH: true, TOKEN_EMBED: true,
+	TOKEN_IMPLEMENTS: true, TOKEN_ANY: true, TOKEN_ERROR_TYPE: true,
+	TOKEN_INTEGER: true, TOKEN_LONG: true, TOKEN_SINGLE: true,
+	TOKEN_DOUBLE: true, TOKEN_BOOLEAN: true, TOKEN_BSTRING: true,
+	TOKEN_GOFUNC: true, TOKEN_ONERR: true, TOKEN_DEFER: true,
+	TOKEN_SPAWN: true, TOKEN_OPTION: true, TOKEN_UNTIL: true,
+	TOKEN_INPUT: true, TOKEN_EXIT: true,
 }
