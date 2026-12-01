@@ -1,0 +1,76 @@
+' Go conformance: constant declarations (typed, untyped, expressions),
+' ENUM in place of iota, named types, arithmetic / comparison / logical /
+' shift operators, bit operations, assignment operators, precedence.
+
+CONST Limit = 10                       ' untyped: fits any numeric type
+CONST Ratio = Limit * 2.5
+CONST Greeting AS STRING = "hi"        ' typed
+CONST Huge = 1 << 62
+CONST KB = 1 << 10, MB = KB * KB       ' several on a line
+CONST Wide = 1 << 100                  ' wider than any machine integer
+
+TYPE Weekday AS INTEGER                ' type definition: a new type
+CONST Monday AS Weekday = 1
+
+FUNCTION (d AS Weekday) Tomorrow() AS Weekday
+    RETURN d + 1
+END FUNCTION
+
+ENUM Level                             ' the iota idiom
+    Low
+    Medium
+    High = 10
+    Extreme
+END ENUM
+
+SUB Main()
+    DIM d AS DOUBLE = Limit
+    DIM b AS BYTE = Limit
+    DIM f AS FLOAT32 = Limit
+    PRINT "untyped constant adapts: "; d; " "; b; " "; f
+    PRINT "constant expressions: "; Ratio; " "; Huge; " "; KB; " "; MB
+    DIM day AS Weekday = Monday            ' the constant itself is untyped in the Go
+    PRINT "arbitrary precision: "; Wide >> 98
+    PRINT "typed: "; Greeting; " "; Monday; " "; day.Tomorrow()
+    PRINT "enum: "; Low; " "; Medium; " "; High; " "; Extreme
+    DIM lv AS Level = Medium
+    PRINT "enum variable: "; lv = Medium; " "; lv + 1
+
+    ' --- arithmetic
+    DIM x AS INTEGER = 17, y AS INTEGER = 5
+    PRINT "+ - *: "; x + y; " "; x - y; " "; x * y
+    PRINT "integer / and remainder: "; x / y; " "; x MOD y; " "; -x / y; " "; -x MOD y
+    PRINT "float /: "; 17.0 / 5
+    PRINT "unary minus: "; -x; " "; 0 - -x
+    PRINT "shifts: "; 1 << 4; " "; 256 >> 2; " "; -16 >> 2
+    PRINT "bit ops: and "; BitAnd(12, 10); " or "; BitOr(12, 10); " xor "; BitXor(12, 10); " not "; BitNot(12)
+    PRINT "and-not via BitAnd/BitNot: "; BitAnd(12, BitNot(4))
+    PRINT "precedence: "; 1 + 2 * 3; " "; (1 + 2) * 3; " "; 2 + 8 >> 1; " "; 10 - 4 - 3
+
+    PRINT "min / max (two numbers): "; Min(3, 9); " "; Max(2.5, 1.5)
+
+    ' --- comparison and logic (short-circuit)
+    PRINT "compare: "; x = 17; " "; x <> 17; " "; x < y; " "; x <= 17; " "; x > y; " "; x >= 18
+    PRINT "logic: "; TRUE AND FALSE; " "; TRUE OR FALSE; " "; NOT TRUE; " "; TRUE XOR TRUE
+    DIM calls AS INTEGER
+    DIM noisy AS FUNCTION() AS BOOLEAN = FUNCTION() AS BOOLEAN
+        calls += 1
+        RETURN TRUE
+    END FUNCTION
+    IF FALSE AND noisy() THEN PRINT "unreachable"
+    IF TRUE OR noisy() THEN PRINT "short-circuit: right side evaluated "; calls; " times"
+
+    ' --- assignment forms
+    DIM n AS INTEGER = 5
+    n += 3 : n -= 1 : n *= 4 : n /= 2
+    PRINT "op-assign: "; n
+    DIM s AS STRING = "a"
+    s += "b" : s &= "c"
+    PRINT "string op-assign: "; s
+    DIM p AS INTEGER = 1, q AS INTEGER = 2
+    p, q = q, p
+    PRINT "tuple assign / swap: "; p; " "; q
+    DIM i AS INTEGER, xs AS []INTEGER = []INTEGER{10, 20, 30}
+    i, xs[2] = 1, 99
+    PRINT "mixed targets: "; i; " "; xs[2]
+END SUB

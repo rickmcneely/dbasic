@@ -1,0 +1,139 @@
+' Go conformance: go statements, channel types (buffered, unbuffered,
+' directional), send / receive / close, select, and the sync packages.
+' Everything is synchronised so the output is the same on every run.
+
+IMPORT "sync"
+IMPORT "sync/atomic"
+IMPORT "time"
+
+SUB Producer(out AS SEND CHAN OF INTEGER, n AS INTEGER)
+    FOR i = 1 TO n
+        SEND i * i TO out
+    NEXT
+    CLOSE(out)
+END SUB
+
+FUNCTION Drain(src AS RECEIVE CHAN OF INTEGER) AS INTEGER
+    DIM total AS INTEGER
+    FOR EACH v IN src
+        total += v
+    NEXT
+    RETURN total
+END FUNCTION
+
+SUB Worker(id AS INTEGER, jobs AS RECEIVE CHAN OF INTEGER, results AS SEND CHAN OF INTEGER, wg AS POINTER TO sync.WaitGroup)
+    DEFER wg.Done()
+    FOR EACH j IN jobs
+        SEND j * 2 TO results
+    NEXT
+END SUB
+
+SUB Main()
+    ' --- go with a named routine; channel direction narrows at the call
+    DIM squares AS CHAN OF INTEGER = MAKE_CHAN(INTEGER)        ' unbuffered
+    SPAWN Producer(squares, 4)
+    PRINT "pipeline: "; Drain(squares)
+
+    ' --- go with a function literal; WaitGroup, Mutex, atomic
+    DIM wg AS sync.WaitGroup
+    DIM mu AS sync.Mutex
+    DIM total AS INTEGER
+    DIM hits AS atomic.Int64
+    FOR i = 1 TO 10
+        wg.Add(1)
+        SPAWN SUB(n AS INTEGER)
+            DEFER wg.Done()
+            mu.Lock()
+            total += n
+            mu.Unlock()
+            hits.Add(1)
+        END SUB(i)
+    NEXT
+    wg.Wait()
+    PRINT "ten goroutines: "; total; " "; hits.Load()
+
+    ' --- worker pool
+    DIM jobs AS CHAN OF INTEGER = MAKE_CHAN(INTEGER, 5)
+    DIM results AS CHAN OF INTEGER = MAKE_CHAN(INTEGER, 5)
+    DIM pool AS sync.WaitGroup
+    FOR w = 1 TO 3
+        pool.Add(1)
+        SPAWN Worker(w, jobs, results, @pool)
+    NEXT
+    FOR j = 1 TO 5
+        SEND j TO jobs
+    NEXT
+    CLOSE(jobs)
+    pool.Wait()
+    CLOSE(results)
+    DIM sum AS INTEGER
+    FOR EACH r IN results
+        sum += r
+    NEXT
+    PRINT "worker pool: "; sum
+
+    ' --- buffered channel: len, cap, receive forms, closed channel
+    DIM ch AS CHAN OF INTEGER = MAKE_CHAN(INTEGER, 3)
+    SEND 1 TO ch : SEND 2 TO ch : SEND 3 TO ch
+    PRINT "len/cap: "; Len(ch); "/"; Cap(ch)
+    CLOSE(ch)
+    DIM v AS INTEGER, ok AS BOOLEAN
+    RECEIVE v FROM ch
+    PRINT "RECEIVE statement: "; v
+    v, ok = <-ch
+    PRINT "<- operator, comma-ok: "; v; " "; ok
+    PRINT "<- in an expression: "; (<-ch) + 100
+    RECEIVE v, ok FROM ch
+    PRINT "closed and drained: "; v; " "; ok
+
+    ' --- select: ready case, default, send case, timeout
+    DIM a AS CHAN OF STRING = MAKE_CHAN(STRING, 1)
+    DIM b AS CHAN OF STRING = MAKE_CHAN(STRING, 1)
+    SEND "from b" TO b
+    SELECT
+        CASE RECEIVE msg FROM a
+            PRINT "select: "; msg
+        CASE RECEIVE msg FROM b
+            PRINT "select: "; msg
+    END SELECT
+    SELECT
+        CASE RECEIVE msg FROM a
+            PRINT "select: "; msg
+        CASE ELSE
+            PRINT "select default: nothing ready"
+    END SELECT
+    SELECT
+        CASE SEND "queued" TO a
+            PRINT "select send: sent"
+        CASE ELSE
+            PRINT "select send: full"
+    END SELECT
+    DIM shut AS CHAN OF INTEGER = MAKE_CHAN(INTEGER)
+    CLOSE(shut)
+    SELECT
+        CASE RECEIVE got, open FROM shut
+            PRINT "select comma-ok on a closed channel: "; got; " "; open
+    END SELECT
+    DIM never AS CHAN OF INTEGER                               ' nil channel blocks
+    SELECT
+        CASE RECEIVE x FROM never
+            PRINT "impossible "; x
+        CASE RECEIVE t FROM time.After(5 * time.Millisecond)
+            PRINT "select timeout: fired"
+    END SELECT
+
+    ' --- sync.Once and a done channel
+    DIM once AS sync.Once
+    DIM runs AS INTEGER
+    FOR i = 1 TO 3
+        once.Do(SUB()
+            runs += 1
+        END SUB)
+    NEXT
+    DIM done AS CHAN OF BOOLEAN = MAKE_CHAN(BOOLEAN)
+    SPAWN SUB()
+        SEND TRUE TO done
+    END SUB()
+    RECEIVE ok FROM done
+    PRINT "once: "; runs; " done: "; ok
+END SUB

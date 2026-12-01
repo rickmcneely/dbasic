@@ -1,0 +1,210 @@
+' Go conformance: method declarations (value and pointer receivers),
+' interface types, embedding of interfaces, type assertions, type switches,
+' and implementing the standard library's interfaces from DBasic.
+
+IMPORT "fmt"
+IMPORT "io"
+IMPORT "sort"
+IMPORT "strings"
+IMPORT "errors"
+
+INTERFACE Shape
+    FUNCTION Area() AS DOUBLE
+    FUNCTION Name() AS STRING
+END INTERFACE
+
+INTERFACE Scaler
+    SUB Scale(k AS DOUBLE)
+END INTERFACE
+
+INTERFACE ScalableShape                ' interface embedding
+    EMBED Shape
+    EMBED Scaler
+END INTERFACE
+
+INTERFACE NamedReader                  ' embedding one of Go's interfaces
+    EMBED io.Reader
+    FUNCTION Label() AS STRING
+END INTERFACE
+
+TYPE Rect
+    W, H AS DOUBLE
+END TYPE
+
+FUNCTION (r AS Rect) Area() AS DOUBLE
+    RETURN r.W * r.H
+END FUNCTION
+
+FUNCTION (r AS Rect) Name() AS STRING
+    RETURN "rect"
+END FUNCTION
+
+SUB (r AS POINTER TO Rect) Scale(k AS DOUBLE)
+    r.W = r.W * k
+    r.H = r.H * k
+END SUB
+
+TYPE Circle
+    R AS DOUBLE
+END TYPE
+
+FUNCTION (c AS Circle) Area() AS DOUBLE
+    RETURN 3 * c.R * c.R
+END FUNCTION
+
+FUNCTION (c AS Circle) Name() AS STRING
+    RETURN "circle"
+END FUNCTION
+
+' --- fmt.Stringer on a named number type
+TYPE Celsius AS DOUBLE
+
+FUNCTION (c AS Celsius) String() AS STRING
+    RETURN fmt.Sprintf("%.1f C", DOUBLE(c))
+END FUNCTION
+
+' --- sort.Interface on a named slice type
+TYPE ByLength AS []STRING
+
+FUNCTION (b AS ByLength) Len() AS INTEGER
+    RETURN Len(b)
+END FUNCTION
+
+FUNCTION (b AS ByLength) Less(i AS INTEGER, j AS INTEGER) AS BOOLEAN
+    RETURN Len(b[i]) < Len(b[j])
+END FUNCTION
+
+SUB (b AS ByLength) Swap(i AS INTEGER, j AS INTEGER)
+    b[i], b[j] = b[j], b[i]
+END SUB
+
+' --- io.Reader: upper-cases what another reader supplies
+TYPE Shouter
+    src AS io.Reader
+END TYPE
+
+FUNCTION (s AS POINTER TO Shouter) Read(p AS []BYTE) AS (INTEGER, ERROR)
+    DIM n AS INTEGER, err AS ERROR
+    n, err = s.src.Read(p)
+    FOR i = 0 TO n - 1
+        IF p[i] >= 97 AND p[i] <= 122 THEN p[i] = p[i] - 32
+    NEXT
+    RETURN n, err
+END FUNCTION
+
+FUNCTION (s AS POINTER TO Shouter) Label() AS STRING
+    RETURN "shouter"
+END FUNCTION
+
+' --- io.Writer: counts what is written to it
+TYPE Tally
+    bytes AS INTEGER
+END TYPE
+
+FUNCTION (t AS POINTER TO Tally) Write(p AS []BYTE) AS (INTEGER, ERROR)
+    t.bytes += Len(p)
+    RETURN Len(p), NIL
+END FUNCTION
+
+' --- error: a DBasic type with an Error method
+TYPE CodeError
+    Code AS INTEGER
+END TYPE
+
+FUNCTION (e AS POINTER TO CodeError) Error() AS STRING
+    RETURN "code " & e.Code
+END FUNCTION
+
+FUNCTION Fail(code AS INTEGER) AS ERROR
+    ' The value has to pass through ANY: see CONFORMANCE.md, "error".
+    DIM boxed AS ANY = @CodeError{Code: code}
+    RETURN boxed.(ERROR)
+END FUNCTION
+
+FUNCTION Classify(v AS ANY) AS STRING
+    SELECT TYPE v
+        CASE NIL
+            RETURN "nil"
+        CASE INTEGER
+            RETURN "int " & v + 1          ' v is an INTEGER here
+        CASE STRING, BYTES
+            RETURN "texty"
+        CASE Shape
+            RETURN "shape " & v.Name()
+        CASE ERROR
+            RETURN "error " & v.Error()
+        CASE ELSE
+            RETURN "other"
+    END SELECT
+END FUNCTION
+
+SUB Main()
+    ' --- interface values hold any type with the methods
+    DIM shapes AS []Shape = []Shape{Rect{W: 2, H: 3}, Circle{R: 1}}
+    FOR EACH s IN shapes
+        PRINT s.Name(); " area "; s.Area()
+    NEXT
+    DIM nothing AS Shape
+    PRINT "nil interface: "; nothing = NIL
+
+    ' --- pointer receivers: only the pointer satisfies the interface
+    DIM r AS Rect = Rect{W: 1, H: 2}
+    DIM ss AS ScalableShape = @r
+    ss.Scale(3)
+    PRINT "through embedded interface: "; ss.Area(); " "; r.W
+    r.Scale(2)                             ' addressable value: &r taken for you
+    PRINT "auto address-of: "; r.W
+
+    ' --- type assertions
+    DIM sh AS Shape = Circle{R: 2}
+    DIM c AS Circle, ok AS BOOLEAN
+    c, ok = sh.(Circle)
+    PRINT "assert hit: "; ok; " "; c.R
+    DIM rc AS Rect
+    rc, ok = sh.(Rect)
+    PRINT "assert miss: "; ok; " "; rc.W
+    DIM only AS Circle = sh.(Circle)       ' single-value form
+    PRINT "single value: "; only.R
+    DIM asScaler AS Scaler
+    asScaler, ok = sh.(Scaler)             ' interface-to-interface
+    PRINT "to another interface: "; ok
+    DIM backToPointer AS POINTER TO Rect
+    backToPointer, ok = ss.(POINTER TO Rect)   ' assert to a pointer type
+    PRINT "to a pointer type: "; ok; " "; backToPointer = @r
+    DIM anyV AS ANY = 5
+    DIM n AS INTEGER = anyV.(INTEGER)
+    PRINT "from ANY: "; n + 1
+
+    ' --- type switch
+    PRINT "type switch: "; Classify(NIL); ", "; Classify(1); ", "; Classify("x"); ", "; Classify(Rect{}); ", "; Classify(Fail(3)); ", "; Classify(1.5)
+
+    ' --- the standard library calls DBasic methods
+    DIM t AS Celsius = 21.5
+    DIM st AS fmt.Stringer = t
+    PRINT "fmt.Stringer: "; fmt.Sprint(t); " | "; st.String(); " | "; fmt.Sprintf("%v", t)
+
+    DIM words AS ByLength = ByLength{"Christopher", "Al", "Dorothy"}
+    sort.Sort(words)
+    PRINT "sort.Interface: "; strings.Join(words, " ")
+
+    DIM data AS []BYTE, err AS ERROR
+    data, err = io.ReadAll(@Shouter{src: strings.NewReader("shout")})
+    PRINT "io.Reader: "; STRING(data); " "; err = NIL
+
+    DIM nr AS NamedReader = @Shouter{src: strings.NewReader("again")}
+    data, err = io.ReadAll(nr)
+    PRINT "interface embedding io.Reader: "; nr.Label(); " "; STRING(data)
+
+    DIM tally AS Tally
+    fmt.Fprintf(@tally, "%d bytes?", 12345)
+    DIM copied AS INT64
+    copied, err = io.Copy(@tally, strings.NewReader("abc"))
+    PRINT "io.Writer: "; tally.bytes; " "; copied
+
+    err = Fail(7)
+    DIM wrapped AS ERROR = fmt.Errorf("context: %w", err)
+    DIM target AS POINTER TO CodeError
+    PRINT "error: "; err.Error(); " | "; wrapped.Error()
+    PRINT "errors.Is: "; errors.Is(wrapped, err); " errors.As: "; errors.As(wrapped, @target); " "; target.Code
+    PRINT "errors.Unwrap: "; errors.Unwrap(wrapped) = err
+END SUB

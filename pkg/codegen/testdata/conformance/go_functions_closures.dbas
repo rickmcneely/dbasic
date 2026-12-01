@@ -1,0 +1,161 @@
+' Go conformance: function declarations and types, multiple results,
+' variadic parameters, function literals and closures, method values,
+' defer, panic and recover, init functions, package-level initialisation.
+
+DIM order AS STRING
+DIM seeded AS INTEGER = Seed()         ' package-level var initialised by a call
+
+FUNCTION Seed() AS INTEGER
+    RETURN 99
+END FUNCTION
+
+SUB init()                             ' runs before Main, as Go's init does
+    order = order & "init "
+END SUB
+
+FUNCTION DivMod(a AS INTEGER, b AS INTEGER) AS (INTEGER, INTEGER)
+    RETURN a \ b, a MOD b
+END FUNCTION
+
+FUNCTION Fact(n AS INTEGER) AS INTEGER
+    IF n <= 1 THEN RETURN 1
+    RETURN n * Fact(n - 1)
+END FUNCTION
+
+FUNCTION Sum(label AS STRING, nums AS ...INTEGER) AS STRING
+    DIM t AS INTEGER
+    FOR EACH n IN nums
+        t += n
+    NEXT
+    RETURN label & Len(nums) & ":" & t
+END FUNCTION
+
+FUNCTION MakeCounter() AS FUNCTION() AS INTEGER
+    DIM n AS INTEGER
+    RETURN FUNCTION() AS INTEGER
+        n += 1
+        RETURN n
+    END FUNCTION
+END FUNCTION
+
+FUNCTION Compose(f AS FUNCTION(INTEGER) AS INTEGER, g AS FUNCTION(INTEGER) AS INTEGER) AS FUNCTION(INTEGER) AS INTEGER
+    RETURN FUNCTION(x AS INTEGER) AS INTEGER
+        RETURN f(g(x))
+    END FUNCTION
+END FUNCTION
+
+TYPE BinOp AS FUNCTION(INTEGER, INTEGER) AS INTEGER
+
+TYPE Acc
+    total AS INTEGER
+END TYPE
+
+SUB (a AS POINTER TO Acc) Add(n AS INTEGER)
+    a.total += n
+END SUB
+
+SUB Trace(s AS STRING)
+    PRINT "  deferred "; s
+END SUB
+
+SUB DeferOrder()
+    FOR i = 1 TO 3
+        DEFER Trace("i=" & i)          ' argument evaluated now, call runs later
+    NEXT
+    PRINT "  body done"
+END SUB
+
+FUNCTION Guarded(d AS INTEGER) AS INTEGER
+    DEFER SUB()
+        DIM r AS ANY = RECOVER()
+        IF r <> NIL THEN PRINT "  recovered: "; r
+    END SUB()
+    IF d = 0 THEN PANIC("no zero please")
+    RETURN 10 \ d
+END FUNCTION
+
+SUB RuntimePanics()
+    DEFER SUB()
+        DIM r AS ANY = RECOVER()
+        DIM e AS ERROR, ok AS BOOLEAN
+        e, ok = r.(ERROR)
+        PRINT "  runtime error value: "; ok; " "; e.Error()
+    END SUB()
+    DIM xs AS []INTEGER
+    PRINT xs[5]
+END SUB
+
+SUB Main()
+    PRINT "init ran first: "; order; "seed "; seeded
+
+    DIM q AS INTEGER, r AS INTEGER
+    q, r = DivMod(17, 5)
+    PRINT "multiple results: "; q; " "; r
+    q, _ = DivMod(9, 2)                ' blank identifier
+    PRINT "blank: "; q
+    PRINT "recursion: "; Fact(10)
+
+    PRINT "variadic: "; Sum("a"); " "; Sum("b", 1, 2); " "; Sum("c", []INTEGER{4, 5, 6}...)
+
+    ' function values and types
+    DIM f AS FUNCTION(INTEGER) AS INTEGER = Fact
+    DIM unset AS FUNCTION(INTEGER) AS INTEGER
+    PRINT "func value: "; f(5); " nil func: "; unset = NIL
+    DIM dm AS FUNCTION(INTEGER, INTEGER) AS (INTEGER, INTEGER) = DivMod
+    q, r = dm(20, 6)
+    PRINT "func type with two results: "; q; " "; r
+    DIM add AS BinOp = FUNCTION(a AS INTEGER, b AS INTEGER) AS INTEGER
+        RETURN a + b
+    END FUNCTION
+    PRINT "named func type: "; add(2, 3)
+    PRINT "called in place: "; FUNCTION(a AS INTEGER) AS INTEGER
+        RETURN a * 2
+    END FUNCTION(21)
+
+    ' closures keep their variables alive and share them
+    DIM counter AS FUNCTION() AS INTEGER = MakeCounter()
+    counter() : counter()
+    DIM other AS FUNCTION() AS INTEGER = MakeCounter()
+    PRINT "closure state: "; counter(); " "; other()
+    DIM hits AS INTEGER
+    DIM bump AS SUB() = SUB()
+        hits += 1
+    END SUB
+    bump() : bump()
+    PRINT "captured by reference: "; hits
+    ' FOR has ONE counter for the whole loop (Go before 1.22); FOR EACH has
+    ' a fresh variable on every pass (Go 1.22 and later)
+    DIM late AS []FUNCTION() AS INTEGER
+    FOR i = 1 TO 3
+        APPEND(late, FUNCTION() AS INTEGER
+            RETURN i * 10
+        END FUNCTION)
+    NEXT
+    FOR EACH v IN []INTEGER{1, 2, 3}
+        APPEND(late, FUNCTION() AS INTEGER
+            RETURN v * 10
+        END FUNCTION)
+    NEXT
+    PRINT "loop variable capture:";
+    FOR EACH fn IN late
+        PRINT " "; fn();
+    NEXT
+    PRINT
+    DIM plus1 AS FUNCTION(INTEGER) AS INTEGER = FUNCTION(n AS INTEGER) AS INTEGER
+        RETURN n + 1
+    END FUNCTION
+    PRINT "higher order: "; Compose(plus1, Fact)(4)
+
+    ' method value: bound to its receiver
+    DIM acc AS Acc
+    DIM adder = acc.Add                    ' (type inferred: see CONFORMANCE.md)
+    adder(5) : adder(6)
+    PRINT "method value: "; acc.total
+
+    PRINT "defer is last-in first-out:"
+    DeferOrder()
+    PRINT "panic / recover:"
+    PRINT "  ok "; Guarded(2)
+    PRINT "  after panic "; Guarded(0)
+    RuntimePanics()
+END SUB

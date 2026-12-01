@@ -481,6 +481,8 @@ See [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) for a comprehensive
 
 [docs/QUICK_REFERENCE.md](docs/QUICK_REFERENCE.md) is a shorter tour of the core.
 
+[docs/CONFORMANCE.md](docs/CONFORMANCE.md) measures, feature by feature, how much of Go and of classic BASIC DBasic covers, each row backed by a program the test suite runs.
+
 ## Project Structure
 
 ```

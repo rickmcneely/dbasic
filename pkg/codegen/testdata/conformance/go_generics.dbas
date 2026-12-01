@@ -1,0 +1,119 @@
+' Go conformance: type parameters on functions and types, constraints,
+' inference and explicit instantiation, and Go's own generic APIs.
+
+IMPORT "cmp"
+IMPORT "slices"
+IMPORT "sync/atomic"
+
+INTERFACE Valued                       ' a method-set constraint
+    FUNCTION Value() AS DOUBLE
+END INTERFACE
+
+TYPE Coin
+    cents AS DOUBLE
+END TYPE
+
+FUNCTION (c AS Coin) Value() AS DOUBLE
+    RETURN c.cents
+END FUNCTION
+
+FUNCTION Largest(OF T AS cmp.Ordered)(xs AS ...T) AS T
+    DIM best AS T = xs[0]
+    FOR EACH x IN xs
+        IF x > best THEN best = x
+    NEXT
+    RETURN best
+END FUNCTION
+
+FUNCTION Convert(OF T, U)(xs AS []T, f AS FUNCTION(T) AS U) AS []U
+    DIM out AS []U
+    FOR EACH x IN xs
+        APPEND(out, f(x))
+    NEXT
+    RETURN out
+END FUNCTION
+
+FUNCTION Zero(OF T)() AS T
+    DIM z AS T
+    RETURN z
+END FUNCTION
+
+FUNCTION Total(OF T AS Valued)(xs AS []T) AS DOUBLE
+    DIM t AS DOUBLE
+    FOR EACH x IN xs
+        t += x.Value()
+    NEXT
+    RETURN t
+END FUNCTION
+
+FUNCTION CountKeys(OF K AS COMPARABLE, V AS ANY)(m AS MAP OF K TO V) AS INTEGER
+    RETURN Len(m)
+END FUNCTION
+
+TYPE Stack(OF T)
+    items AS []T
+END TYPE
+
+SUB (s AS POINTER TO Stack OF T) Push(item AS T)
+    APPEND(s.items, item)
+END SUB
+
+FUNCTION (s AS POINTER TO Stack OF T) Pop() AS T
+    DIM top AS T = s.items[Len(s.items) - 1]
+    s.items = s.items[:Len(s.items) - 1]
+    RETURN top
+END FUNCTION
+
+TYPE Pair(OF K AS COMPARABLE, V)
+    Key AS K
+    Value AS V
+END TYPE
+
+TYPE Tree(OF T)
+    Left AS POINTER TO Tree OF T
+    Val AS T
+END TYPE
+
+TYPE Settings
+    Name AS STRING
+END TYPE
+
+SUB Main()
+    PRINT "inferred: "; Largest(3, 9, 4); " "; Largest("b", "a"); " "; Largest(1.5, 0.5)
+    DIM labels AS []STRING = Convert([]INTEGER{1, 2}, FUNCTION(n AS INTEGER) AS STRING
+        RETURN "n" & n
+    END FUNCTION)
+    PRINT "two type parameters: "; labels[0]; " "; labels[1]
+    PRINT "explicit instantiation: ["; Zero(OF DOUBLE)(); "] ["; Zero(OF STRING)(); "]"
+    PRINT "method constraint: "; Total([]Coin{Coin{cents: 1.5}, Coin{cents: 2}})
+    DIM m AS MAP OF STRING TO INTEGER
+    m["a"] = 1
+    PRINT "comparable / any: "; CountKeys(m)
+
+    DIM numbers AS Stack OF INTEGER
+    numbers.Push(1) : numbers.Push(2) : numbers.Push(3)
+    DIM words AS Stack OF STRING
+    words.Push("hello")
+    PRINT "generic type: "; numbers.Pop(); " "; numbers.Pop(); " "; words.Pop()
+    DIM p AS Pair OF (STRING, INTEGER)
+    p.Key = "answer" : p.Value = 42
+    PRINT "two-parameter type: "; p.Key; " = "; p.Value
+    DIM root AS Tree OF STRING
+    DIM leaf AS Tree OF STRING
+    leaf.Val = "leaf"
+    root.Val = "root" : root.Left = @leaf
+    PRINT "recursive generic type: "; root.Val; " -> "; root.Left.Val
+
+    ' Go's generic functions and types
+    DIM nums AS []INTEGER = []INTEGER{3, 1, 2}
+    slices.Sort(nums)
+    PRINT "slices.Sort: "; nums[0]; nums[1]; nums[2]; " contains 2: "; slices.Contains(nums, 2); " index of 3: "; slices.Index(nums, 3)
+    slices.SortFunc(nums, FUNCTION(a AS INTEGER, b AS INTEGER) AS INTEGER
+        RETURN b - a
+    END FUNCTION)
+    PRINT "slices.SortFunc with a DBasic callback: "; nums[0]; nums[1]; nums[2]
+    PRINT "explicit Go instantiation: "; slices.Max(OF []INTEGER)(nums)
+    DIM current AS atomic.Pointer OF Settings
+    current.Store(@Settings{Name: "live"})
+    PRINT "generic Go type: "; current.Load().Name
+END SUB

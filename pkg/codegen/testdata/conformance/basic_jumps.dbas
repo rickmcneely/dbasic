@@ -1,0 +1,73 @@
+' Classic BASIC conformance: GOTO, GOSUB/RETURN, ON n GOTO, ON n GOSUB,
+' IF ... THEN line, IF ... GOTO, ON ERROR GOTO, STOP.
+
+IMPORT "os"
+
+DIM n AS INTEGER, pass AS INTEGER, v AS INTEGER
+DIM contents AS []BYTE, failure AS ERROR
+
+100 n = n + 1
+110 IF n < 3 THEN 100
+120 PRINT "IF THEN line: "; n
+130 IF n = 3 GOTO 150
+140 PRINT "wrong"
+150 PRINT "IF GOTO: ok"
+
+GOTO Past
+PRINT "wrong"
+Past:
+PRINT "GOTO label: ok"
+
+v = 4
+GOSUB Square
+PRINT "GOSUB shares variables: "; v
+GOSUB 900
+FOR n = 1 TO 2
+    v = n
+    GOSUB Square                ' called from inside a loop
+    PRINT "GOSUB in a loop: "; v
+NEXT n
+
+FOR pass = 1 TO 4
+    ON pass GOSUB First, Second, Third
+NEXT pass
+PRINT "ON GOSUB: 4 matched nothing and fell through"
+
+pass = 2
+ON pass GOTO One, Two, Three
+PRINT "wrong"
+One:
+PRINT "wrong"
+Two:
+PRINT "ON GOTO: two"
+GOTO Trap
+Three:
+PRINT "wrong"
+
+Trap:
+ON ERROR GOTO Failed
+contents, failure = os.ReadFile("no-such-file.txt")
+PRINT "wrong"
+STOP
+
+Failed:
+PRINT "ON ERROR GOTO: handled, error set = "; failure <> NIL
+STOP
+PRINT "STOP ends the program"
+
+Square:
+    v = v * v
+    RETURN
+
+900 PRINT "GOSUB line number: ok"
+910 RETURN
+
+First:
+    PRINT "ON GOSUB: first"
+    RETURN
+Second:
+    PRINT "ON GOSUB: second"
+    RETURN
+Third:
+    PRINT "ON GOSUB: third"
+    RETURN

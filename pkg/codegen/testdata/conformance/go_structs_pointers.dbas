@@ -1,0 +1,100 @@
+' Go conformance: struct types (fields, tags, embedding), composite literals,
+' pointer types, address-of and dereference, selectors, comparison.
+
+IMPORT "encoding/json"
+IMPORT "strings"
+
+TYPE Point
+    X, Y AS INTEGER
+END TYPE
+
+TYPE Node
+    Val AS INTEGER
+    NextNode AS POINTER TO Node        ' recursive type through a pointer
+END TYPE
+
+TYPE Config
+    Name AS STRING `json:"name"`
+    Port AS INTEGER `json:"port,omitempty"`
+    Secret AS STRING `json:"-"`
+    hidden AS INTEGER                  ' lower case: unexported, as in Go
+END TYPE
+
+TYPE Base
+    ID AS INTEGER
+END TYPE
+
+SUB (b AS POINTER TO Base) SetID(n AS INTEGER)
+    b.ID = n
+END SUB
+
+FUNCTION (b AS Base) Describe() AS STRING
+    RETURN "base#" & b.ID
+END FUNCTION
+
+TYPE Widget
+    EMBED Base                         ' a DBasic type
+    EMBED strings.Builder              ' a Go type
+    Title AS STRING
+END TYPE
+
+SUB Bump(p AS POINTER TO Point)
+    p.X += 1
+END SUB
+
+SUB Main()
+    ' --- composite literals: keyed, positional, nested, zero
+    DIM a AS Point = Point{X: 1, Y: 2}
+    DIM b AS Point = Point{1, 2}
+    DIM z AS Point
+    PRINT "keyed = positional: "; a = b
+    PRINT "zero value: "; z.X; " "; z.Y; " "; z = Point{}
+    DIM c AS Point = a                 ' structs copy
+    c.X = 99
+    PRINT "copy is independent: "; a.X; " "; c.X
+
+    ' --- pointers
+    DIM x AS INTEGER = 5
+    DIM p AS POINTER TO INTEGER = @x
+    ^p = 6
+    DIM pp AS POINTER TO POINTER TO INTEGER = @p
+    PRINT "deref: "; x; " "; ^p; " "; ^^pp; " nil? "; p = NIL
+    DIM none AS POINTER TO Point
+    PRINT "nil pointer: "; none = NIL
+    DIM ptr AS POINTER TO Point = @a
+    ptr.X = 10                         ' automatic dereference in selectors
+    Bump(ptr)
+    Bump(@a)
+    PRINT "through pointer: "; a.X; " "; (^ptr).Y
+    DIM heap AS POINTER TO Point = @Point{X: 3, Y: 4}
+    DIM fresh AS POINTER TO Point = NEW(Point)
+    fresh.Y = 8
+    PRINT "&T{} and new(T): "; heap.X; " "; fresh.X; " "; fresh.Y
+    PRINT "pointer identity: "; ptr = @a; " "; heap = fresh
+
+    ' --- linked structure
+    DIM head AS POINTER TO Node = @Node{Val: 1}
+    head.NextNode = @Node{Val: 2}
+    PRINT "linked: "; head.NextNode.Val; " "; head.NextNode.NextNode = NIL
+
+    ' --- slices and maps of structs / pointers
+    DIM pts AS []Point = []Point{Point{1, 1}, Point{X: 2, Y: 2}}
+    pts[1].Y = 20
+    DIM refs AS []POINTER TO Point = []POINTER TO Point{@Point{X: 7}, @a}
+    refs[1].Y = 77
+    PRINT "slice of structs: "; pts[1].Y; " slice of pointers: "; refs[0].X; " "; a.Y
+
+    ' --- struct tags are seen by encoding/json
+    DIM data AS []BYTE, err AS ERROR
+    data, err = json.Marshal(Config{Name: "srv", Secret: "s3"})
+    PRINT "marshal: "; STRING(data); " "; err = NIL
+    DIM cfg AS Config
+    err = json.Unmarshal([]BYTE(`{"name":"x","port":8080}`), @cfg)
+    PRINT "unmarshal: "; cfg.Name; " "; cfg.Port; " "; err = NIL
+
+    ' --- embedding: promoted fields and methods
+    DIM w AS Widget = Widget{Base: Base{ID: 1}, Title: "t"}
+    w.SetID(42)                        ' pointer-receiver method of Base
+    w.WriteString("built")             ' method of strings.Builder
+    PRINT "promoted: "; w.ID; " "; w.Describe(); " "; w.Base.ID; " "; w.String(); " "; w.Len()
+END SUB

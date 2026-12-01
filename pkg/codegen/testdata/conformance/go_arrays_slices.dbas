@@ -1,0 +1,75 @@
+' Go conformance: array types, slice types, index and slice expressions,
+' append / copy / len / cap, composite literals for slices.
+
+SUB Main()
+    ' --- arrays are values of fixed size
+    DIM a AS [3]INTEGER
+    a[0] = 1 : a[2] = 9
+    DIM b AS [3]INTEGER = a            ' copies
+    b[0] = 50
+    PRINT "array: "; a[0]; " "; a[1]; " "; a[2]; " len "; Len(a)
+    PRINT "copy is independent: "; a[0]; " "; b[0]
+    PRINT "arrays compare: "; a = b
+    b[0] = 1
+    PRINT "arrays compare: "; a = b
+    DIM grid AS [3][3]INTEGER
+    grid[1][2] = 5
+    PRINT "array of arrays: "; grid[1][2]; " "; Len(grid); "x"; Len(grid[0])
+    FOR EACH i, v IN a
+        PRINT "a["; i; "]="; v; " ";
+    NEXT
+    PRINT
+
+    ' --- slices
+    DIM s AS []INTEGER = []INTEGER{1, 2, 3, 4, 5}
+    PRINT "slice len/cap: "; Len(s); "/"; Cap(s)
+    DIM t AS []INTEGER = s[1:3]
+    PRINT "s[1:3] len/cap: "; Len(t); "/"; Cap(t)
+    t[0] = 20                          ' shares the backing array
+    PRINT "shared: "; s[1]
+    t = APPEND(t, 99)                  ' still within capacity: overwrites s[3]
+    PRINT "append in place: "; s[3]
+    PRINT "s[:2] s[3:] s[:]: "; Len(s[:2]); " "; Len(s[3:]); " "; Len(s[:])
+    DIM fromArray AS []INTEGER = a[1:3]
+    fromArray[0] = 7
+    PRINT "slice of array: "; a[1]
+
+    ' --- nil slice, append, variadic append, copy
+    DIM empty AS []STRING
+    PRINT "nil slice: "; empty = NIL; " len "; Len(empty)
+    empty = APPEND(empty, "a")
+    APPEND(empty, "b", "c")            ' statement form
+    PRINT "after append: "; Len(empty); " "; empty[2]
+    DIM clone AS []INTEGER = APPEND([]INTEGER{}, s...)
+    clone[0] = 100
+    PRINT "clone independent: "; s[0]; " "; clone[0]
+    DIM dst AS []INTEGER = []INTEGER{0, 0}
+    DIM copied AS INTEGER = COPY(dst, s)
+    PRINT "copy: "; copied; " "; dst[0]; " "; dst[1]
+    DIM bs AS []BYTE = APPEND([]BYTE("ab"), "cd"...)
+    PRINT "append string to bytes: "; STRING(bs)
+
+    ' --- in place of make([]T, n): REDIM, or DIM name(n)
+    DIM made AS []INTEGER
+    REDIM made(4)                      ' subscripts 0 to 4
+    DIM also(4) AS INTEGER
+    PRINT "sized without make: "; Len(made); " "; Len(also)
+
+    ' --- pointer to an array: dereference, then index
+    DIM pa AS POINTER TO [3]INTEGER = @a
+    (^pa)[1] = 44
+    PRINT "through a pointer to an array: "; a[1]
+
+    ' --- slices of slices, of pointers, of functions
+    DIM rows AS [][]INTEGER = [][]INTEGER{[]INTEGER{1, 2}, []INTEGER{3, 4, 5}}
+    PRINT "jagged: "; rows[1][2]; " "; Len(rows); " "; Len(rows[1])
+    DIM fs AS []FUNCTION(INTEGER) AS INTEGER
+    APPEND(fs, FUNCTION(n AS INTEGER) AS INTEGER
+        RETURN n * n
+    END FUNCTION)
+    PRINT "slice of funcs: "; fs[0](7)
+
+    ' --- strings slice like byte slices
+    DIM word AS STRING = "hello"
+    PRINT "string slices: "; word[1:3]; " "; word[:2]; " "; word[3:]
+END SUB

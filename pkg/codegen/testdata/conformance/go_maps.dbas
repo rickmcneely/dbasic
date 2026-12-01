@@ -1,0 +1,73 @@
+' Go conformance: map types, index expressions on maps, comma-ok, delete,
+' len, range over a map.
+
+IMPORT "sort"
+
+TYPE Key
+    A AS INTEGER
+    B AS STRING
+END TYPE
+
+SUB Main()
+    DIM m AS MAP OF STRING TO INTEGER      ' ready to use, no make()
+    m["one"] = 1
+    m["two"] = 2
+    m["three"] = 3
+    PRINT "len: "; Len(m)
+    PRINT "lookup: "; m["two"]; " missing: "; m["nope"]
+    DIM v AS INTEGER, ok AS BOOLEAN
+    v, ok = m["two"]
+    PRINT "comma-ok hit: "; v; " "; ok
+    v, ok = m["zip"]
+    PRINT "comma-ok miss: "; v; " "; ok
+    DELETE(m, "one")
+    PRINT "after delete: "; Len(m)
+    m["two"] += 40
+    PRINT "compound assign: "; m["two"]
+
+    ' range order is random in Go, so sort the keys
+    DIM keys AS []STRING
+    FOR EACH k IN m
+        APPEND(keys, k)
+    NEXT
+    sort.Strings(keys)
+    FOR EACH k IN keys
+        PRINT "  "; k; " = "; m[k]
+    NEXT
+    DIM total AS INTEGER
+    FOR EACH k, val IN m
+        total += val
+    NEXT
+    PRINT "range k, v total: "; total
+
+    ' struct keys, slice / function / map values
+    DIM byKey AS MAP OF Key TO INTEGER
+    byKey[Key{A: 1, B: "x"}] = 5
+    PRINT "struct key: "; byKey[Key{A: 1, B: "x"}]; " "; byKey[Key{A: 2, B: "x"}]
+    DIM lists AS MAP OF STRING TO []STRING
+    lists["a"] = APPEND(lists["a"], "x")
+    PRINT "slice values: "; Len(lists["a"])
+    DIM ops AS MAP OF STRING TO FUNCTION(INTEGER) AS INTEGER
+    ops["dbl"] = FUNCTION(n AS INTEGER) AS INTEGER
+        RETURN n * 2
+    END FUNCTION
+    PRINT "func values: "; ops["dbl"](4)
+    DIM nested AS MAP OF STRING TO MAP OF STRING TO INTEGER
+    DIM inner AS MAP OF STRING TO INTEGER
+    inner["y"] = 3
+    nested["x"] = inner
+    PRINT "map of maps: "; nested["x"]["y"]
+    DIM counts AS MAP OF RUNE TO INTEGER
+    FOR EACH c IN []RUNE("hello")
+        counts[c] += 1
+    NEXT
+    PRINT "rune keys: "; counts[RUNE(108)]
+
+    ' a nil map reads as empty
+    DIM none AS MAP OF STRING TO INTEGER = NIL
+    PRINT "nil map: "; none = NIL; " "; Len(none); " "; none["k"]
+
+    ' JSON is map[string]interface{} and has a literal
+    DIM j AS JSON = {"name": "dbasic", "n": 2}
+    PRINT "json literal: "; Len(j); " "; JSONGet(j, "name")
+END SUB

@@ -1,0 +1,66 @@
+' Classic BASIC conformance: sequential files. OPEN FOR OUTPUT / APPEND /
+' INPUT, PRINT #, WRITE #, INPUT #, LINE INPUT #, EOF, CLOSE, FREEFILE, MKDIR, RMDIR.
+
+DIM f AS INTEGER, g AS INTEGER
+DIM nm AS STRING, score AS INTEGER, ratio AS DOUBLE, text$
+DIM lines AS INTEGER
+
+f = FREEFILE
+PRINT "FREEFILE: "; f
+OPEN "conf_scores.txt" FOR OUTPUT AS #f
+g = FREEFILE
+PRINT "FREEFILE while one is open: "; g
+PRINT #f, "High scores"
+PRINT #f, "Ada"; ","; 90; ","; 0.5
+WRITE #f, "Grace, Adm.", 85, 1.25
+PRINT #f, "a", "b"
+CLOSE #f
+
+OPEN "conf_scores.txt" FOR APPEND AS #2
+PRINT #2, "appended"
+CLOSE 2
+
+OPEN "conf_scores.txt" FOR INPUT AS #1
+LINE INPUT #1, text$
+PRINT "LINE INPUT #: "; text$
+INPUT #1, nm, score, ratio
+PRINT "INPUT # after PRINT #: "; nm; " "; score; " "; ratio
+INPUT #1, nm, score, ratio
+PRINT "INPUT # after WRITE #: "; nm; " "; score; " "; ratio
+PRINT "EOF in the middle: "; EOF(1)
+WHILE NOT EOF(1)
+    LINE INPUT #1, text$
+    lines = lines + 1
+    PRINT "  line: ["; text$; "]"
+WEND
+PRINT "lines to EOF: "; lines; " EOF: "; EOF(1)
+CLOSE #1
+
+' two files open at once, then CLOSE with no number closes both
+OPEN "conf_scores.txt" FOR INPUT AS #1
+OPEN "conf_copy.txt" FOR OUTPUT AS #2
+DO UNTIL EOF(1)
+    LINE INPUT #1, text$
+    PRINT #2, UCASE$(text$)
+LOOP
+CLOSE
+OPEN "conf_copy.txt" FOR INPUT AS #1
+LINE INPUT #1, text$
+CLOSE #1
+PRINT "copied: "; text$
+
+' OUTPUT empties an existing file
+OPEN "conf_copy.txt" FOR OUTPUT AS #1
+CLOSE #1
+PRINT "FOR OUTPUT truncates: "; LEN(ReadFile("conf_copy.txt"))
+
+' MKDIR and RMDIR
+MKDIR "conf_dir"
+PRINT "MKDIR: "; DirExists("conf_dir")
+RMDIR "conf_dir"
+PRINT "RMDIR: "; NOT DirExists("conf_dir")
+
+' KILL is spelled DeleteFile
+DeleteFile("conf_scores.txt")
+DeleteFile("conf_copy.txt")
+PRINT "deleted: "; NOT FileExists("conf_scores.txt")

@@ -1,0 +1,99 @@
+' Go conformance: import declarations (default name, alias, blank), calling
+' the standard library, Go types as variables / fields / parameters, Go
+' callbacks into DBasic code, multiple results with errors, package unsafe.
+
+IMPORT "strings"                       ' default name: last path element
+IMPORT "encoding/hex"
+IMPORT "math" AS m                     ' alias
+IMPORT "strconv" AS conv
+IMPORT _ "embed"                       ' blank import: side effects only
+IMPORT "bufio"
+IMPORT "bytes"
+IMPORT "container/list"
+IMPORT "errors"
+IMPORT "fmt"
+IMPORT "os"
+IMPORT "regexp"
+IMPORT "sort"
+IMPORT "text/template"
+IMPORT "time"
+IMPORT "unicode/utf8"
+IMPORT "unsafe"
+
+TYPE Line
+    Text AS STRING
+    At AS time.Duration                ' a Go type as a field
+END TYPE
+
+SUB Emit(w AS POINTER TO bufio.Writer, s AS STRING)    ' ... and as a parameter
+    w.WriteString(s)
+END SUB
+
+SUB Main()
+    PRINT "strings: "; strings.ToUpper("abc"); " "; strings.Repeat("ab", 3); " "; strings.Contains("seafood", "foo")
+    PRINT "fields: "; Len(strings.Fields("  a b   c ")); " "; strings.Join(strings.Split("a,b,c", ","), "+")
+    PRINT "alias: "; m.Sqrt(2); " "; m.MaxInt32; " "; m.Floor(-1.5)
+    PRINT "nested path: "; hex.EncodeToString([]BYTE("AZ"))
+    PRINT "utf8: "; utf8.RuneCountInString("héllo"); " "; utf8.ValidString("ok")
+
+    ' --- (value, error) results
+    DIM n AS INTEGER, err AS ERROR
+    n, err = conv.Atoi("42")
+    PRINT "Atoi ok: "; n; " "; err = NIL
+    n, err = conv.Atoi("4x")
+    PRINT "Atoi bad: "; n; " "; err
+    DIM numErr AS POINTER TO conv.NumError
+    PRINT "errors.As on a Go error: "; errors.As(err, @numErr); " "; numErr.Func; " "; errors.Is(err, conv.ErrSyntax)
+    PRINT "quote: "; conv.Quote("hi"); " "; conv.FormatInt(255, 2)
+
+    ' --- Go struct types, methods, pointers
+    DIM buf AS bytes.Buffer
+    DIM w AS POINTER TO bufio.Writer = bufio.NewWriter(@buf)
+    Emit(w, "written ")
+    fmt.Fprintf(w, "%05.1f|%-4s|%x|%v", 3.14159, "ab", 255, []INTEGER{1, 2})
+    w.Flush()
+    PRINT "bufio+bytes+fmt: "; buf.String()
+    DIM sb AS strings.Builder
+    sb.WriteString("built")
+    sb.WriteByte(33)
+    PRINT "strings.Builder: "; sb.String(); " "; sb.Len()
+    DIM l AS POINTER TO list.List = list.New()
+    l.PushBack("a") : l.PushFront("b")
+    PRINT "container/list: "; l.Len(); " "; l.Front().Value
+    DIM ln AS Line = Line{Text: "t", At: 90 * time.Second}
+    PRINT "time.Duration: "; ln.At.String(); " "; ln.At.Minutes(); " "; time.Duration(1500) * time.Millisecond
+    DIM when AS time.Time = time.Date(2024, time.February, 29, 12, 0, 0, 0, time.UTC)
+    PRINT "time.Time: "; when.Format("2006-01-02 Mon"); " "; when.AddDate(0, 0, 1).Month(); " "; when.YearDay()
+    DIM re AS POINTER TO regexp.Regexp = regexp.MustCompile(`(\w+)@(\w+)\.com`)
+    PRINT "regexp: "; re.MatchString("bob@example.com"); " "; re.ReplaceAllString("bob@example.com", "$2:$1")
+
+    ' --- Go calls back into DBasic
+    DIM people AS []STRING = []STRING{"Dorothy", "Al", "Christopher"}
+    sort.Slice(people, FUNCTION(i AS INTEGER, j AS INTEGER) AS BOOLEAN
+        RETURN Len(people[i]) < Len(people[j])
+    END FUNCTION)
+    PRINT "sort.Slice callback: "; strings.Join(people, " ")
+    PRINT "strings.Map callback: "; strings.Map(FUNCTION(r AS RUNE) AS RUNE
+        IF r = 97 THEN RETURN 65
+        RETURN r
+    END FUNCTION, "banana")
+    PRINT "sort.Search callback: "; sort.Search(100, FUNCTION(i AS INTEGER) AS BOOLEAN
+        RETURN i * i >= 50
+    END FUNCTION)
+    DIM tmpl AS POINTER TO template.Template
+    DIM funcs AS MAP OF STRING TO ANY      ' assignable to template.FuncMap
+    funcs["shout"] = strings.ToUpper
+    tmpl, err = template.New("t").Funcs(funcs).Parse("{{shout .Text}} at {{.At}}\n")
+    PRINT "template: ";
+    err = tmpl.Execute(os.Stdout, ln)
+
+    ' --- package-level Go variables and constants
+    fmt.Fprintln(os.Stdout, "os.Stdout:", os.PathSeparator > 0, m.Pi > 3)
+
+    ' --- unsafe
+    DIM i32 AS INT32
+    DIM i64 AS INT64
+    PRINT "unsafe.Sizeof: "; unsafe.Sizeof(i32); " "; unsafe.Sizeof(i64)
+    DIM up AS unsafe.Pointer = unsafe.Pointer(@i32)
+    PRINT "unsafe.Pointer: "; up <> NIL
+END SUB
