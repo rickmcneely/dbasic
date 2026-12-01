@@ -1,0 +1,72 @@
+name: Release
+
+# Publishes the binaries for a version. Runs when a v* tag is pushed, and on
+# every push to master, where it publishes the version named in
+# cmd/dbasic/main.go if that tag exists and has no release yet (so a tag
+# pushed before this workflow existed still gets its release).
+on:
+  push:
+    tags: ["v*"]
+    branches: [master]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Which version
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(sed -n 's/^const version = "\(.*\)"$/\1/p' cmd/dbasic/main.go)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if ! git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+            echo "no tag $tag yet: nothing to release"; echo "go=no" >> "$GITHUB_OUTPUT"
+          elif gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released"; echo "go=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out the tagged source
+        if: steps.v.outputs.go == 'yes'
+        run: git checkout -q "refs/tags/${{ steps.v.outputs.tag }}"
+      - uses: actions/setup-go@v5
+        if: steps.v.outputs.go == 'yes'
+        with:
+          go-version-file: go.mod
+      - name: Build for every platform
+        if: steps.v.outputs.go == 'yes'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          mkdir dist
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe
+            d="dbasic-$TAG-$os-$arch"; mkdir "$d"
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$d/dbasic$ext" ./cmd/dbasic
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$d/dbasic-lsp$ext" ./cmd/dbasic-lsp
+            cp LICENSE README.md CHANGELOG.md "$d/"
+            if [ "$os" = windows ]; then zip -qr "dist/$d.zip" "$d"; else tar czf "dist/$d.tar.gz" "$d"; fi
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -l dist
+      - name: Publish
+        if: steps.v.outputs.go == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          # The notes are this version's section of the changelog.
+          awk -v v="${TAG#v}" '/^## /{p = index($0, v) > 0} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+          gh release create "$TAG" dist/* --verify-tag --title "DBasic ${TAG#v}" --notes-file notes.md
