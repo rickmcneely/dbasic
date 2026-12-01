@@ -730,7 +730,11 @@ again. In a program with several forms every open form's `Form_QueryClose` is
 asked, the one on top first, and then each form's `Form_Close` runs. A
 program with neither hook (an empty `Form_Close` stub counts as none) is left
 to Bubble Tea, which ends it on SIGINT and SIGTERM. Windows gives a program a
-few seconds for all this before it ends it regardless. `examples/signal_demo`
+few seconds for all this before it ends it regardless. Once a signal has been
+accepted and the hooks have run, the program is certain to end: if its input
+is not a terminal (redirected, or a console that has gone) and so cannot be
+shut down in the ordinary way, it ends itself after three seconds.
+`examples/signal_demo`
 and `examples/autosave_demo` show both hooks.
 
 ## Keys in a generated program
@@ -775,6 +779,12 @@ Three scripts under `test/`. Run them from this directory; each prints
 | `bash test/codegen_golden.sh` | The IDE builds, and regenerating each of the 29 example projects reproduces its committed `.dbas` files byte for byte. |
 | `bash test/smoke_widgets.sh` | The generated programs behave (432 cases): twenty-six of them are built and driven under a pseudo-terminal, and the screen is checked after keys, clicks, wheel events and changes of the terminal's size (grown, shrunk under the form's designed size, restored; a bordered form's maximise glyph). The Windows Terminal relaunch is checked through its dry run: the exact command line for a plain launch, arguments, a designed title, `Form_StartSize` and a multi-form program, and every case that must not relaunch. KeyUp is checked against a driver that answers as a kitty-protocol terminal and is sent the protocol's release reports, and against one that does not answer. The signal cases send a running program SIGTERM, SIGINT, SIGHUP and SIGKILL, and close its terminal under it, then read what its `Form_QueryClose` and `Form_Close` wrote. |
 | `bash test/smoke_ide.sh` | The IDE's own UI behaves (159 cases): About, the Tools tab, the replace walk, the New Form confirmation and what a second form does to a project, the event popup (KeyUp among its events, a handler written with its signature and wired in), the designer's colour preview, its TabStrip pages and a file Dialog's properties, the Parent property's validation, Run > Clear Output, the Menu Editor, dragging a Panel or TabStrip with its children, removing and renaming a form, the offer to comment out the lines that used a removed form, a form's own names made private to it and the report of a name that is still declared twice, a widget rename carried into the other forms' files, F7 and F8 from a per-form file, the status bar making room for a long message, the project tree's folder markers, the find switches (case, whole word, regular expressions with `$1`) in Find, Replace and Find in Files, by their function keys and by Alt+C / Alt+W / Alt+R, the scope-aware outline, and Rename Symbol. It runs the IDE with a scratch HOME and working directory. |
+
+A fourth, `bash test/real_kitty.sh`, runs `keyup_demo` in the real kitty
+terminal on a virtual display (it needs `kitty`, `Xvfb` and `xdotool`, and
+skips itself without them), presses a key and reads kitty's screen back: the
+`KeyUp` event with nothing simulated. The repository's CI runs it, and runs
+the two smoke scripts on Linux and on macOS.
 
 The two smoke scripts need Python 3 with the `pyte` package
 (`pip install pyte`) and skip themselves without it. `test/vtdrive.py` is the
@@ -835,8 +845,9 @@ What is left is what a terminal cannot do. Each says why.
   press its *Supported?* button. Even where it works, the protocol does not
   report the release of Enter, Tab or Backspace at this enhancement level,
   and a terminal multiplexer (tmux, screen) in between has to pass the
-  protocol through. The suites test this against a simulated terminal that
-  speaks the protocol, not a real one.
+  protocol through. `test/smoke_widgets.sh` tests this against the driver's
+  own stand-in for such a terminal, and `test/real_kitty.sh` in the real
+  kitty terminal with a real key press.
 - **Alt chords depend on the terminal.** Menu mnemonics (Alt+letter), the
   file dialog's Alt+H and the IDE's Alt+C / Alt+W / Alt+R arrive only if the
   terminal sends Alt as a prefix ("Meta sends Escape"); a terminal that
@@ -853,9 +864,11 @@ What is left is what a terminal cannot do. Each says why.
   end are caught by every program that defines one of those hooks — SIGTERM,
   SIGINT, SIGHUP (the terminal closed), and on Windows the console's close,
   logoff and shutdown events, which Windows follows with a forced end after
-  a few seconds: see [Signals](#signals). The Windows events are handled by
-  the same code as SIGTERM but are not exercised by the suites, which run on
-  Linux.
+  a few seconds: see [Signals](#signals). On Windows `tools/verify.sh --windows` sends a
+  generated program a console interrupt and checks that its hooks ran and
+  that it ended; the close, logoff and shutdown events go through the same
+  code but are not raised by a test (raising them means closing a console
+  window or logging off).
 - **One window per program.** A terminal program has the one window it runs
   in — the terminal's — and cannot open another, or place one on the
   desktop. So the forms of a multi-form program are all shown inside that

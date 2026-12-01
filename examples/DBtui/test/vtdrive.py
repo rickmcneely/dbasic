@@ -187,6 +187,11 @@ def run(prog, keyspec, cols=COLS, rows=ROWS, kitty=False):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
+        # Full colour, whatever terminal the suite itself was started from:
+        # otherwise the program's colours are cut down to the 256-colour
+        # palette on one machine and not on another, and the colour
+        # assertions differ with them.
+        os.environ["COLORTERM"] = "truecolor"
         # Disable XON/XOFF flow control so Ctrl+S (\x13) / Ctrl+Q (\x11)
         # reach the program instead of being swallowed by the tty driver.
         try:
@@ -234,7 +239,8 @@ def run(prog, keyspec, cols=COLS, rows=ROWS, kitty=False):
     pty_eof = False     # a read found the program's side of the pty closed
     time.sleep(0.8)
     pump(1.0)
-    for tok in keyspec.split(","):
+    toks = keyspec.split(",")
+    for ti, tok in enumerate(toks):
         if not tok:
             continue
         if tok.startswith("hold:"):
@@ -295,7 +301,11 @@ def run(prog, keyspec, cols=COLS, rows=ROWS, kitty=False):
             col, row = (int(v) for v in tok.split(":", 1)[1].split("."))
             os.write(fd, f"\x1b[<{btn};{col};{row}M".encode())  # press
             os.write(fd, f"\x1b[<{btn};{col};{row}m".encode())  # release
-            pump(0.35)
+            # The same click again straight away is a double-click: send it
+            # as quickly as a person would, well inside the half second a
+            # program allows, however slow the machine is.
+            again = ti + 1 < len(toks) and toks[ti + 1] == tok
+            pump(0.12 if again else 0.35)
             continue
         if tok.startswith("drag:"):
             # A left-button drag: press, motion reports with the button held

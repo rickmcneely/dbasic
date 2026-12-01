@@ -5036,6 +5036,17 @@ FUNCTION sigEmitWatcher(qt AS STRING) AS STRING
     s = s + "TYPE _dbtuiSignalMsg\n"
     s = s + "    DIM name AS STRING\n"
     s = s + "END TYPE\n"
+    ' Bubble Tea ends by stopping its input reader, and a reader on input
+    ' that is not a terminal (redirected, or a console that has gone) cannot
+    ' be stopped: the program would hang with its hooks already run. The
+    ' guard runs beside the watcher, so a second signal is not kept waiting.
+    s = s + "' _dbtuiSigGuard — started with each signal. The hooks have run within\n"
+    s = s + "' three seconds; if the signal was accepted and the program is still\n"
+    s = s + "' here, its input could not be shut down: end it anyway.\n"
+    s = s + "SUB _dbtuiSigGuard()\n"
+    s = s + "    Sleep(3000)\n"
+    s = s + "    IF _dbtuiSigQuit THEN os.Exit(0)\n"
+    s = s + "END SUB\n"
     s = s + "' _dbtuiWatchSignals — wait for termination signals and hand each to the\n"
     s = s + "' program as a message, so that the hooks run on the UI thread like every\n"
     s = s + "' other handler. Runs as a goroutine for as long as the program does.\n"
@@ -5049,13 +5060,7 @@ FUNCTION sigEmitWatcher(qt AS STRING) AS STRING
     s = s + "        IF got = syscall.SIGINT THEN sm.name = " + qt + "int" + qt + "\n"
     s = s + "        IF got = syscall.SIGHUP THEN sm.name = " + qt + "hup" + qt + "\n"
     s = s + "        prog.Send(sm)\n"
-    ' Bubble Tea ends by stopping its input reader, and a reader on input
-    ' that is not a terminal (redirected, or a console that has gone) cannot
-    ' be stopped: the program would hang with its hooks already run.
-    s = s + "        ' The hooks have run by now. If the program is still here after\n"
-    s = s + "        ' three seconds, its input could not be shut down: end it anyway.\n"
-    s = s + "        Sleep(3000)\n"
-    s = s + "        IF _dbtuiSigQuit THEN os.Exit(0)\n"
+    s = s + "        SPAWN _dbtuiSigGuard()\n"
     s = s + "    LOOP\n"
     s = s + "END SUB\n"
     RETURN s

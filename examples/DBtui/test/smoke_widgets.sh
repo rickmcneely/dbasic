@@ -45,6 +45,9 @@
 # USAGE:   bash test/smoke_widgets.sh
 # EXIT:    0 = all pass; non-zero = build broke or a behaviour regressed.
 # =========================================================================
+# macOS has no `timeout`; perl is there and does the same.
+command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+
 set -u
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
