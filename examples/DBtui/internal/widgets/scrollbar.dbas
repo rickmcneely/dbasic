@@ -1,37 +1,15 @@
 ' =========================================================================
-' widgets/scrollbar.dbas — ScrollBar widget (per-kind module).
-'
-' Code extracted verbatim from internal/form.dbas during the per-widget
-' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]).
+' widgets/scrollbar.dbas — ScrollBar widget.
 '
 ' A value slider, vertical ("v") or horizontal ("h") per Orient. Runtime
 ' value in <Name>_Val (INTEGER). Vertical is a multi-row kind (▲ thumb ▼);
-' horizontal is a single-row "◄──█──►". Arrows (Up/Down or Left/Right) and
-' arrow-cell clicks step the value, firing _Change.
+' horizontal is a single-row "◄──█──►". Arrow keys, the wheel and clicks on
+' the arrows / track change the value, firing _Change.
 '
-' Owns: A default, B visibleText (vertical caret proxy), C visibleLines
-' (vertical), F keyboard, G mouse, H View (both orientations). Stays inline:
-' Model _Val, Min/Max/Value/Orient property rows, dispatchChange, seed.
+' Owns: B visibleText (vertical caret proxy), C visibleLines (vertical),
+' F keyboard, G mouse, the layer (both orientations). Its defaults are set
+' inline in defaultWidget (form.dbas).
 ' =========================================================================
-
-' A — defaults: a vertical 0..100 bar at 30. (Redundant W/H re-assignments
-' preserved verbatim from the original for byte-identical behaviour.)
-FUNCTION scrollBarDefault(w AS DesignWidget) AS DesignWidget
-    w.Text   = ""
-    w.W      = 1
-    w.H      = 8
-    w.Min    = 0
-    w.Max    = 100
-    w.Value  = 30
-    w.Orient = "v"
-    w.W      = 1
-    w.H      = 8
-    IF strings.ToLower(w.Orient) = "h" THEN
-        w.W = 12
-        w.H = 1
-    END IF
-    RETURN w
-END FUNCTION
 
 ' B — single-line preview: a vertical caret (visibleLines fills the rest).
 FUNCTION scrollBarVisibleText(w AS DesignWidget) AS STRING
@@ -106,31 +84,31 @@ FUNCTION scrollBarEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcXs AS STRIN
         DIM vPage AS INTEGER = 1
         IF vTrackDen > 0 THEN vPage = sbRange / vTrackDen
         IF vPage < 1 THEN vPage = 1
-        s = s + "            DIM mcRelY" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + "\n"
-        s = s + "            IF mcRelY" + mcIStr + " = 0 THEN\n"
+        ' Which part of the bar was hit is the shared runtime's call (_sbPart,
+        ' on the thumb _sbThumb places — the one the View draws): an arrow
+        ' steps, the track pages toward the click, the thumb starts a drag
+        ' that the motion handler follows (sbEmitMotion in live.dbas).
+        s = s + "            DIM sbkT" + mcIStr + " AS INTEGER\n"
+        s = s + "            DIM sbkL" + mcIStr + " AS INTEGER\n"
+        s = s + "            sbkT" + mcIStr + ", sbkL" + mcIStr + " = _sbThumb(" + mcHs + " - 2, m." + mcw.Name + "_Val - " + mcSbMin + ", " + strconv.Itoa(sbRange) + ", 1)\n"
+        s = s + "            DIM sbkP" + mcIStr + " AS INTEGER = _sbPart(mc.Y - " + mcYs + ", " + mcHs + ", sbkT" + mcIStr + ", sbkL" + mcIStr + ")\n"
+        s = s + "            IF sbkP" + mcIStr + " = 1 THEN\n"
         s = s + "                IF m." + mcw.Name + "_Val > " + mcSbMin + " THEN m." + mcw.Name + "_Val = m." + mcw.Name + "_Val - 1\n"
         s = s + "                dispatchChange(" + qt + mcw.Name + qt + ")\n"
-        s = s + "            ELSEIF mcRelY" + mcIStr + " = " + mcHs + " - 1 THEN\n"
+        s = s + "            ELSEIF sbkP" + mcIStr + " = 5 THEN\n"
         s = s + "                IF m." + mcw.Name + "_Val < " + mcSbMax + " THEN m." + mcw.Name + "_Val = m." + mcw.Name + "_Val + 1\n"
         s = s + "                dispatchChange(" + qt + mcw.Name + qt + ")\n"
-        IF vTrackDen > 0 THEN
-            ' Track click between the arrows: page toward the click. Recompute
-            ' the thumb row exactly as the View does, then compare.
-            s = s + "            ELSEIF mcRelY" + mcIStr + " >= 1 AND mcRelY" + mcIStr + " <= " + mcHs + " - 2 THEN\n"
-            s = s + "                DIM sbThm" + mcIStr + " AS INTEGER = 1 + ((m." + mcw.Name + "_Val - " + mcSbMin + ") * (" + mcHs + " - 3)) / " + strconv.Itoa(sbRange) + "\n"
-            s = s + "                IF sbThm" + mcIStr + " < 1 THEN sbThm" + mcIStr + " = 1\n"
-            s = s + "                IF sbThm" + mcIStr + " > " + mcHs + " - 2 THEN sbThm" + mcIStr + " = " + mcHs + " - 2\n"
-            s = s + "                IF mcRelY" + mcIStr + " < sbThm" + mcIStr + " THEN\n"
-            s = s + "                    m." + mcw.Name + "_Val = m." + mcw.Name + "_Val - " + strconv.Itoa(vPage) + "\n"
-            s = s + "                    IF m." + mcw.Name + "_Val < " + mcSbMin + " THEN m." + mcw.Name + "_Val = " + mcSbMin + "\n"
-            s = s + "                    dispatchChange(" + qt + mcw.Name + qt + ")\n"
-            s = s + "                END IF\n"
-            s = s + "                IF mcRelY" + mcIStr + " > sbThm" + mcIStr + " THEN\n"
-            s = s + "                    m." + mcw.Name + "_Val = m." + mcw.Name + "_Val + " + strconv.Itoa(vPage) + "\n"
-            s = s + "                    IF m." + mcw.Name + "_Val > " + mcSbMax + " THEN m." + mcw.Name + "_Val = " + mcSbMax + "\n"
-            s = s + "                    dispatchChange(" + qt + mcw.Name + qt + ")\n"
-            s = s + "                END IF\n"
-        END IF
+        s = s + "            ELSEIF sbkP" + mcIStr + " = 2 THEN\n"
+        s = s + "                m." + mcw.Name + "_Val = m." + mcw.Name + "_Val - " + strconv.Itoa(vPage) + "\n"
+        s = s + "                IF m." + mcw.Name + "_Val < " + mcSbMin + " THEN m." + mcw.Name + "_Val = " + mcSbMin + "\n"
+        s = s + "                dispatchChange(" + qt + mcw.Name + qt + ")\n"
+        s = s + "            ELSEIF sbkP" + mcIStr + " = 4 THEN\n"
+        s = s + "                m." + mcw.Name + "_Val = m." + mcw.Name + "_Val + " + strconv.Itoa(vPage) + "\n"
+        s = s + "                IF m." + mcw.Name + "_Val > " + mcSbMax + " THEN m." + mcw.Name + "_Val = " + mcSbMax + "\n"
+        s = s + "                dispatchChange(" + qt + mcw.Name + qt + ")\n"
+        s = s + "            ELSEIF sbkP" + mcIStr + " = 3 THEN\n"
+        s = s + "                m._sbDrag = " + mcIStr + "\n"
+        s = s + "                m._sbGrab = 0\n"
         s = s + "            END IF\n"
     ELSE
         DIM hTrackDen AS INTEGER = mcw.W - 3
@@ -173,28 +151,20 @@ END FUNCTION
 FUNCTION scrollBarEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
     DIM s AS STRING = ""
     IF strings.ToLower(wv.Orient) = "v" THEN
-        DIM svH AS STRING = strconv.Itoa(wv.H)
+        DIM svH AS STRING = rtH(wv, wv.H)
         DIM svMin AS STRING = strconv.Itoa(wv.Min)
         DIM svRng AS STRING = strconv.Itoa(wv.Max - wv.Min)
         IF wv.Max - wv.Min <= 0 THEN svRng = "1"
-        s = s + "    DIM svThumb" + sfx + " AS INTEGER = 1 + ((m." + wv.Name + "_Val - " + svMin + ") * (" + svH + " - 3)) / " + svRng + "\n"
-        s = s + "    IF svThumb" + sfx + " < 1 THEN svThumb" + sfx + " = 1\n"
-        s = s + "    IF svThumb" + sfx + " > " + svH + " - 2 THEN svThumb" + sfx + " = " + svH + " - 2\n"
-        s = s + "    DIM svraw" + sfx + " AS STRING = " + qt + qt + "\n"
-        s = s + "    DIM svi" + sfx + " AS INTEGER\n"
-        s = s + "    FOR svi" + sfx + " = 0 TO " + svH + " - 1\n"
-        s = s + "        DIM svGlyph" + sfx + " AS STRING = " + qt + "│" + qt + "\n"
-        s = s + "        IF svi" + sfx + " = 0 THEN svGlyph" + sfx + " = " + qt + "▲" + qt + "\n"
-        s = s + "        IF svi" + sfx + " = " + svH + " - 1 THEN svGlyph" + sfx + " = " + qt + "▼" + qt + "\n"
-        s = s + "        IF svi" + sfx + " = svThumb" + sfx + " THEN svGlyph" + sfx + " = " + qt + "█" + qt + "\n"
-        s = s + "        IF svi" + sfx + " > 0 THEN svraw" + sfx + " = svraw" + sfx + " + " + qt + "\\n" + qt + "\n"
-        s = s + "        svraw" + sfx + " = svraw" + sfx + " + svGlyph" + sfx + "\n"
-        s = s + "    NEXT svi" + sfx + "\n"
+        ' Drawn by the shared runtime (a Panel's scrollbar is the same bar).
+        s = s + "    DIM svT" + sfx + " AS INTEGER\n"
+        s = s + "    DIM svL" + sfx + " AS INTEGER\n"
+        s = s + "    svT" + sfx + ", svL" + sfx + " = _sbThumb(" + svH + " - 2, m." + wv.Name + "_Val - " + svMin + ", " + svRng + ", 1)\n"
+        s = s + "    DIM svraw" + sfx + " AS STRING = _sbVView(" + svH + ", svT" + sfx + ", svL" + sfx + ", " + qt + "│" + qt + ")\n"
         s = s + "    DIM vw" + sfx + " AS STRING = compFocusView(svraw" + sfx + ", m.Focus = " + sfx + ", m.Hover = " + sfx + ")\n"
         s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
         RETURN s
     END IF
-    DIM hwStr AS STRING = strconv.Itoa(wv.W - 2)
+    DIM hwStr AS STRING = rtW(wv, wv.W - 2)
     IF wv.W - 2 < 1 THEN hwStr = "1"
     DIM hMinStr AS STRING = strconv.Itoa(wv.Min)
     DIM hRngStr AS STRING = strconv.Itoa(wv.Max - wv.Min)
@@ -208,40 +178,75 @@ FUNCTION scrollBarEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys 
     RETURN s
 END FUNCTION
 
-FUNCTION scrollBarEmitViewVert(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, qt AS STRING) AS STRING
-    DIM svH AS STRING = strconv.Itoa(wv.H)
-    DIM svMin AS STRING = strconv.Itoa(wv.Min)
-    DIM svRng AS STRING = strconv.Itoa(wv.Max - wv.Min)
-    IF wv.Max - wv.Min <= 0 THEN svRng = "1"
+' scrollBarEmitRuntime — the vertical bar itself, emitted once per form that
+' draws one: a vertical ScrollBar widget, or a Panel / TabStrip page with
+' more content than rows (live.dbas, "Container scrollbars"). One thumb
+' geometry (_sbThumb) serves the drawing (_sbVView), the hit-test (_sbPart)
+' and the drag (_sbDragPos), so the three cannot disagree.
+FUNCTION scrollBarEmitRuntime(qt AS STRING) AS STRING
     DIM s AS STRING = ""
-    s = s + "    DIM svi" + sfx + " AS INTEGER\n"
-    s = s + "    DIM svThumb" + sfx + " AS INTEGER = 1 + ((m." + wv.Name + "_Val - " + svMin + ") * (" + svH + " - 3)) / " + svRng + "\n"
-    s = s + "    IF svThumb" + sfx + " < 1 THEN svThumb" + sfx + " = 1\n"
-    s = s + "    IF svThumb" + sfx + " > " + svH + " - 2 THEN svThumb" + sfx + " = " + svH + " - 2\n"
-    s = s + "    FOR svi" + sfx + " = 0 TO " + svH + " - 1\n"
-    s = s + "        DIM svGlyph" + sfx + " AS STRING = " + qt + "│" + qt + "\n"
-    s = s + "        IF svi" + sfx + " = 0 THEN svGlyph" + sfx + " = " + qt + "▲" + qt + "\n"
-    s = s + "        IF svi" + sfx + " = " + svH + " - 1 THEN svGlyph" + sfx + " = " + qt + "▼" + qt + "\n"
-    s = s + "        IF svi" + sfx + " = svThumb" + sfx + " THEN svGlyph" + sfx + " = " + qt + "█" + qt + "\n"
-    ' Focus arrow dropped: the glyph column renders at X (matches the
-    ' designer's scrollBarVisibleLines); no leading >/space on any row.
-    s = s + "        DIM svY" + sfx + " AS INTEGER = " + ys + " + svi" + sfx + "\n"
-    s = s + "        IF svY" + sfx + " >= 0 AND svY" + sfx + " < LEN(rows) THEN rows[svY" + sfx + "] = overlayFocus(rows[svY" + sfx + "], " + xs + ", svGlyph" + sfx + ", m.Focus = " + sfx + ", m.Hover = " + sfx + ")\n"
-    s = s + "    NEXT svi" + sfx + "\n"
-    RETURN s
-END FUNCTION
-
-' H (horizontal) — single-row View body: "◄──█──►".
-FUNCTION scrollBarEmitViewHoriz(wv AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
-    DIM hwStr AS STRING = strconv.Itoa(wv.W - 2)
-    IF wv.W - 2 < 1 THEN hwStr = "1"
-    DIM hMinStr AS STRING = strconv.Itoa(wv.Min)
-    DIM hRngStr AS STRING = strconv.Itoa(wv.Max - wv.Min)
-    IF wv.Max - wv.Min <= 0 THEN hRngStr = "1"
-    DIM s AS STRING = ""
-    s = s + "    DIM hThumb" + sfx + " AS INTEGER = (m." + wv.Name + "_Val - " + hMinStr + ") * (" + hwStr + " - 1) / " + hRngStr + "\n"
-    s = s + "    IF hThumb" + sfx + " < 0 THEN hThumb" + sfx + " = 0\n"
-    s = s + "    IF hThumb" + sfx + " > " + hwStr + " - 1 THEN hThumb" + sfx + " = " + hwStr + " - 1\n"
-    s = s + "    body" + sfx + " = " + qt + "◄" + qt + " + strings.Repeat(" + qt + "─" + qt + ", hThumb" + sfx + ") + " + qt + "█" + qt + " + strings.Repeat(" + qt + "─" + qt + ", " + hwStr + " - 1 - hThumb" + sfx + ") + " + qt + "►" + qt + "\n"
+    s = s + "\n"
+    s = s + "' _sbThumb — the thumb of a vertical scrollbar on a track of `track` cells:\n"
+    s = s + "' (first cell, length). The bar stands for `vis` rows out of maxPos + vis,\n"
+    s = s + "' scrolled to pos (0 .. maxPos), so the thumb is as long as the share shown.\n"
+    s = s + "FUNCTION _sbThumb(track AS INTEGER, pos AS INTEGER, maxPos AS INTEGER, vis AS INTEGER) AS (INTEGER, INTEGER)\n"
+    s = s + "    IF track < 1 THEN RETURN 0, 0\n"
+    s = s + "    IF maxPos < 1 THEN RETURN 0, track\n"
+    s = s + "    DIM ln AS INTEGER = (track * vis) / (maxPos + vis)\n"
+    s = s + "    IF ln < 1 THEN ln = 1\n"
+    s = s + "    IF ln > track THEN ln = track\n"
+    s = s + "    DIM top AS INTEGER = (pos * (track - ln)) / maxPos\n"
+    s = s + "    IF top > track - ln THEN top = track - ln\n"
+    s = s + "    IF top < 0 THEN top = 0\n"
+    s = s + "    RETURN top, ln\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _sbVView — an h-row vertical scrollbar: ▲, the track (drawn with the\n"
+    s = s + "' glyph given) with its thumb, ▼.\n"
+    s = s + "FUNCTION _sbVView(h AS INTEGER, top AS INTEGER, ln AS INTEGER, track AS STRING) AS STRING\n"
+    s = s + "    DIM out AS STRING = " + qt + qt + "\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO h - 1\n"
+    s = s + "        DIM g AS STRING = track\n"
+    s = s + "        IF i >= 1 + top AND i < 1 + top + ln THEN g = " + qt + "█" + qt + "\n"
+    s = s + "        IF i = 0 THEN g = " + qt + "▲" + qt + "\n"
+    s = s + "        IF i = h - 1 THEN g = " + qt + "▼" + qt + "\n"
+    s = s + "        IF i > 0 THEN out = out + " + qt + "\\n" + qt + "\n"
+    s = s + "        out = out + g\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN out\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _sbPart — what row `rel` of that bar is: 1 the ▲, 2 the track above the\n"
+    s = s + "' thumb, 3 the thumb, 4 the track below it, 5 the ▼; 0 when off the bar.\n"
+    s = s + "FUNCTION _sbPart(rel AS INTEGER, h AS INTEGER, top AS INTEGER, ln AS INTEGER) AS INTEGER\n"
+    s = s + "    IF rel < 0 OR rel >= h THEN RETURN 0\n"
+    s = s + "    IF rel = 0 THEN RETURN 1\n"
+    s = s + "    IF rel = h - 1 THEN RETURN 5\n"
+    s = s + "    IF rel < 1 + top THEN RETURN 2\n"
+    s = s + "    IF rel >= 1 + top + ln THEN RETURN 4\n"
+    s = s + "    RETURN 3\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _sbDragPos — the position that puts the thumb cell grabbed (`grab` cells\n"
+    s = s + "' below the thumb's first) on row `rel` of the bar, within 0 .. maxPos.\n"
+    s = s + "FUNCTION _sbDragPos(rel AS INTEGER, h AS INTEGER, grab AS INTEGER, maxPos AS INTEGER, vis AS INTEGER) AS INTEGER\n"
+    s = s + "    DIM top AS INTEGER\n"
+    s = s + "    DIM ln AS INTEGER\n"
+    s = s + "    top, ln = _sbThumb(h - 2, 0, maxPos, vis)\n"
+    s = s + "    DIM span AS INTEGER = h - 2 - ln\n"
+    s = s + "    IF span < 1 OR maxPos < 1 THEN RETURN 0\n"
+    s = s + "    top = rel - 1 - grab\n"
+    s = s + "    IF top < 0 THEN top = 0\n"
+    s = s + "    IF top > span THEN top = span\n"
+    s = s + "    RETURN (top * maxPos + span / 2) / span\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _sbClamp — a scroll position kept within 0 .. maxPos.\n"
+    s = s + "FUNCTION _sbClamp(pos AS INTEGER, maxPos AS INTEGER) AS INTEGER\n"
+    s = s + "    IF pos > maxPos THEN pos = maxPos\n"
+    s = s + "    IF pos < 0 THEN pos = 0\n"
+    s = s + "    RETURN pos\n"
+    s = s + "END FUNCTION\n"
     RETURN s
 END FUNCTION

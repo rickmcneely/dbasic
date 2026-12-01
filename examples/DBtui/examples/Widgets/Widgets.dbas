@@ -51,10 +51,14 @@ TYPE Model
     DIM _formH AS INTEGER
     DIM _maximized AS BOOLEAN
     DIM _minimized AS BOOLEAN
+    DIM _sbDrag AS INTEGER
+    DIM _sbGrab AS INTEGER
     DIM textinput1_ti AS textinput.Model
     DIM checkbox1_Val AS BOOLEAN
     DIM radiobutton1_Val AS BOOLEAN
     DIM combobox1_cb AS list.Model
+    DIM combobox1_Open AS BOOLEAN
+    DIM combobox1_Prev AS INTEGER
     DIM listbox1_lb AS list.Model
     DIM progressbar1_pb AS progress.Model
     DIM scrollbar1_Val AS INTEGER
@@ -63,6 +67,8 @@ TYPE Model
     DIM tree1_Collapsed AS []BOOLEAN
     DIM textarea1_ta AS textarea.Model
     DIM propgrid1_tbl AS table.Model
+    DIM propgrid1_ed AS textinput.Model
+    DIM propgrid1_Editing AS BOOLEAN
     DIM scrollpanel1_vp AS viewport.Model
     DIM dialog1_Active AS BOOLEAN
     DIM dialog1_Idx    AS INTEGER
@@ -138,6 +144,35 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             END IF
             RETURN m, NIL
         END IF
+        IF m.combobox1_Open AND kpdK <> "ctrl+c" THEN
+            IF kpdK = "up" OR kpdK = "down" OR kpdK = "home" OR kpdK = "end" OR kpdK = "pgup" OR kpdK = "pgdown" THEN
+                DIM cbKC5 AS tea.Cmd
+                m.combobox1_cb, cbKC5 = m.combobox1_cb.Update(msg)
+                _ = cbKC5
+            ELSEIF kpdK = "esc" THEN
+                m.combobox1_cb.Select(m.combobox1_Prev)
+                m.combobox1_Open = FALSE
+            ELSEIF kpdK = "enter" OR kpdK = "space" OR kpdK = "tab" OR kpdK = "shift+tab" THEN
+                m.combobox1_Open = FALSE
+                IF m.combobox1_cb.Index() <> m.combobox1_Prev THEN dispatchChange("combobox1")
+            END IF
+            IF kpdK <> "tab" AND kpdK <> "shift+tab" THEN RETURN m, NIL
+        END IF
+        IF m.propgrid1_Editing THEN
+            IF kpdK = "enter" OR kpdK = "tab" OR kpdK = "shift+tab" THEN
+                DIM pgOkK12 AS BOOLEAN
+                m.propgrid1_tbl, pgOkK12 = _pgSet(m.propgrid1_tbl, m.propgrid1_ed.Value())
+                m.propgrid1_Editing = FALSE
+                IF pgOkK12 THEN dispatchChange("propgrid1")
+            ELSEIF kpdK = "esc" THEN
+                m.propgrid1_Editing = FALSE
+            ELSE
+                DIM pgKC12 AS tea.Cmd
+                m.propgrid1_ed, pgKC12 = m.propgrid1_ed.Update(msg)
+                _ = pgKC12
+            END IF
+            IF kpdK <> "tab" AND kpdK <> "shift+tab" THEN RETURN m, NIL
+        END IF
     END IF
     DIM mc AS tea.MouseClickMsg
     DIM mcOk AS BOOLEAN
@@ -199,6 +234,29 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 RETURN m, NIL
             END IF
         END IF
+        IF m.combobox1_Open THEN
+            IF mc.X >= _cbPX AND mc.X < _cbPX + _cbPW AND mc.Y >= _cbPY AND mc.Y < _cbPY + _cbPH THEN
+                DIM cbRel5 AS INTEGER = mc.Y - _cbPY - 1
+                DIM cbPP5 AS INTEGER = m.combobox1_cb.Paginator.PerPage
+                DIM cbTgt5 AS INTEGER = m.combobox1_cb.Paginator.Page * cbPP5 + cbRel5
+                IF cbRel5 >= 0 AND cbRel5 < cbPP5 AND cbTgt5 < LEN(m.combobox1_cb.VisibleItems()) THEN
+                    m.combobox1_cb.Select(cbTgt5)
+                    m.combobox1_Open = FALSE
+                    IF m.combobox1_cb.Index() <> m.combobox1_Prev THEN dispatchChange("combobox1")
+                END IF
+                RETURN m, NIL
+            END IF
+            m.combobox1_cb.Select(m.combobox1_Prev)
+            m.combobox1_Open = FALSE
+            IF mc.X >= 2 AND mc.X < 2 + 16 AND mc.Y >= 6 AND mc.Y < 6 + 1 THEN RETURN m, NIL
+        END IF
+        IF m.propgrid1_Editing THEN
+            DIM pgOkC12 AS BOOLEAN
+            m.propgrid1_tbl, pgOkC12 = _pgSet(m.propgrid1_tbl, m.propgrid1_ed.Value())
+            m.propgrid1_Editing = FALSE
+            IF pgOkC12 THEN dispatchChange("propgrid1")
+        END IF
+        m._sbDrag = 0 - 1
         IF mc.X >= 0 AND mc.X < 0 + 80 AND mc.Y >= 0 AND mc.Y < 0 + 1 THEN
             m.Focus = 15
             syncFocusComp(@m)
@@ -214,23 +272,39 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 30 AND mc.X < 30 + 16 AND mc.Y >= 14 AND mc.Y < 14 + 7 THEN
             m.Focus = 13
             syncFocusComp(@m)
-            IF mc.X - 30 = 14 AND mc.Y - 14 >= 1 AND mc.Y - 14 <= 4 THEN
-                IF mc.Y - 14 = 1 THEN
-                    m.scrollpanel1_vp.ScrollUp(1)
-                ELSEIF mc.Y - 14 = 4 THEN
-                    m.scrollpanel1_vp.ScrollDown(1)
+            IF mc.X = (30 + 14) AND mc.Y >= (14 + 1) AND mc.Y < (14 + 1) + 4 THEN
+                DIM gvT13 AS INTEGER
+                DIM gvL13 AS INTEGER
+                gvT13, gvL13 = _sbThumb(4 - 2, m.scrollpanel1_vp.YOffset(), (m.scrollpanel1_vp.TotalLineCount() - 4), 4)
+                DIM gvP13 AS INTEGER = _sbPart(mc.Y - (14 + 1), 4, gvT13, gvL13)
+                DIM gvN13 AS INTEGER = m.scrollpanel1_vp.YOffset()
+                IF gvP13 = 1 THEN gvN13 = gvN13 - 1
+                IF gvP13 = 5 THEN gvN13 = gvN13 + 1
+                IF gvP13 = 2 THEN gvN13 = gvN13 - 4
+                IF gvP13 = 4 THEN gvN13 = gvN13 + 4
+                IF gvP13 = 3 THEN
+                    m._sbDrag = 13
+                    m._sbGrab = mc.Y - (14 + 1) - 1 - gvT13
                 ELSE
-                    m.scrollpanel1_vp.SetYOffset(((mc.Y - 14 - 2) * 8) / 1)
+                    m.scrollpanel1_vp.SetYOffset(_sbClamp(gvN13, (m.scrollpanel1_vp.TotalLineCount() - 4)))
                 END IF
                 RETURN m, NIL
             END IF
-            IF mc.Y - 14 = 5 AND mc.X - 30 >= 1 AND mc.X - 30 <= 13 THEN
-                IF mc.X - 30 = 1 THEN
-                    m.scrollpanel1_vp.ScrollLeft(1)
-                ELSEIF mc.X - 30 = 13 THEN
-                    m.scrollpanel1_vp.ScrollRight(1)
+            IF mc.Y = (14 + 5) AND mc.X >= (30 + 1) AND mc.X < (30 + 1) + 13 THEN
+                DIM ghT13 AS INTEGER
+                DIM ghL13 AS INTEGER
+                ghT13, ghL13 = _sbThumb(13 - 2, m.scrollpanel1_vp.XOffset(), (15 - 13), 13)
+                DIM ghP13 AS INTEGER = _sbPart(mc.X - (30 + 1), 13, ghT13, ghL13)
+                DIM ghN13 AS INTEGER = m.scrollpanel1_vp.XOffset()
+                IF ghP13 = 1 THEN ghN13 = ghN13 - 1
+                IF ghP13 = 5 THEN ghN13 = ghN13 + 1
+                IF ghP13 = 2 THEN ghN13 = ghN13 - 13
+                IF ghP13 = 4 THEN ghN13 = ghN13 + 13
+                IF ghP13 = 3 THEN
+                    m._sbDrag = 29
+                    m._sbGrab = mc.X - (30 + 1) - 1 - ghT13
                 ELSE
-                    m.scrollpanel1_vp.SetXOffset(((mc.X - 30 - 2) * 2) / 10)
+                    m.scrollpanel1_vp.SetXOffset(_sbClamp(ghN13, (15 - 13)))
                 END IF
                 RETURN m, NIL
             END IF
@@ -240,12 +314,24 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 56 AND mc.X < 56 + 24 AND mc.Y >= 7 AND mc.Y < 7 + 5 THEN
             m.Focus = 12
             syncFocusComp(@m)
+            DIM pgRow12 AS INTEGER = _pgRowAt(m.propgrid1_tbl, mc.Y - 7)
+            IF pgRow12 >= 0 THEN
+                IF pgRow12 = m.propgrid1_tbl.Cursor() THEN
+                    m.propgrid1_ed = _pgEdit(m.propgrid1_tbl, m.propgrid1_ed)
+                    m.propgrid1_Editing = TRUE
+                ELSE
+                    m.propgrid1_tbl.SetCursor(pgRow12)
+                    dispatchChange("propgrid1")
+                END IF
+            END IF
             _ = mc
             RETURN m, NIL
         END IF
         IF mc.X >= 56 AND mc.X < 56 + 22 AND mc.Y >= 1 AND mc.Y < 1 + 5 THEN
             m.Focus = 11
             syncFocusComp(@m)
+            m.textarea1_ta.BeginSelection(mc.X - 56, mc.Y - 1)
+            m.textarea1_ta.EndSelection()
             _ = mc
             RETURN m, NIL
         END IF
@@ -254,6 +340,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             syncFocusComp(@m)
             DIM tmRel10 AS INTEGER = mc.Y - 7
             DIM tmVis10 AS []INTEGER = treeVisibleRows(tree1_depths(), m.tree1_Collapsed)
+            tmRel10 = tmRel10 + _treeTop(tmVis10, m.tree1_Val, 6)
             IF tmRel10 >= 0 AND tmRel10 < LEN(tmVis10) THEN
                 DIM tmIdx10 AS INTEGER = tmVis10[tmRel10]
                 m.tree1_Val = tmIdx10
@@ -295,27 +382,27 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 2 AND mc.X < 2 + 1 AND mc.Y >= 10 AND mc.Y < 10 + 8 THEN
             m.Focus = 8
             syncFocusComp(@m)
-            DIM mcRelY8 AS INTEGER = mc.Y - 10
-            IF mcRelY8 = 0 THEN
+            DIM sbkT8 AS INTEGER
+            DIM sbkL8 AS INTEGER
+            sbkT8, sbkL8 = _sbThumb(8 - 2, m.scrollbar1_Val - 0, 100, 1)
+            DIM sbkP8 AS INTEGER = _sbPart(mc.Y - 10, 8, sbkT8, sbkL8)
+            IF sbkP8 = 1 THEN
                 IF m.scrollbar1_Val > 0 THEN m.scrollbar1_Val = m.scrollbar1_Val - 1
                 dispatchChange("scrollbar1")
-            ELSEIF mcRelY8 = 8 - 1 THEN
+            ELSEIF sbkP8 = 5 THEN
                 IF m.scrollbar1_Val < 100 THEN m.scrollbar1_Val = m.scrollbar1_Val + 1
                 dispatchChange("scrollbar1")
-            ELSEIF mcRelY8 >= 1 AND mcRelY8 <= 8 - 2 THEN
-                DIM sbThm8 AS INTEGER = 1 + ((m.scrollbar1_Val - 0) * (8 - 3)) / 100
-                IF sbThm8 < 1 THEN sbThm8 = 1
-                IF sbThm8 > 8 - 2 THEN sbThm8 = 8 - 2
-                IF mcRelY8 < sbThm8 THEN
-                    m.scrollbar1_Val = m.scrollbar1_Val - 20
-                    IF m.scrollbar1_Val < 0 THEN m.scrollbar1_Val = 0
-                    dispatchChange("scrollbar1")
-                END IF
-                IF mcRelY8 > sbThm8 THEN
-                    m.scrollbar1_Val = m.scrollbar1_Val + 20
-                    IF m.scrollbar1_Val > 100 THEN m.scrollbar1_Val = 100
-                    dispatchChange("scrollbar1")
-                END IF
+            ELSEIF sbkP8 = 2 THEN
+                m.scrollbar1_Val = m.scrollbar1_Val - 20
+                IF m.scrollbar1_Val < 0 THEN m.scrollbar1_Val = 0
+                dispatchChange("scrollbar1")
+            ELSEIF sbkP8 = 4 THEN
+                m.scrollbar1_Val = m.scrollbar1_Val + 20
+                IF m.scrollbar1_Val > 100 THEN m.scrollbar1_Val = 100
+                dispatchChange("scrollbar1")
+            ELSEIF sbkP8 = 3 THEN
+                m._sbDrag = 8
+                m._sbGrab = 0
             END IF
             RETURN m, NIL
         END IF
@@ -352,7 +439,9 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 2 AND mc.X < 2 + 16 AND mc.Y >= 6 AND mc.Y < 6 + 1 THEN
             m.Focus = 5
             syncFocusComp(@m)
-            _ = mc
+            m.combobox1_Prev = m.combobox1_cb.Index()
+            m.combobox1_cb.SetHeight(_cbRows(LEN(m.combobox1_cb.Items())))
+            m.combobox1_Open = TRUE
             RETURN m, NIL
         END IF
         IF mc.X >= 2 AND mc.X < 2 + 14 AND mc.Y >= 5 AND mc.Y < 5 + 1 THEN
@@ -372,6 +461,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 2 AND mc.X < 2 + 16 AND mc.Y >= 3 AND mc.Y < 3 + 1 THEN
             m.Focus = 2
             syncFocusComp(@m)
+            m.textinput1_ti = _tiClickAt(m.textinput1_ti, mc.X - 2)
             _ = mc
             RETURN m, NIL
         END IF
@@ -392,6 +482,19 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM mmOk AS BOOLEAN
     mm, mmOk = msg.(tea.MouseMotionMsg)
     IF mmOk THEN
+        IF m._sbDrag >= 0 AND mm.Button <> tea.MouseLeft THEN m._sbDrag = 0 - 1
+        IF m._sbDrag >= 0 THEN
+            IF m._sbDrag = 8 THEN
+                DIM sbdV8 AS INTEGER = 0 + _sbDragPos(mm.Y - 10, 8, m._sbGrab, 100, 1)
+                IF sbdV8 <> m.scrollbar1_Val THEN
+                    m.scrollbar1_Val = sbdV8
+                    dispatchChange("scrollbar1")
+                END IF
+            END IF
+            IF m._sbDrag = 13 THEN m.scrollpanel1_vp.SetYOffset(_sbDragPos(mm.Y - (14 + 1), 4, m._sbGrab, (m.scrollpanel1_vp.TotalLineCount() - 4), 4))
+            IF m._sbDrag = 29 THEN m.scrollpanel1_vp.SetXOffset(_sbDragPos(mm.X - (30 + 1), 13, m._sbGrab, (15 - 13), 13))
+            RETURN m, NIL
+        END IF
         DIM mmHit AS INTEGER = 0 - 1
         IF mmHit < 0 AND mm.X >= 0 AND mm.X < 0 + 80 AND mm.Y >= 0 AND mm.Y < 0 + 1 THEN mmHit = 15
         IF mmHit < 0 AND mm.X >= 56 AND mm.X < 56 + 22 AND mm.Y >= 14 AND mm.Y < 14 + 1 THEN mmHit = 14
@@ -432,6 +535,14 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM mwOk AS BOOLEAN
     mw, mwOk = msg.(tea.MouseWheelMsg)
     IF mwOk THEN
+        IF m.combobox1_Open THEN
+            IF mw.Button = tea.MouseWheelUp THEN
+                m.combobox1_cb.CursorUp()
+            ELSE
+                m.combobox1_cb.CursorDown()
+            END IF
+            RETURN m, NIL
+        END IF
         IF mw.X >= 30 AND mw.X < 30 + 16 AND mw.Y >= 14 AND mw.Y < 14 + 7 THEN
             DIM wwc13 AS tea.Cmd
             m.scrollpanel1_vp, wwc13 = m.scrollpanel1_vp.Update(msg)
@@ -439,9 +550,15 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             RETURN m, NIL
         END IF
         IF mw.X >= 56 AND mw.X < 56 + 24 AND mw.Y >= 7 AND mw.Y < 7 + 5 THEN
-            DIM wwc12 AS tea.Cmd
-            m.propgrid1_tbl, wwc12 = m.propgrid1_tbl.Update(msg)
-            _ = wwc12
+            IF NOT m.propgrid1_Editing THEN
+                DIM pgWP12 AS INTEGER = m.propgrid1_tbl.Cursor()
+                IF mw.Button = tea.MouseWheelUp THEN
+                    m.propgrid1_tbl.MoveUp(1)
+                ELSE
+                    m.propgrid1_tbl.MoveDown(1)
+                END IF
+                IF m.propgrid1_tbl.Cursor() <> pgWP12 THEN dispatchChange("propgrid1")
+            END IF
             RETURN m, NIL
         END IF
         IF mw.X >= 30 AND mw.X < 30 + 24 AND mw.Y >= 7 AND mw.Y < 7 + 6 THEN
@@ -501,6 +618,14 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         _ = mw
         RETURN m, NIL
     END IF
+    DIM mrl AS tea.MouseReleaseMsg
+    DIM mrlOk AS BOOLEAN
+    mrl, mrlOk = msg.(tea.MouseReleaseMsg)
+    IF mrlOk THEN
+        m._sbDrag = 0 - 1
+        _ = mrl
+        RETURN m, NIL
+    END IF
     DIM k AS tea.KeyPressMsg
     DIM kOk AS BOOLEAN
     k, kOk = msg.(tea.KeyPressMsg)
@@ -553,11 +678,12 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             RETURN m, NIL
         END IF
         IF m.Focus = 5 THEN
-            DIM cCmd5 AS tea.Cmd
-            DIM prevI5 AS INTEGER = m.combobox1_cb.Index()
-            m.combobox1_cb, cCmd5 = m.combobox1_cb.Update(msg)
-            IF m.combobox1_cb.Index() <> prevI5 THEN dispatchChange("combobox1")
-            RETURN m, cCmd5
+            IF key = "enter" OR key = "space" OR key = "down" THEN
+                m.combobox1_Prev = m.combobox1_cb.Index()
+                m.combobox1_cb.SetHeight(_cbRows(LEN(m.combobox1_cb.Items())))
+                m.combobox1_Open = TRUE
+            END IF
+            RETURN m, NIL
         END IF
         IF m.Focus = 6 THEN
             DIM cCmd6 AS tea.Cmd
@@ -639,6 +765,11 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         END IF
         IF m.Focus = 12 THEN
             DIM cCmd12 AS tea.Cmd
+            IF (key = "enter" OR key = "f2") AND LEN(m.propgrid1_tbl.Rows()) > 0 THEN
+                m.propgrid1_ed = _pgEdit(m.propgrid1_tbl, m.propgrid1_ed)
+                m.propgrid1_Editing = TRUE
+                RETURN m, NIL
+            END IF
             DIM prevC12 AS INTEGER = m.propgrid1_tbl.Cursor()
             m.propgrid1_tbl, cCmd12 = m.propgrid1_tbl.Update(msg)
             IF m.propgrid1_tbl.Cursor() <> prevC12 THEN dispatchChange("propgrid1")
@@ -698,24 +829,24 @@ END FUNCTION
 FUNCTION _vgutter(row AS INTEGER, vis AS INTEGER, top AS INTEGER, total AS INTEGER) AS STRING
     IF row = 0 THEN RETURN "▲"
     IF row = vis - 1 THEN RETURN "▼"
-    DIM track AS INTEGER = vis - 2
-    IF track < 1 OR total <= vis THEN RETURN "░"
-    DIM maxTop AS INTEGER = total - vis
-    IF maxTop < 1 THEN maxTop = 1
-    DIM thumb AS INTEGER = (top * (track - 1)) / maxTop
-    IF thumb < 0 THEN thumb = 0
-    IF thumb > track - 1 THEN thumb = track - 1
-    IF (row - 1) = thumb THEN RETURN "█"
+    IF total <= vis THEN RETURN "░"
+    DIM t AS INTEGER
+    DIM ln AS INTEGER
+    t, ln = _sbThumb(vis - 2, top, total - vis, vis)
+    IF row - 1 >= t AND row - 1 < t + ln THEN RETURN "█"
     RETURN "░"
 END FUNCTION
 
-FUNCTION _hbar(width AS INTEGER, thumb AS INTEGER) AS STRING
+FUNCTION _hbar(width AS INTEGER, pos AS INTEGER, maxPos AS INTEGER) AS STRING
     IF width < 3 THEN RETURN strings.Repeat("─", width)
-    DIM track AS INTEGER = width - 2
+    DIM t AS INTEGER
+    DIM ln AS INTEGER
+    t, ln = _sbThumb(width - 2, pos, maxPos, width)
+    IF maxPos < 1 THEN ln = 0
     DIM out AS STRING = "◀"
     DIM i AS INTEGER
-    FOR i = 0 TO track - 1
-        IF i = thumb THEN
+    FOR i = 0 TO width - 3
+        IF i >= t AND i < t + ln THEN
             out = out + "█"
         ELSE
             out = out + "░"
@@ -728,8 +859,8 @@ END FUNCTION
 SUB _formSize(m AS POINTER TO Model)
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     IF m._maximized THEN
         m._formW = w
         m._formH = h
@@ -765,8 +896,8 @@ END FUNCTION
 FUNCTION (m AS Model) View() AS tea.View
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     DIM fullView AS STRING = _blankCanvas(w, h)
     DIM body0 AS STRING
     body0 = "[ Button ]"
@@ -794,25 +925,16 @@ FUNCTION (m AS Model) View() AS tea.View
     END IF
     DIM vw4 AS STRING = compFocusView(body4, m.Focus = 4, m.Hover = 4)
     DIM ly4 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw4).X(2).Y(5).Z(14)
-    DIM vw5 AS STRING = m.combobox1_cb.View()
+    DIM vw5 AS STRING = compFocusView(_cbBody(m.combobox1_cb, 16), m.Focus = 5 OR m.combobox1_Open, m.Hover = 5)
     DIM ly5 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw5).X(2).Y(6).Z(15)
     DIM vw6 AS STRING = m.listbox1_lb.View()
     DIM ly6 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw6).X(2).Y(7).Z(16)
     DIM vw7 AS STRING = m.progressbar1_pb.ViewAs(0.400)
     DIM ly7 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw7).X(2).Y(18).Z(17)
-    DIM svThumb8 AS INTEGER = 1 + ((m.scrollbar1_Val - 0) * (8 - 3)) / 100
-    IF svThumb8 < 1 THEN svThumb8 = 1
-    IF svThumb8 > 8 - 2 THEN svThumb8 = 8 - 2
-    DIM svraw8 AS STRING = ""
-    DIM svi8 AS INTEGER
-    FOR svi8 = 0 TO 8 - 1
-        DIM svGlyph8 AS STRING = "│"
-        IF svi8 = 0 THEN svGlyph8 = "▲"
-        IF svi8 = 8 - 1 THEN svGlyph8 = "▼"
-        IF svi8 = svThumb8 THEN svGlyph8 = "█"
-        IF svi8 > 0 THEN svraw8 = svraw8 + "\n"
-        svraw8 = svraw8 + svGlyph8
-    NEXT svi8
+    DIM svT8 AS INTEGER
+    DIM svL8 AS INTEGER
+    svT8, svL8 = _sbThumb(8 - 2, m.scrollbar1_Val - 0, 100, 1)
+    DIM svraw8 AS STRING = _sbVView(8, svT8, svL8, "│")
     DIM vw8 AS STRING = compFocusView(svraw8, m.Focus = 8, m.Hover = 8)
     DIM ly8 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw8).X(2).Y(10).Z(18)
     DIM tsItems9 AS []STRING
@@ -843,11 +965,12 @@ FUNCTION (m AS Model) View() AS tea.View
     DIM tnDep10 AS []INTEGER = tree1_depths()
     DIM tnLab10 AS []STRING = tree1_labels()
     DIM vwraw10 AS STRING = ""
+    DIM tnTop10 AS INTEGER = _treeTop(tnVis10, m.tree1_Val, 6)
     DIM tnR10 AS INTEGER
     FOR tnR10 = 0 TO 6 - 1
         DIM tnLine10 AS STRING = ""
-        IF tnR10 < LEN(tnVis10) THEN
-            DIM tnIdx10 AS INTEGER = tnVis10[tnR10]
+        IF tnTop10 + tnR10 < LEN(tnVis10) THEN
+            DIM tnIdx10 AS INTEGER = tnVis10[tnTop10 + tnR10]
             DIM tnD10 AS INTEGER = tnDep10[tnIdx10]
             DIM tnG10 AS STRING = "•"
             IF tree1_isParent(tnIdx10) THEN
@@ -865,8 +988,9 @@ FUNCTION (m AS Model) View() AS tea.View
     DIM ly10 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw10).X(30).Y(7).Z(20)
     DIM vw11 AS STRING = m.textarea1_ta.View()
     DIM ly11 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw11).X(56).Y(1).Z(21)
-    DIM vw12 AS STRING = m.propgrid1_tbl.View()
+    DIM vw12 AS STRING = _pgHead(_pgView(m.propgrid1_tbl, m.propgrid1_ed, m.propgrid1_Editing), m.Focus = 12)
     DIM ly12 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw12).X(56).Y(7).Z(22)
+    ly12 = _dbtuiTint(ly12, "220", "0")
     DIM spv13 AS STRING = m.scrollpanel1_vp.View()
     DIM spl13 AS []STRING = strings.Split(spv13, "\n")
     DIM spfin13 AS []STRING
@@ -879,10 +1003,10 @@ FUNCTION (m AS Model) View() AS tea.View
         spc13 = spc13 + _vgutter(spr13, 4, m.scrollpanel1_vp.YOffset(), 12)
         spfin13 = APPEND(spfin13, spc13)
     NEXT spr13
-    DIM sphth13 AS INTEGER = Int(m.scrollpanel1_vp.HorizontalScrollPercent() * 10.0)
-    spfin13 = APPEND(spfin13, _hbar(13, sphth13))
+    spfin13 = APPEND(spfin13, _hbar(13, m.scrollpanel1_vp.XOffset(), 15 - 13))
     DIM vw13 AS STRING = _frame(spfin13, 14, "─", "│", "╭", "╮", "╰", "╯", "POOP!", "right")
     DIM ly13 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw13).X(30).Y(14).Z(23)
+    ly13 = _dbtuiTint(ly13, "214", "16")
     DIM body15 AS STRING
     body15 = "01234567890123456789012345678901234567890123456789012345678901234567890123456789"
     DIM vw15 AS STRING = compFocusView(body15, m.Focus = 15, m.Hover = 15)
@@ -900,6 +1024,7 @@ FUNCTION (m AS Model) View() AS tea.View
     DIM baseLy AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(fullView)
     DIM cmpLy AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(baseLy, formLy, ly0, ly1, ly2, ly3, ly4, ly5, ly6, ly7, ly8, ly9, ly10, ly11, ly12, ly13, ly15)
     fullView = cmpLy.Render()
+    IF m.combobox1_Open THEN fullView = _cbCompose(fullView, m.combobox1_cb, 2, 6, 16, h)
     DIM dlgStr AS STRING = ""
     IF dlgStr = "" AND m.dialog1_Active THEN
         DIM btnsdialog1 AS []STRING
@@ -932,21 +1057,87 @@ FUNCTION (m AS Model) View() AS tea.View
     RETURN vw
 END FUNCTION
 
+' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only
+' on Windows, outside a Terminal session (WT_SESSION), not already
+' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our
+' own path found. Pure: everything it looks at is passed in.
+FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN
+    RETURN goos = "windows" AND wtSession = "" AND guard = "" AND wt <> "" AND exe <> ""
+END FUNCTION
+
+' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,
+' this program (exe) and its own arguments (args is os.Args: args[0] is
+' skipped). A ";" would end the command for wt, so it is escaped. Pure.
+FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING
+    DIM full AS []STRING
+    full = APPEND(full, wt)
+    full = APPEND(full, "--size")
+    full = APPEND(full, size)
+    full = APPEND(full, "--title")
+    full = APPEND(full, title)
+    full = APPEND(full, "-d")
+    full = APPEND(full, cwd)
+    full = APPEND(full, exe)
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(args) - 1
+        full = APPEND(full, args[i])
+    NEXT i
+    FOR i = 1 TO LEN(full) - 1
+        full[i] = strings.ReplaceAll(full[i], ";", Chr(92) + ";")
+    NEXT i
+    RETURN full
+END FUNCTION
+
 ' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside
 ' Windows Terminal (wt.exe) at the form size, then exit. No-op when
 ' already inside Terminal, when wt.exe is missing, or off Windows.
+' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the
+' command line (one quoted argument per line) and exits instead; then
+' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the
+' path of wt.exe (set but empty: not found).
 SUB _dbtuiRelaunchInTerminal()
-    IF runtime.GOOS <> "windows" THEN RETURN
-    IF os.Getenv("WT_SESSION") <> "" THEN RETURN
-    IF os.Getenv("DBTUI_IN_TERMINAL") <> "" THEN RETURN
-    DIM _wt AS STRING
+    DIM _dry AS BOOLEAN = (os.Getenv("DBTUI_RELAUNCH_DRYRUN") = "1")
+    DIM _goos AS STRING = runtime.GOOS
+    IF _dry AND os.Getenv("DBTUI_RELAUNCH_GOOS") <> "" THEN _goos = os.Getenv("DBTUI_RELAUNCH_GOOS")
+    DIM _ws AS STRING = os.Getenv("WT_SESSION")
+    DIM _guard AS STRING = os.Getenv("DBTUI_IN_TERMINAL")
+    DIM _wt AS STRING = "?"
+    DIM _self AS STRING = "?"
     DIM _e AS ERROR
-    _wt, _e = exec.LookPath("wt.exe")
-    IF _e <> NIL THEN RETURN
-    DIM _self AS STRING
-    _self, _e = os.Executable()
-    IF _e <> NIL THEN RETURN
-    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt, "--size", "81,22", "--title", "frmStart", _self)
+    ' Look wt.exe and ourselves up only if the answer can still be yes.
+    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        _wt, _e = exec.LookPath("wt.exe")
+        IF _e <> NIL THEN _wt = ""
+        _self, _e = os.Executable()
+        IF _e <> NIL THEN _self = ""
+        IF _dry THEN
+            DIM _ov AS STRING
+            DIM _has AS BOOLEAN
+            _ov, _has = os.LookupEnv("DBTUI_RELAUNCH_WT")
+            IF _has THEN _wt = _ov
+        END IF
+    END IF
+    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        IF _dry THEN
+            PRINT "relaunch: no"
+            os.Exit(0)
+        END IF
+        RETURN
+    END IF
+    DIM _cwd AS STRING
+    _cwd, _e = os.Getwd()
+    IF _e <> NIL THEN _cwd = "."
+    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, "81,22", "frmStart", _cwd, _self, os.Args)
+    IF _dry THEN
+        PRINT "relaunch: yes"
+        DIM _ai AS INTEGER
+        FOR _ai = 0 TO LEN(_full) - 1
+            PRINT fmt.Sprintf("%q", _full[_ai])
+        NEXT _ai
+        os.Exit(0)
+    END IF
+    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)
+    _c.Args = _full
     _c.Env = APPEND(os.Environ(), "DBTUI_IN_TERMINAL=1")
     _e = _c.Start()
     IF _e <> NIL THEN RETURN
@@ -985,11 +1176,12 @@ SUB Main()
     DIM itcombobox12 AS _LItem
     itcombobox12.cap = "blue"
     itemscombobox1 = APPEND(itemscombobox1, itcombobox12)
-    m.combobox1_cb = list.New(itemscombobox1, _newMenuDelegate(), 16, 6)
+    m.combobox1_cb = list.New(itemscombobox1, _newMenuDelegate(), 14, 6)
     m.combobox1_cb.SetShowHelp(FALSE)
     m.combobox1_cb.SetShowStatusBar(FALSE)
     m.combobox1_cb.SetShowTitle(FALSE)
     m.combobox1_cb.SetFilteringEnabled(FALSE)
+    m.combobox1_cb.SetShowPagination(FALSE)
     DIM itemslistbox1 AS []list.Item
     DIM itlistbox10 AS _LItem
     itlistbox10.cap = "item one"
@@ -1021,10 +1213,10 @@ SUB Main()
     DIM colspropgrid1 AS []table.Column
     DIM ckpropgrid1 AS table.Column
     ckpropgrid1.Title = "Key"
-    ckpropgrid1.Width = 11
+    ckpropgrid1.Width = 10
     DIM cvpropgrid1 AS table.Column
     cvpropgrid1.Title = "Value"
-    cvpropgrid1.Width = 11
+    cvpropgrid1.Width = 10
     colspropgrid1 = APPEND(colspropgrid1, ckpropgrid1)
     colspropgrid1 = APPEND(colspropgrid1, cvpropgrid1)
     DIM rwspropgrid1 AS []table.Row
@@ -1044,11 +1236,15 @@ SUB Main()
     rwpropgrid13 = APPEND(rwpropgrid13, "Visible")
     rwpropgrid13 = APPEND(rwpropgrid13, "true")
     rwspropgrid1 = APPEND(rwspropgrid1, rwpropgrid13)
-    m.propgrid1_tbl = table.New(table.WithColumns(colspropgrid1), table.WithRows(rwspropgrid1), table.WithHeight(5))
+    m.propgrid1_tbl = table.New(table.WithColumns(colspropgrid1), table.WithRows(rwspropgrid1), table.WithWidth(24), table.WithHeight(5))
+    m.propgrid1_ed = textinput.New()
+    m.propgrid1_ed.Prompt = ""
+    m.propgrid1_ed.SetWidth(9)
     m.scrollpanel1_vp = viewport.New()
     m.scrollpanel1_vp.SetWidth(13)
     m.scrollpanel1_vp.SetHeight(4)
     m.scrollpanel1_vp.SetContent("" + "Content line 1" + "\n" + "Content line 2" + "\n" + "Content line 3" + "\n" + "Content line 4" + "\n" + "Content line 5" + "\n" + "Content line 6" + "\n" + "Content line 7" + "\n" + "Content line 8" + "\n" + "Content line 9" + "\n" + "Content line 10" + "\n" + "Content line 11" + "\n" + "Content line 12")
+    m._sbDrag = 0 - 1
     syncFocusComp(@m)
     _formSize(@m)
     Form_Load()
@@ -1087,6 +1283,161 @@ FUNCTION compFocusView(v AS STRING, focused AS BOOLEAN, hovered AS BOOLEAN) AS S
     RETURN v
 END FUNCTION
 
+' Open ComboBox popup rect — written by View (_cbCompose), read by the
+' click hit-test in Update.
+DIM _cbPX AS INTEGER
+DIM _cbPY AS INTEGER
+DIM _cbPW AS INTEGER
+DIM _cbPH AS INTEGER
+
+' _cbBody — a ComboBox's collapsed face: "[selected   v]", wid cells wide.
+FUNCTION _cbBody(l AS list.Model, wid AS INTEGER) AS STRING
+    DIM cur AS STRING = ""
+    DIM si AS list.Item = l.SelectedItem()
+    IF si <> NIL THEN
+        DIM lit AS _LItem
+        DIM ok AS BOOLEAN
+        lit, ok = si.(_LItem)
+        IF ok THEN cur = lit.cap
+    END IF
+    DIM cw AS INTEGER = wid - 4
+    IF cw < 1 THEN cw = 1
+    IF LEN(cur) > cw THEN cur = Mid(cur, 1, cw)
+    IF LEN(cur) < cw THEN cur = cur + strings.Repeat(" ", cw - LEN(cur))
+    RETURN "[" + cur + " v]"
+END FUNCTION
+
+' _cbRows — popup height for n items: every item, up to 6 rows (the list
+' pages beyond that).
+FUNCTION _cbRows(n AS INTEGER) AS INTEGER
+    IF n < 1 THEN RETURN 1
+    IF n > 6 THEN RETURN 6
+    RETURN n
+END FUNCTION
+
+' _cbCompose — composite an open ComboBox popup (its list `l`, in a border,
+' wid cells wide) over `full` as a high-Z layer: under the face at (x, y), or
+' above it when it would run off the bottom of the screen. When the list
+' has more items than rows, the bottom border says so: the highlighted
+' item's position and ▲ / ▼ for items above / below the rows shown.
+FUNCTION _cbCompose(full AS STRING, l AS list.Model, x AS INTEGER, y AS INTEGER, wid AS INTEGER, scrH AS INTEGER) AS STRING
+    IF wid < 3 THEN wid = 3
+    DIM box AS STRING = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).Width(wid).Render(strings.TrimRight(l.View(), "\n"))
+    DIM total AS INTEGER = LEN(l.Items())
+    DIM pp AS INTEGER = l.Paginator.PerPage
+    IF pp > 0 AND total > pp AND wid >= 4 THEN
+        DIM first AS INTEGER = l.Paginator.Page * pp
+        DIM up AS STRING = "─"
+        DIM dn AS STRING = "─"
+        IF first > 0 THEN up = "▲"
+        IF first + pp < total THEN dn = "▼"
+        DIM num AS STRING = fmt.Sprintf(" %d/%d ", l.Index() + 1, total)
+        IF LEN(num) + 2 > wid - 2 THEN num = ""
+        DIM bx AS []STRING = strings.Split(box, "\n")
+        bx[LEN(bx) - 1] = "└" + strings.Repeat("─", wid - 4 - LEN(num)) + num + up + dn + "┘"
+        box = strings.Join(bx, "\n")
+    END IF
+    DIM bh AS INTEGER = lipgloss.Height(box)
+    DIM py AS INTEGER = y + 1
+    IF py + bh > scrH AND y - bh >= 0 THEN py = y - bh
+    _cbPX = x
+    _cbPY = py
+    _cbPW = wid
+    _cbPH = bh
+    DIM bg AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(full)
+    DIM ly AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(box).X(x).Y(py).Z(90)
+    DIM cmp AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(bg, ly)
+    RETURN cmp.Render()
+END FUNCTION
+
+' _pgHead — the grid with its header row in the focus style when focused.
+FUNCTION _pgHead(v AS STRING, focused AS BOOLEAN) AS STRING
+    DIM ls AS []STRING = strings.SplitN(v, "\n", 2)
+    IF NOT focused OR LEN(ls) < 2 THEN RETURN v
+    DIM off AS STRING = Chr(27) + "[m"
+    DIM on AS STRING = Chr(27) + "[7m"
+    DIM head AS STRING = strings.ReplaceAll(strings.ReplaceAll(ls[0], Chr(27) + "[0m", off), off, off + on)
+    RETURN on + head + off + "\n" + ls[1]
+END FUNCTION
+
+' _pgCur — the selected row's value (empty when there is no row).
+FUNCTION _pgCur(t AS table.Model) AS STRING
+    DIM r AS table.Row = t.SelectedRow()
+    IF LEN(r) < 2 THEN RETURN ""
+    RETURN r[1]
+END FUNCTION
+
+' _pgSet — store v as the selected row's value; TRUE when that changed it.
+FUNCTION _pgSet(t AS table.Model, v AS STRING) AS (table.Model, BOOLEAN)
+    DIM rs AS []table.Row = t.Rows()
+    DIM c AS INTEGER = t.Cursor()
+    IF c < 0 OR c >= LEN(rs) THEN RETURN t, FALSE
+    DIM r AS table.Row = rs[c]
+    IF LEN(r) < 2 THEN RETURN t, FALSE
+    IF r[1] = v THEN RETURN t, FALSE
+    r[1] = v
+    t.SetRows(rs)
+    RETURN t, TRUE
+END FUNCTION
+
+' _pgEdit — load the selected row's value into the editor and focus it.
+FUNCTION _pgEdit(t AS table.Model, ed AS textinput.Model) AS textinput.Model
+    ed.SetValue(_pgCur(t))
+    ed.CursorEnd()
+    DIM c AS tea.Cmd = ed.Focus()
+    _ = c
+    RETURN ed
+END FUNCTION
+
+' _pgSwap — a copy of the table whose selected row is replaced by `cells`
+' (the Model's own rows are left alone).
+FUNCTION _pgSwap(t AS table.Model, cells AS table.Row) AS table.Model
+    DIM rs AS []table.Row = t.Rows()
+    DIM c AS INTEGER = t.Cursor()
+    DIM out AS []table.Row
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(rs) - 1
+        IF i = c THEN
+            out = APPEND(out, cells)
+        ELSE
+            out = APPEND(out, rs[i])
+        END IF
+    NEXT i
+    t.SetRows(out)
+    RETURN t
+END FUNCTION
+
+' _pgView — the grid as drawn: the table, and while a value is being edited
+' the editor (text + cursor) in that row's Value cell.
+FUNCTION _pgView(t AS table.Model, ed AS textinput.Model, editing AS BOOLEAN) AS STRING
+    DIM r AS table.Row = t.SelectedRow()
+    IF NOT editing OR LEN(r) < 2 THEN RETURN t.View()
+    DIM cells AS table.Row
+    cells = APPEND(cells, r[0])
+    cells = APPEND(cells, ed.View())
+    RETURN _pgSwap(t, cells).View()
+END FUNCTION
+
+' _pgRowAt — index of the row drawn on line `line` of the grid (line 0 is the
+' header), or -1. Located relative to where the table draws its selected row.
+FUNCTION _pgRowAt(t AS table.Model, line AS INTEGER) AS INTEGER
+    DIM n AS INTEGER = LEN(t.Rows())
+    DIM c AS INTEGER = t.Cursor()
+    IF line < 1 OR c < 0 OR c >= n THEN RETURN 0 - 1
+    DIM cells AS table.Row
+    cells = APPEND(cells, "⟦")
+    DIM ls AS []STRING = strings.Split(_pgSwap(t, cells).View(), "\n")
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(ls) - 1
+        IF strings.Contains(ls[i], "⟦") THEN
+            DIM hit AS INTEGER = c + line - i
+            IF hit < 0 OR hit >= n THEN RETURN 0 - 1
+            RETURN hit
+        END IF
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
 ' Generated dispatcher — routes a Button click to its user handler.
 ' When a Button has OnClickDialog set, the dialog's Show<Name>()
 ' fires first so the user doesn't have to wire it from code.
@@ -1108,6 +1459,94 @@ SUB dispatchChange(id AS STRING)
     IF id = "tree1" THEN tree1_Change()
     IF id = "propgrid1" THEN propgrid1_Change()
 END SUB
+
+' _dbtuiTintStr — text drawn in the given foreground / background colour (a
+' 256-colour index or #rrggbb; "" = leave that one alone). Styling already in
+' the text (a focus highlight, a component's own colours) is kept: the tint is
+' switched back on after every reset inside it.
+FUNCTION _dbtuiTintStr(v AS STRING, fg AS STRING, bg AS STRING) AS STRING
+    DIM st AS lipgloss.Style = lipgloss.NewStyle()
+    IF fg <> "" THEN st = st.Foreground(lipgloss.Color(fg))
+    IF bg <> "" THEN st = st.Background(lipgloss.Color(bg))
+    DIM tintOn AS STRING = strings.SplitN(st.Render("X"), "X", 2)[0]
+    IF tintOn = "" THEN RETURN v
+    DIM off AS STRING = Chr(27) + "[m"
+    DIM ls AS []STRING = strings.Split(v, "\n")
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(ls) - 1
+        DIM ln AS STRING = strings.ReplaceAll(ls[i], Chr(27) + "[0m", off)
+        ls[i] = tintOn + strings.ReplaceAll(ln, off, off + tintOn) + off
+    NEXT i
+    RETURN strings.Join(ls, "\n")
+END FUNCTION
+
+' _dbtuiTint — a widget's layer redrawn in its designed colours.
+FUNCTION _dbtuiTint(l AS POINTER TO lipgloss.Layer, fg AS STRING, bg AS STRING) AS POINTER TO lipgloss.Layer
+    RETURN lipgloss.NewLayer(_dbtuiTintStr(l.GetContent(), fg, bg)).X(l.GetX()).Y(l.GetY()).Z(l.GetZ())
+END FUNCTION
+
+' _sbThumb — the thumb of a vertical scrollbar on a track of `track` cells:
+' (first cell, length). The bar stands for `vis` rows out of maxPos + vis,
+' scrolled to pos (0 .. maxPos), so the thumb is as long as the share shown.
+FUNCTION _sbThumb(track AS INTEGER, pos AS INTEGER, maxPos AS INTEGER, vis AS INTEGER) AS (INTEGER, INTEGER)
+    IF track < 1 THEN RETURN 0, 0
+    IF maxPos < 1 THEN RETURN 0, track
+    DIM ln AS INTEGER = (track * vis) / (maxPos + vis)
+    IF ln < 1 THEN ln = 1
+    IF ln > track THEN ln = track
+    DIM top AS INTEGER = (pos * (track - ln)) / maxPos
+    IF top > track - ln THEN top = track - ln
+    IF top < 0 THEN top = 0
+    RETURN top, ln
+END FUNCTION
+
+' _sbVView — an h-row vertical scrollbar: ▲, the track (drawn with the
+' glyph given) with its thumb, ▼.
+FUNCTION _sbVView(h AS INTEGER, top AS INTEGER, ln AS INTEGER, track AS STRING) AS STRING
+    DIM out AS STRING = ""
+    DIM i AS INTEGER
+    FOR i = 0 TO h - 1
+        DIM g AS STRING = track
+        IF i >= 1 + top AND i < 1 + top + ln THEN g = "█"
+        IF i = 0 THEN g = "▲"
+        IF i = h - 1 THEN g = "▼"
+        IF i > 0 THEN out = out + "\n"
+        out = out + g
+    NEXT i
+    RETURN out
+END FUNCTION
+
+' _sbPart — what row `rel` of that bar is: 1 the ▲, 2 the track above the
+' thumb, 3 the thumb, 4 the track below it, 5 the ▼; 0 when off the bar.
+FUNCTION _sbPart(rel AS INTEGER, h AS INTEGER, top AS INTEGER, ln AS INTEGER) AS INTEGER
+    IF rel < 0 OR rel >= h THEN RETURN 0
+    IF rel = 0 THEN RETURN 1
+    IF rel = h - 1 THEN RETURN 5
+    IF rel < 1 + top THEN RETURN 2
+    IF rel >= 1 + top + ln THEN RETURN 4
+    RETURN 3
+END FUNCTION
+
+' _sbDragPos — the position that puts the thumb cell grabbed (`grab` cells
+' below the thumb's first) on row `rel` of the bar, within 0 .. maxPos.
+FUNCTION _sbDragPos(rel AS INTEGER, h AS INTEGER, grab AS INTEGER, maxPos AS INTEGER, vis AS INTEGER) AS INTEGER
+    DIM top AS INTEGER
+    DIM ln AS INTEGER
+    top, ln = _sbThumb(h - 2, 0, maxPos, vis)
+    DIM span AS INTEGER = h - 2 - ln
+    IF span < 1 OR maxPos < 1 THEN RETURN 0
+    top = rel - 1 - grab
+    IF top < 0 THEN top = 0
+    IF top > span THEN top = span
+    RETURN (top * maxPos + span / 2) / span
+END FUNCTION
+
+' _sbClamp — a scroll position kept within 0 .. maxPos.
+FUNCTION _sbClamp(pos AS INTEGER, maxPos AS INTEGER) AS INTEGER
+    IF pos > maxPos THEN pos = maxPos
+    IF pos < 0 THEN pos = 0
+    RETURN pos
+END FUNCTION
 ' combobox1_SetItems — replace the live list contents from a []STRING.
 SUB combobox1_SetItems(_items AS []STRING)
     IF _currentModel = NIL THEN RETURN
@@ -1166,6 +1605,35 @@ FUNCTION listbox1_SelectedText() AS STRING
     RETURN _lit.cap
 END FUNCTION
 
+' _tiCurX — on-screen column of a focused TextInput's cursor, relative to
+' the start of its text (-1 when the field is not focused).
+FUNCTION _tiCurX(ti AS textinput.Model) AS INTEGER
+    ti.SetVirtualCursor(FALSE)
+    DIM c AS POINTER TO tea.Cursor = ti.Cursor()
+    IF c = NIL THEN RETURN 0 - 1
+    RETURN c.X - lipgloss.Width(ti.Prompt)
+END FUNCTION
+' _tiClickAt — move a focused TextInput's cursor to the clicked column
+' (col is relative to the field's left edge; past the text = its end).
+FUNCTION _tiClickAt(ti AS textinput.Model, col AS INTEGER) AS textinput.Model
+    DIM cx AS INTEGER = _tiCurX(ti)
+    IF cx < 0 THEN RETURN ti
+    IF col < 0 THEN col = 0
+    DO WHILE cx > col AND ti.Position() > 0
+        ti.SetCursor(ti.Position() - 1)
+        cx = _tiCurX(ti)
+    LOOP
+    DO WHILE cx < col
+        DIM nxt AS textinput.Model = ti
+        nxt.SetCursor(ti.Position() + 1)
+        DIM nx AS INTEGER = _tiCurX(nxt)
+        IF nx <= cx OR nx > col THEN EXIT DO
+        ti = nxt
+        cx = nx
+    LOOP
+    RETURN ti
+END FUNCTION
+
 ' textinput1_Text — the field's current text (empty before the UI is live).
 FUNCTION textinput1_Text() AS STRING
     IF _currentModel = NIL THEN RETURN ""
@@ -1197,6 +1665,16 @@ FUNCTION treeVisibleRows(depths AS []INTEGER, collapsed AS []BOOLEAN) AS []INTEG
     RETURN out
 END FUNCTION
 
+' _treeTop — first visible-row index a Tree of h rows draws so that node
+' `cur` is on screen: 0 until the cursor moves past the last row.
+FUNCTION _treeTop(vis AS []INTEGER, cur AS INTEGER, h AS INTEGER) AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(vis) - 1
+        IF vis[i] = cur AND i >= h THEN RETURN i - h + 1
+    NEXT i
+    RETURN 0
+END FUNCTION
+
 FUNCTION tree1_depths() AS []INTEGER
     DIM d AS []INTEGER
     d = APPEND(d, 0)
@@ -1223,58 +1701,6 @@ FUNCTION tree1_isParent(i AS INTEGER) AS BOOLEAN
     DIM d AS []INTEGER = tree1_depths()
     IF i < 0 OR i + 1 >= LEN(d) THEN RETURN FALSE
     RETURN d[i + 1] > d[i]
-END FUNCTION
-
-FUNCTION taLineHome(text AS STRING, cur AS INTEGER) AS INTEGER
-    DIM h AS INTEGER = cur
-    DO WHILE h > 0 AND Mid(text, h, 1) <> "\n"
-        h = h - 1
-    LOOP
-    RETURN h
-END FUNCTION
-
-FUNCTION taLineEnd(text AS STRING, cur AS INTEGER) AS INTEGER
-    DIM e AS INTEGER = cur
-    DO WHILE e < LEN(text) AND Mid(text, e + 1, 1) <> "\n"
-        e = e + 1
-    LOOP
-    RETURN e
-END FUNCTION
-
-FUNCTION taMoveVert(text AS STRING, cur AS INTEGER, dir AS INTEGER) AS INTEGER
-    DIM home AS INTEGER = taLineHome(text, cur)
-    DIM col AS INTEGER = cur - home
-    IF dir < 0 THEN
-        IF home = 0 THEN RETURN cur
-        DIM prevHome AS INTEGER = taLineHome(text, home - 1)
-        DIM prevLen AS INTEGER = (home - 1) - prevHome
-        DIM ncol AS INTEGER = col
-        IF ncol > prevLen THEN ncol = prevLen
-        RETURN prevHome + ncol
-    END IF
-    DIM le AS INTEGER = taLineEnd(text, cur)
-    IF le >= LEN(text) THEN RETURN cur
-    DIM nextHome AS INTEGER = le + 1
-    DIM nextEnd AS INTEGER = taLineEnd(text, nextHome)
-    DIM nextLen AS INTEGER = nextEnd - nextHome
-    DIM ncol2 AS INTEGER = col
-    IF ncol2 > nextLen THEN ncol2 = nextLen
-    RETURN nextHome + ncol2
-END FUNCTION
-
-FUNCTION taRowCol(text AS STRING, cur AS INTEGER) AS (INTEGER, INTEGER)
-    DIM row AS INTEGER = 0
-    DIM col AS INTEGER = 0
-    DIM i AS INTEGER
-    FOR i = 0 TO cur - 1
-        IF i < LEN(text) AND Mid(text, i + 1, 1) = "\n" THEN
-            row = row + 1
-            col = 0
-        ELSE
-            col = col + 1
-        END IF
-    NEXT i
-    RETURN row, col
 END FUNCTION
 
 ' Showdialog1 — pop the dialog1 dialog.

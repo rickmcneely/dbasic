@@ -22,6 +22,10 @@
 # IDE F5 path (the .dbas already exists) and means example projects may carry
 # real user-handler code without the test wiping it to TODO stubs.
 #
+# A project with several forms generates several files — <stem>.dbas (the
+# program) and one <stem>_<form>.dbas per form. All of them are goldens: all
+# are seeded, and all must come back byte-for-byte.
+#
 # If you intentionally change codegen, regenerate the goldens, eyeball the
 # diff, and commit them — that updates the expected output.
 #
@@ -54,6 +58,24 @@ PROJECTS=(
   "examples/editor_demo/editor_demo.dbproj"
   "examples/splitpane_demo/splitpane_demo.dbproj"
   "examples/StarWord/StarWord.dbproj"
+  "examples/combo_demo/combo_demo.dbproj"
+  "examples/events_demo/events_demo.dbproj"
+  "examples/tabs_demo/tabs_demo.dbproj"
+  "examples/pages_demo/pages_demo.dbproj"
+  "examples/filedlg_demo/filedlg_demo.dbproj"
+  "examples/multiform_demo/multiform_demo.dbproj"
+  "examples/startsize_demo/startsize_demo.dbproj"
+  "examples/overlay_demo/overlay_demo.dbproj"
+  "examples/stretch_demo/stretch_demo.dbproj"
+  "examples/scroll_demo/scroll_demo.dbproj"
+  "examples/resize_demo/resize_demo.dbproj"
+  "examples/dynamic_demo/dynamic_demo.dbproj"
+  "examples/dynforms_demo/dynforms_demo.dbproj"
+  "examples/namespace_demo/namespace_demo.dbproj"
+  "examples/edge_demo/edge_demo.dbproj"
+  "examples/keyup_demo/keyup_demo.dbproj"
+  "examples/signal_demo/signal_demo.dbproj"
+  "examples/autosave_demo/autosave_demo.dbproj"
 )
 
 fail=0
@@ -82,18 +104,41 @@ for proj in "${PROJECTS[@]}"; do
     sandbox="$WORK/$stem"
     mkdir -p "$sandbox"
     cp "$ROOT/$proj" "$sandbox/"
-    cp "$golden" "$sandbox/"
+    # The goldens: <stem>.dbas, plus the per-form files of a multi-form project.
+    goldens=("$golden")
+    for g in "$ROOT/$dir/${stem}"_*.dbas; do
+        [ -f "$g" ] && goldens+=("$g")
+    done
+    cp "${goldens[@]}" "$sandbox/"
     ( cd "$sandbox" && "$BIN" gen "$stem.dbproj" >/dev/null 2>&1 )
     if [ ! -f "$sandbox/$stem.dbas" ]; then
         echo "  FAIL $proj — gen produced no output"
         fail=1
         continue
     fi
-    if diff -u "$golden" "$sandbox/$stem.dbas" > "$WORK/$stem.diff" 2>&1; then
-        echo "  ok   $proj"
+    drift=0
+    for g in "${goldens[@]}"; do
+        gname="$(basename "$g")"
+        if ! diff -u "$g" "$sandbox/$gname" > "$WORK/$gname.diff" 2>&1; then
+            echo "  FAIL $proj — generated $gname drifted from committed golden:"
+            head -40 "$WORK/$gname.diff" | sed 's/^/      /'
+            drift=1
+        fi
+    done
+    # gen must not write a .dbas that has no committed golden either.
+    for made in "$sandbox"/*.dbas; do
+        if [ ! -f "$ROOT/$dir/$(basename "$made")" ]; then
+            echo "  FAIL $proj — gen wrote $(basename "$made"), which has no committed golden"
+            drift=1
+        fi
+    done
+    if [ "$drift" -eq 0 ]; then
+        if [ "${#goldens[@]}" -gt 1 ]; then
+            echo "  ok   $proj (${#goldens[@]} files)"
+        else
+            echo "  ok   $proj"
+        fi
     else
-        echo "  FAIL $proj — generated .dbas drifted from committed golden:"
-        head -40 "$WORK/$stem.diff" | sed 's/^/      /'
         fail=1
     fi
 done

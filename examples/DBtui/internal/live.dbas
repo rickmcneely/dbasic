@@ -1,0 +1,2073 @@
+' =========================================================================
+' live.dbas — codegen for the opt-in runtime surface of a generated form:
+'
+'   * the VB-style events beyond each kind's primary one (GotFocus /
+'     LostFocus, KeyDown / KeyPress, MouseDown / MouseMove / MouseUp, Click
+'     and DblClick on any kind, Change for text widgets and Labels);
+'   * the per-widget runtime helpers (<Name>_SetText, _SetValue, _SetVisible,
+'     _SetEnabled, _SetFocus, ...);
+'   * the geometry of widgets that live inside a container: a Panel, or one
+'     page of a TabStrip.
+'
+' Everything here is emitted ONLY when the form uses it — a handler SUB the
+' user section defines, a helper it calls, a widget whose Parent is a Panel —
+' so a form that uses none of it generates exactly the code it always did.
+' The user section is the switch: generateFormPrelude stores it in liveUser
+' before emitting anything.
+' =========================================================================
+
+' The user section (below the DBTUI:USER marker) of the form being generated.
+DIM liveUser AS STRING
+' In a project with several forms: the user code of the OTHER forms and the
+' shared section. A helper of this form is generated when any of them calls
+' it, since one form's handler may drive another form's widgets. "" for a
+' single-form project.
+DIM liveOthers AS STRING
+
+' callUsed — does `code` call (or mention) name( as a whole identifier?
+' Split-based so it is byte-safe around the non-ASCII text user code carries.
+FUNCTION callUsed(code AS STRING, name AS STRING) AS BOOLEAN
+    DIM parts AS []STRING = strings.Split(code, name + "(")
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(parts) - 2
+        ' Nothing trimmed = the character before the match is not part of a
+        ' longer identifier.
+        IF strings.TrimRight(parts[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") = parts[i] THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' litInt — an integer literal safe to splice after an operator ("x - -3" and
+' "x<-3" both read wrong; "(0 - 3)" never does).
+FUNCTION litInt(v AS INTEGER) AS STRING
+    IF v < 0 THEN RETURN "(0 - " + strconv.Itoa(0 - v) + ")"
+    RETURN strconv.Itoa(v)
+END FUNCTION
+
+' --- Container membership --------------------------------------------------
+' Two kinds host child widgets: a Panel (scrolls its children) and a TabStrip
+' (shows the children of the selected tab's page). Everything below treats
+' them alike; where they differ it asks liveInsets / the container's Kind.
+
+' liveContainerKind — can a widget of this kind be another widget's Parent?
+FUNCTION liveContainerKind(kind AS STRING) AS BOOLEAN
+    RETURN kind = "Panel" OR kind = "TabStrip"
+END FUNCTION
+
+' liveInsets — how far a container's interior (where its children are drawn
+' and can be hit) is inset from its box: left, top, right, bottom. A Panel
+' loses its border; a TabStrip its tab row and rule (plus a frame, if any).
+FUNCTION liveInsets(w AS DesignWidget) AS (INTEGER, INTEGER, INTEGER, INTEGER)
+    IF w.Kind = "TabStrip" THEN
+        IF widgetFramed(w) THEN RETURN 1, 3, 1, 1
+        RETURN 0, 2, 0, 0
+    END IF
+    RETURN 1, 1, 1, 1
+END FUNCTION
+
+' liveParentIdx — index of the container widget i's Parent names; -1 when i
+' is top-level or its Parent does not name a Panel / TabStrip.
+FUNCTION liveParentIdx(f AS DesignForm, i AS INTEGER) AS INTEGER
+    DIM p AS STRING = f.Widgets[i].Parent
+    IF p = "" THEN RETURN 0 - 1
+    DIM j AS INTEGER
+    FOR j = 0 TO LEN(f.Widgets) - 1
+        IF j <> i AND liveContainerKind(f.Widgets[j].Kind) AND f.Widgets[j].Name = p THEN RETURN j
+    NEXT j
+    RETURN 0 - 1
+END FUNCTION
+
+' livePage — the tab (0-based) whose page widget i is on, given that its
+' Parent is the TabStrip at index ti. A Page past the last tab (tabs were
+' removed since) counts as the last one, so the widget is never stranded.
+FUNCTION livePage(f AS DesignForm, i AS INTEGER, ti AS INTEGER) AS INTEGER
+    DIM pg AS INTEGER = f.Widgets[i].Page
+    IF pg > LEN(f.Widgets[ti].Items) - 1 THEN pg = LEN(f.Widgets[ti].Items) - 1
+    IF pg < 0 THEN pg = 0
+    RETURN pg
+END FUNCTION
+
+' liveTabDesigned — does any widget name TabStrip i as its Parent? Only then
+' does the TabStrip draw a page area instead of its one placeholder row.
+' liveTabHasPages — the same for the program being generated, where a
+' TabStrip also has pages when widgets may be put on them at run time.
+FUNCTION liveTabHasPages(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    IF f.Widgets[i].Kind <> "TabStrip" THEN RETURN FALSE
+    IF dynUsed() THEN RETURN TRUE
+    RETURN liveTabDesigned(f, i)
+END FUNCTION
+
+FUNCTION liveTabDesigned(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    IF f.Widgets[i].Kind <> "TabStrip" THEN RETURN FALSE
+    DIM c AS INTEGER
+    FOR c = 0 TO LEN(f.Widgets) - 1
+        IF c <> i AND f.Widgets[c].Parent = f.Widgets[i].Name AND f.Widgets[c].Kind <> "Dialog" THEN RETURN TRUE
+    NEXT c
+    RETURN FALSE
+END FUNCTION
+
+' liveAncestors — the containers around widget i, nearest first. The second
+' result is FALSE when the chain is broken (a Parent that is not a container,
+' a cycle), i.e. the widget is not part of the running form at all.
+FUNCTION liveAncestors(f AS DesignForm, i AS INTEGER) AS ([]INTEGER, BOOLEAN)
+    DIM anc AS []INTEGER
+    DIM cur AS INTEGER = i
+    DO WHILE f.Widgets[cur].Parent <> ""
+        DIM pi AS INTEGER = liveParentIdx(f, cur)
+        IF pi < 0 OR LEN(anc) >= 8 THEN RETURN anc, FALSE
+        anc = APPEND(anc, pi)
+        cur = pi
+    LOOP
+    RETURN anc, TRUE
+END FUNCTION
+
+' widgetLive — is widget i a real control of the generated program: top-level,
+' or inside a container (to any depth)? Replaces the old "Parent is empty" test.
+FUNCTION widgetLive(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    DIM anc AS []INTEGER
+    DIM ok AS BOOLEAN
+    anc, ok = liveAncestors(f, i)
+    _ = anc
+    RETURN ok
+END FUNCTION
+
+' liveHasChildren — does any widget of the form live inside a container?
+FUNCTION liveHasChildren(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Parent <> "" AND f.Widgets[i].Kind <> "Dialog" AND widgetLive(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' liveHitOrder — widget indices front-to-back for mouse hit-tests: later
+' widgets first (they draw on top), and a container's children just before
+' the container itself (they draw inside it). Without children this is
+' n-1 .. 0.
+FUNCTION liveHitOrder(f AS DesignForm) AS []INTEGER
+    DIM order AS []INTEGER
+    DIM i AS INTEGER
+    FOR i = LEN(f.Widgets) - 1 TO 0 STEP 0 - 1
+        IF f.Widgets[i].Parent = "" THEN liveHitAppend(f, i, @order)
+    NEXT i
+    RETURN order
+END FUNCTION
+
+SUB liveHitAppend(f AS DesignForm, i AS INTEGER, order AS POINTER TO []INTEGER)
+    IF liveContainerKind(f.Widgets[i].Kind) THEN
+        DIM c AS INTEGER
+        FOR c = LEN(f.Widgets) - 1 TO 0 STEP 0 - 1
+            IF liveParentIdx(f, c) = i THEN liveHitAppend(f, c, order)
+        NEXT c
+    END IF
+    ^order = APPEND(^order, i)
+END SUB
+
+' liveShift — a child coordinate v as a source expression, given its root
+' Panel's design coordinate rv and that Panel's runtime expression rexpr
+' (which differs from the constant only when the Panel is anchored).
+FUNCTION liveShift(v AS INTEGER, rv AS INTEGER, rexpr AS STRING) AS STRING
+    IF rexpr = strconv.Itoa(rv) THEN RETURN litInt(v)
+    RETURN "(" + litInt(v - rv) + " + " + rexpr + ")"
+END FUNCTION
+
+' liveBasePos — widget i's top-left as source expressions, BEFORE any Panel
+' scroll is taken off. A top-level widget is where the anchor helpers put it.
+' A Panel child keeps its design offset from its Panel, and — anchored to the
+' Panel's right / bottom edge only — moves by however much the Panel grows.
+FUNCTION liveBasePos(f AS DesignForm, i AS INTEGER, inView AS BOOLEAN, depth AS INTEGER) AS (STRING, STRING)
+    DIM wv AS DesignWidget = f.Widgets[i]
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM pi AS INTEGER = liveParentIdx(f, i)
+    IF pi < 0 OR depth > 8 THEN
+        IF inView THEN
+            xs, ys = anchorViewPos(wv, f)
+        ELSE
+            xs, ys = anchorHitPos(wv, f)
+        END IF
+        RETURN xs, ys
+    END IF
+    DIM pxs AS STRING
+    DIM pys AS STRING
+    pxs, pys = liveBasePos(f, pi, inView, depth + 1)
+    xs = liveShift(wv.X, f.Widgets[pi].X, pxs)
+    ys = liveShift(wv.Y, f.Widgets[pi].Y, pys)
+    DIM fw AS STRING
+    DIM fh AS STRING
+    IF inView THEN
+        fw, fh = viewFormVars(f)
+    ELSE
+        fw, fh = anchorHitFormVars(f)
+    END IF
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(f.Widgets[pi], f, fw, fh, 0)
+    DIM t AS BOOLEAN
+    DIM b AS BOOLEAN
+    DIM l AS BOOLEAN
+    DIM r AS BOOLEAN
+    t, b, l, r = anchorEdges(wv.Anchors)
+    IF r AND NOT l AND gw <> "" THEN xs = "(" + xs + " + " + gw + ")"
+    IF b AND NOT t AND gh <> "" THEN ys = "(" + ys + " + " + gh + ")"
+    RETURN xs, ys
+END FUNCTION
+
+' liveBox — widget i's on-screen box as source expressions (x, y, w, h).
+' Top-level widgets get exactly what the anchor helpers give. A Panel child
+' is placed against its Panel (liveBasePos) and up by every containing
+' Panel's scroll offset; it stretches with a Panel that stretches.
+' inView picks the form-size variables for x / y: the View's (TRUE) or
+' Update's (FALSE). w / h are always in Update's terms.
+FUNCTION liveBox(f AS DesignForm, i AS INTEGER, inView AS BOOLEAN) AS (STRING, STRING, STRING, STRING)
+    DIM wv AS DesignWidget = f.Widgets[i]
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    DIM anc AS []INTEGER
+    DIM ok AS BOOLEAN
+    anc, ok = liveAncestors(f, i)
+    ws, hs = anchorHitSize(wv, f)
+    IF wv.Parent = "" OR NOT ok THEN
+        IF inView THEN
+            xs, ys = anchorViewPos(wv, f)
+        ELSE
+            xs, ys = anchorHitPos(wv, f)
+        END IF
+        RETURN xs, ys, ws, hs
+    END IF
+    xs, ys = liveBasePos(f, i, inView, 0)
+    ys = "(" + ys
+    DIM a AS INTEGER
+    FOR a = 0 TO LEN(anc) - 1
+        ys = ys + " - m." + f.Widgets[anc[a]].Name + "_Scroll"
+    NEXT a
+    ys = ys + ")"
+    RETURN xs, ys, ws, hs
+END FUNCTION
+
+' liveRelTop — row of widget i's top inside the content of its k-th ancestor
+' Panel (anc[k]; 0 = the nearest), as a source expression in Update's terms:
+' 0 is that Panel's first interior row when nothing is scrolled. Scroll of
+' the Panels in between is taken off; anc[k]'s own is not.
+FUNCTION liveRelTop(f AS DesignForm, i AS INTEGER, anc AS []INTEGER, k AS INTEGER) AS STRING
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = anchorHitFormVars(f)
+    ' Row 0 is the first row below anc[k]'s top inset (its border).
+    DIM kl AS INTEGER
+    DIM kt AS INTEGER
+    DIM kr AS INTEGER
+    DIM kb AS INTEGER
+    kl, kt, kr, kb = liveInsets(f.Widgets[anc[k]])
+    _ = kl
+    _ = kr
+    _ = kb
+    DIM c AS INTEGER = 0 - kt
+    DIM extra AS STRING = ""
+    DIM cur AS INTEGER = i
+    DIM a AS INTEGER
+    FOR a = 0 TO k
+        DIM p AS INTEGER = anc[a]
+        c = c + f.Widgets[cur].Y - f.Widgets[p].Y
+        DIM t AS BOOLEAN
+        DIM b AS BOOLEAN
+        DIM l AS BOOLEAN
+        DIM r AS BOOLEAN
+        t, b, l, r = anchorEdges(f.Widgets[cur].Anchors)
+        _ = l
+        _ = r
+        DIM gw AS STRING
+        DIM gh AS STRING
+        gw, gh = widgetGrow(f.Widgets[p], f, fw, fh, 0)
+        _ = gw
+        IF b AND NOT t AND gh <> "" THEN extra = extra + " + " + gh
+        IF a < k THEN extra = extra + " - m." + f.Widgets[p].Name + "_Scroll"
+        cur = p
+    NEXT a
+    RETURN litInt(c) + extra
+END FUNCTION
+
+' liveClip — the extra hit-test condition (" AND ...", or "") keeping point
+' (xv, yv) inside the interior of every container around widget i, so a
+' child scrolled or laid out past its container's edge cannot be hit there.
+FUNCTION liveClip(f AS DesignForm, i AS INTEGER, xv AS STRING, yv AS STRING) AS STRING
+    DIM anc AS []INTEGER
+    DIM ok AS BOOLEAN
+    anc, ok = liveAncestors(f, i)
+    DIM s AS STRING = ""
+    IF NOT ok THEN RETURN s
+    DIM a AS INTEGER
+    FOR a = 0 TO LEN(anc) - 1
+        DIM axs AS STRING
+        DIM ays AS STRING
+        DIM aws AS STRING
+        DIM ahs AS STRING
+        axs, ays, aws, ahs = liveBox(f, anc[a], FALSE)
+        DIM il AS INTEGER
+        DIM it AS INTEGER
+        DIM ir AS INTEGER
+        DIM ib AS INTEGER
+        il, it, ir, ib = liveInsets(f.Widgets[anc[a]])
+        s = s + " AND " + xv + " >= " + axs + " + " + strconv.Itoa(il) + " AND " + xv + " < " + axs + " + " + aws + " - " + strconv.Itoa(ir)
+        s = s + " AND " + yv + " >= " + ays + " + " + strconv.Itoa(it) + " AND " + yv + " < " + ays + " + " + ahs + " - " + strconv.Itoa(ib)
+    NEXT a
+    RETURN s
+END FUNCTION
+
+' --- What the user section asks for ---------------------------------------
+
+' liveHas — is the generic event `ev` wired for widget i? Only when the user
+' section defines SUB <Name>_<ev>( and the kind does not already own that
+' handler name with a different meaning (Button / Canvas _Click, ListBox
+' _DblClick, the _Change of the selection kinds).
+FUNCTION liveHas(f AS DesignForm, i AS INTEGER, ev AS STRING) AS BOOLEAN
+    DIM w AS DesignWidget = f.Widgets[i]
+    IF w.Kind = "Dialog" THEN RETURN FALSE
+    IF ev = "Click" AND (w.Kind = "Button" OR w.Kind = "Canvas" OR w.Kind = "Menubar") THEN RETURN FALSE
+    IF ev = "DblClick" AND (w.Kind = "ListBox" OR w.Kind = "Menubar") THEN RETURN FALSE
+    IF ev = "Change" AND w.Kind <> "TextInput" AND w.Kind <> "TextArea" AND w.Kind <> "Label" THEN RETURN FALSE
+    IF NOT subDefined(liveUser, w.Name + "_" + ev) THEN RETURN FALSE
+    RETURN widgetLive(f, i)
+END FUNCTION
+
+FUNCTION liveAny(f AS DesignForm, ev AS STRING) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF liveHas(f, i, ev) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' liveAnyMouse / liveAnyKey — any raw mouse / key event handler on the form.
+FUNCTION liveAnyMouse(f AS DesignForm) AS BOOLEAN
+    RETURN liveAny(f, "MouseDown") OR liveAny(f, "MouseUp") OR liveAny(f, "MouseMove")
+END FUNCTION
+
+FUNCTION liveAnyKey(f AS DesignForm) AS BOOLEAN
+    RETURN liveAny(f, "KeyDown") OR liveAny(f, "KeyPress")
+END FUNCTION
+
+' widgetCalls / liveUses — does the user section call <Name>_<helper>( ? A
+' name the user section declares itself is theirs, so no helper is generated
+' over it. liveUses additionally requires the widget to be part of the form.
+FUNCTION widgetCalls(w AS DesignWidget, helper AS STRING) AS BOOLEAN
+    IF w.Kind = "Dialog" THEN RETURN FALSE
+    DIM nm AS STRING = w.Name + "_" + helper
+    IF NOT callUsed(liveUser, nm) THEN
+        IF liveOthers = "" THEN RETURN FALSE
+        IF NOT callUsed(liveOthers, nm) THEN RETURN FALSE
+    END IF
+    RETURN NOT declDefined(liveUser, nm)
+END FUNCTION
+
+FUNCTION liveUses(f AS DesignForm, i AS INTEGER, helper AS STRING) AS BOOLEAN
+    IF NOT widgetCalls(f.Widgets[i], helper) THEN RETURN FALSE
+    RETURN widgetLive(f, i)
+END FUNCTION
+
+' liveCap — Label / Button whose caption is driven at run time.
+FUNCTION liveCap(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    IF f.Widgets[i].Kind <> "Label" AND f.Widgets[i].Kind <> "Button" THEN RETURN FALSE
+    RETURN liveUses(f, i, "SetText") OR liveUses(f, i, "Text")
+END FUNCTION
+
+' livePbVal — ProgressBar whose value is driven at run time.
+FUNCTION livePbVal(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    IF f.Widgets[i].Kind <> "ProgressBar" THEN RETURN FALSE
+    RETURN liveUses(f, i, "SetValue") OR liveUses(f, i, "Value")
+END FUNCTION
+
+' liveSpContent — ScrollPanel whose content is replaced at run time.
+FUNCTION liveSpContent(w AS DesignWidget) AS BOOLEAN
+    IF w.Kind <> "ScrollPanel" THEN RETURN FALSE
+    RETURN widgetCalls(w, "SetContent")
+END FUNCTION
+
+' liveTreeItems — Tree whose nodes are replaced at run time (<Name>_SetItems):
+' its node list then lives in the Model instead of being baked into the code.
+FUNCTION liveTreeItems(w AS DesignWidget) AS BOOLEAN
+    IF w.Kind <> "Tree" THEN RETURN FALSE
+    RETURN widgetCalls(w, "SetItems")
+END FUNCTION
+
+' liveVis / liveEn — widget with run-time visible / enabled state.
+FUNCTION liveVis(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    RETURN liveUses(f, i, "SetVisible") OR liveUses(f, i, "Visible")
+END FUNCTION
+
+FUNCTION liveEn(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    RETURN liveUses(f, i, "SetEnabled") OR liveUses(f, i, "Enabled")
+END FUNCTION
+
+FUNCTION liveAnyEn(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF liveEn(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+FUNCTION liveAnyPbVal(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF livePbVal(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' liveStateExpr — "m.a_Hidden OR m.pnl_Hidden"-style expression: TRUE at run
+' time when widget i, or a container around it, is hidden (field "Hidden") /
+' disabled (field "Disabled"). "" when none of them has that state. A widget
+' on a TabStrip page is also hidden whenever another tab is selected.
+FUNCTION liveStateExpr(f AS DesignForm, i AS INTEGER, field AS STRING) AS STRING
+    DIM anc AS []INTEGER
+    DIM ok AS BOOLEAN
+    anc, ok = liveAncestors(f, i)
+    IF NOT ok THEN RETURN ""
+    DIM chain AS []INTEGER
+    chain = APPEND(chain, i)
+    DIM a AS INTEGER
+    FOR a = 0 TO LEN(anc) - 1
+        chain = APPEND(chain, anc[a])
+    NEXT a
+    DIM e AS STRING = ""
+    FOR a = 0 TO LEN(chain) - 1
+        DIM has AS BOOLEAN = liveVis(f, chain[a])
+        IF field = "Disabled" THEN has = liveEn(f, chain[a])
+        IF has THEN
+            IF e <> "" THEN e = e + " OR "
+            e = e + "m." + f.Widgets[chain[a]].Name + "_" + field
+        END IF
+        IF field = "Hidden" AND a < LEN(chain) - 1 THEN
+            IF f.Widgets[chain[a + 1]].Kind = "TabStrip" THEN
+                IF e <> "" THEN e = e + " OR "
+                e = e + "m." + f.Widgets[chain[a + 1]].Name + "_Val <> " + strconv.Itoa(livePage(f, chain[a], chain[a + 1]))
+            END IF
+        END IF
+    NEXT a
+    RETURN e
+END FUNCTION
+
+' liveBlockedExpr — hidden OR disabled (widget i takes no input), or "".
+FUNCTION liveBlockedExpr(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM h AS STRING = liveStateExpr(f, i, "Hidden")
+    DIM d AS STRING = liveStateExpr(f, i, "Disabled")
+    IF h <> "" AND d <> "" THEN RETURN h + " OR " + d
+    RETURN h + d
+END FUNCTION
+
+' liveHitGuard — " AND NOT (hidden)" for a hit-test condition, or "". A
+' hidden widget is not there; a disabled one still occupies its cells.
+FUNCTION liveHitGuard(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM h AS STRING = liveStateExpr(f, i, "Hidden")
+    IF h = "" THEN RETURN ""
+    RETURN " AND NOT (" + h + ")"
+END FUNCTION
+
+' liveFocusFn — does the form route focus changes through _dbtuiSetFocus?
+' Needed for GotFocus / LostFocus, for <Name>_SetFocus, to keep focus off
+' hidden / disabled widgets, and for Panel children (Tab skips what is not a
+' control and reveals what is scrolled away). Otherwise the legacy inline
+' "m.Focus = n" stays.
+FUNCTION liveFocusFn(f AS DesignForm) AS BOOLEAN
+    ' Widgets created at run time join the Tab order through it (dynamic.dbas).
+    IF dynUsed() THEN RETURN TRUE
+    IF liveAny(f, "GotFocus") OR liveAny(f, "LostFocus") THEN RETURN TRUE
+    ' Tabbing to a Panel child scrolls it into view (_dbtuiReveal).
+    IF liveHasChildren(f) THEN RETURN TRUE
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF liveVis(f, i) OR liveEn(f, i) OR liveUses(f, i, "SetFocus") THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' liveNeedsModel — does anything emitted here reach the Model through
+' _currentModel (so it must be declared even on a form of passive kinds)?
+' Asks the emitter itself, so it can never disagree with what is generated.
+FUNCTION liveNeedsModel(f AS DesignForm) AS BOOLEAN
+    IF liveFocusFn(f) OR liveAnyMouse(f) THEN RETURN TRUE
+    RETURN liveEmitHelpers(f, Chr(34)) <> ""
+END FUNCTION
+
+' liveDialogFocus — does Dialog w have a GotFocus (shown) / LostFocus
+' (dismissed) handler?
+FUNCTION liveDialogFocus(w AS DesignWidget, ev AS STRING) AS BOOLEAN
+    RETURN w.Kind = "Dialog" AND subDefined(liveUser, w.Name + "_" + ev)
+END FUNCTION
+
+' liveAfterCalls — return `frag` with `call` added on its own line (same
+' indent) after every line that calls prefix...( . Used to fire a Dialog's
+' LostFocus after each of its _Close call sites without touching them.
+FUNCTION liveAfterCalls(frag AS STRING, prefix AS STRING, extra AS STRING) AS STRING
+    DIM lines AS []STRING = strings.Split(frag, "\n")
+    DIM out AS []STRING
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(lines) - 1
+        out = APPEND(out, lines[i])
+        DIM body AS STRING = strings.TrimLeft(lines[i], " ")
+        IF strings.HasPrefix(body, prefix) THEN
+            out = APPEND(out, strings.Repeat(" ", LEN(lines[i]) - LEN(body)) + extra)
+        END IF
+    NEXT i
+    RETURN strings.Join(out, "\n")
+END FUNCTION
+
+' --- Model / Main ----------------------------------------------------------
+
+' liveEmitModel — the extra Model fields widget i needs.
+FUNCTION liveEmitModel(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM w AS DesignWidget = f.Widgets[i]
+    DIM s AS STRING = ""
+    IF liveCap(f, i) THEN s = s + "    DIM " + w.Name + "_Cap AS STRING\n"
+    IF livePbVal(f, i) THEN s = s + "    DIM " + w.Name + "_Val AS INTEGER\n"
+    IF liveTreeItems(w) THEN s = s + "    DIM " + w.Name + "_Items AS []STRING\n"
+    IF liveVis(f, i) THEN s = s + "    DIM " + w.Name + "_Hidden AS BOOLEAN\n"
+    IF liveEn(f, i) THEN s = s + "    DIM " + w.Name + "_Disabled AS BOOLEAN\n"
+    s = s + rtEmitModel(f, i)
+    RETURN s
+END FUNCTION
+
+' liveEmitModelForm — form-wide fields: the widget a mouse button went down
+' on (MouseUp goes back to it) and the last generic click (for DblClick).
+FUNCTION liveEmitModelForm(f AS DesignForm) AS STRING
+    DIM s AS STRING = ""
+    IF liveAnyMouse(f) THEN s = s + "    DIM _mCap AS INTEGER\n"
+    IF liveAny(f, "DblClick") THEN
+        s = s + "    DIM _dcIdx AS INTEGER\n"
+        s = s + "    DIM _dcMs AS LONG\n"
+    END IF
+    ' The scrollbar thumb being dragged (see "Container scrollbars").
+    IF sbAny(f) THEN
+        s = s + "    DIM _sbDrag AS INTEGER\n"
+        s = s + "    DIM _sbGrab AS INTEGER\n"
+    END IF
+    RETURN s
+END FUNCTION
+
+' liveEmitInit — Main seeding for widget i's extra fields.
+FUNCTION liveEmitInit(f AS DesignForm, i AS INTEGER, qt AS STRING) AS STRING
+    DIM w AS DesignWidget = f.Widgets[i]
+    DIM s AS STRING = ""
+    IF liveCap(f, i) THEN s = s + "    m." + w.Name + "_Cap = " + qt + escapeForDBString(w.Text) + qt + "\n"
+    IF livePbVal(f, i) THEN s = s + "    m." + w.Name + "_Val = " + litInt(w.Value) + "\n"
+    IF liveTreeItems(w) THEN
+        ' The designed nodes, in the designer's own form: one string per
+        ' node, a leading "-" per level of depth.
+        DIM ti AS INTEGER
+        FOR ti = 0 TO LEN(w.Items) - 1
+            s = s + "    m." + w.Name + "_Items = APPEND(m." + w.Name + "_Items, " + qt + escapeForDBString(w.Items[ti]) + qt + ")\n"
+        NEXT ti
+    END IF
+    RETURN s
+END FUNCTION
+
+FUNCTION liveEmitInitForm(f AS DesignForm) AS STRING
+    DIM s AS STRING = ""
+    IF liveAnyMouse(f) THEN s = s + "    m._mCap = 0 - 1\n"
+    IF liveAny(f, "DblClick") THEN s = s + "    m._dcIdx = 0 - 1\n"
+    IF sbAny(f) THEN s = s + "    m._sbDrag = 0 - 1\n"
+    RETURN s
+END FUNCTION
+
+' --- Update fragments ------------------------------------------------------
+
+' liveEmitFocusSet — the statements that move focus to `idx` (an index
+' expression) at `ind` indentation: the central setter when the form uses
+' one, else the inline assignment every form has always had.
+FUNCTION liveEmitFocusSet(f AS DesignForm, ind AS STRING, idx AS STRING, hasSync AS BOOLEAN) AS STRING
+    IF liveFocusFn(f) THEN RETURN ind + "_dbtuiSetFocus(@m, " + idx + ")\n"
+    DIM s AS STRING = ind + "m.Focus = " + idx + "\n"
+    IF hasSync THEN s = s + ind + "syncFocusComp(@m)\n"
+    RETURN s
+END FUNCTION
+
+' liveEmitKeyEvents — KeyDown / KeyPress for the focused widget, ahead of
+' every built-in key (quit, Tab, the widget's own keys). KeyDown gets the key
+' name ("a", "enter", "ctrl+s", "up"); KeyPress only fires for keys that type
+' something and gets that text. Either handler may call ConsumeKey().
+FUNCTION liveEmitKeyEvents(f AS DesignForm, hasCanvas AS BOOLEAN) AS STRING
+    IF NOT liveAnyKey(f) THEN RETURN ""
+    DIM s AS STRING = ""
+    ' On a Canvas form Form_Key just ran against a freshly reset flag.
+    IF NOT hasCanvas THEN s = s + "        _dbtuiKeyConsumed = FALSE\n"
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM nm AS STRING = f.Widgets[i].Name
+        IF liveHas(f, i, "KeyDown") OR liveHas(f, i, "KeyPress") THEN
+            s = s + "        IF m.Focus = " + strconv.Itoa(i) + " THEN\n"
+            IF liveHas(f, i, "KeyDown") THEN s = s + "            " + nm + "_KeyDown(key)\n"
+            IF liveHas(f, i, "KeyPress") THEN s = s + "            IF k.Text <> " + Chr(34) + Chr(34) + " THEN " + nm + "_KeyPress(k.Text)\n"
+            s = s + "        END IF\n"
+        END IF
+    NEXT i
+    s = s + "        IF _dbtuiKeyConsumed THEN RETURN m, NIL\n"
+    RETURN s
+END FUNCTION
+
+' liveEmitKeyUp — a key release: Form_KeyUp(key), then <Name>_KeyUp(key) for
+' the focused widget, each only when the user section defines it. key is the
+' name KeyDown gets ("a", "ctrl+s", "up"). "" when no handler is defined.
+FUNCTION liveEmitKeyUp(f AS DesignForm, hasFormKeyUp AS BOOLEAN) AS STRING
+    IF NOT hasFormKeyUp AND NOT liveAny(f, "KeyUp") THEN RETURN ""
+    DIM s AS STRING = ""
+    s = s + "    DIM kr AS tea.KeyReleaseMsg\n"
+    s = s + "    DIM krOk AS BOOLEAN\n"
+    s = s + "    kr, krOk = msg.(tea.KeyReleaseMsg)\n"
+    s = s + "    IF krOk THEN\n"
+    s = s + "        DIM krKey AS STRING = kr.String()\n"
+    IF hasFormKeyUp THEN s = s + "        Form_KeyUp(krKey)\n"
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF liveHas(f, i, "KeyUp") THEN s = s + "        IF m.Focus = " + strconv.Itoa(i) + " THEN " + f.Widgets[i].Name + "_KeyUp(krKey)\n"
+    NEXT i
+    IF NOT hasFormKeyUp THEN s = s + "        _ = krKey\n"
+    s = s + "        RETURN m, NIL\n"
+    s = s + "    END IF\n"
+    RETURN s
+END FUNCTION
+
+' liveEmitClickEvents — Click / DblClick for widget i, emitted inside its
+' click block AFTER the built-in handling (so a Checkbox's Click sees the new
+' state). A second click on the same widget within 500 ms is the DblClick;
+' terminals report no click count.
+FUNCTION liveEmitClickEvents(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM nm AS STRING = f.Widgets[i].Name
+    DIM iStr AS STRING = strconv.Itoa(i)
+    DIM s AS STRING = ""
+    IF liveHas(f, i, "Click") THEN s = s + "            " + nm + "_Click()\n"
+    IF liveAny(f, "DblClick") THEN
+        IF liveHas(f, i, "DblClick") THEN
+            s = s + "            DIM dcNow" + iStr + " AS LONG = time.Now().UnixMilli()\n"
+            s = s + "            IF m._dcIdx = " + iStr + " AND dcNow" + iStr + " - m._dcMs < 500 THEN\n"
+            s = s + "                m._dcIdx = 0 - 1\n"
+            s = s + "                " + nm + "_DblClick()\n"
+            s = s + "            ELSE\n"
+            s = s + "                m._dcIdx = " + iStr + "\n"
+            s = s + "                m._dcMs = dcNow" + iStr + "\n"
+            s = s + "            END IF\n"
+        ELSE
+            ' A click elsewhere breaks a pending double-click.
+            s = s + "            m._dcIdx = 0 - 1\n"
+        END IF
+    END IF
+    RETURN s
+END FUNCTION
+
+' liveEmitMouseCall — the Update-side call into _dbtuiMouseEv for one mouse
+' message: `kind` is down / up / move, `msgVar` the message variable, and
+' `ind` the indentation. The button is passed by name ("" = none held).
+FUNCTION liveEmitMouseCall(kind AS STRING, msgVar AS STRING, ind AS STRING, qt AS STRING) AS STRING
+    DIM bv AS STRING = "_evb" + kind
+    DIM s AS STRING = ""
+    s = s + ind + "DIM " + bv + " AS STRING = " + qt + qt + "\n"
+    s = s + ind + "IF " + msgVar + ".Button = tea.MouseLeft THEN " + bv + " = " + qt + "left" + qt + "\n"
+    s = s + ind + "IF " + msgVar + ".Button = tea.MouseRight THEN " + bv + " = " + qt + "right" + qt + "\n"
+    s = s + ind + "IF " + msgVar + ".Button = tea.MouseMiddle THEN " + bv + " = " + qt + "middle" + qt + "\n"
+    s = s + ind + "_dbtuiMouseEv(@m, " + qt + kind + qt + ", " + bv + ", " + msgVar + ".X, " + msgVar + ".Y)\n"
+    RETURN s
+END FUNCTION
+
+' --- View fragments --------------------------------------------------------
+
+' widgetColors — the foreground / background widget w is drawn in: its own
+' FgColor / BgColor, else the form's ("" = the terminal's default).
+FUNCTION widgetColors(f AS DesignForm, w AS DesignWidget) AS (STRING, STRING)
+    DIM fg AS STRING = w.FgColor
+    DIM bg AS STRING = w.BgColor
+    IF fg = "" THEN fg = f.FgColor
+    IF bg = "" THEN bg = f.BgColor
+    RETURN fg, bg
+END FUNCTION
+
+' formUsesColors — does the form, or any widget on it, set a colour?
+FUNCTION formUsesColors(f AS DesignForm) AS BOOLEAN
+    IF f.FgColor <> "" OR f.BgColor <> "" THEN RETURN TRUE
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].FgColor <> "" OR f.Widgets[i].BgColor <> "" THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' liveEmitLayerPost — after widget i's layer ly<sfx> is built: draw it in its
+' designed colours, dim it when disabled, drop it when hidden.
+FUNCTION liveEmitLayerPost(f AS DesignForm, i AS INTEGER, sfx AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = f.Widgets[i].Name
+    DIM s AS STRING = ""
+    DIM cfg AS STRING
+    DIM cbg AS STRING
+    cfg, cbg = widgetColors(f, f.Widgets[i])
+    IF cfg <> "" OR cbg <> "" THEN s = s + "    ly" + sfx + " = _dbtuiTint(ly" + sfx + ", " + qt + escapeForDBString(cfg) + qt + ", " + qt + escapeForDBString(cbg) + qt + ")\n"
+    IF liveEn(f, i) THEN s = s + "    IF m." + nm + "_Disabled THEN ly" + sfx + " = _dbtuiDimLayer(ly" + sfx + ")\n"
+    IF liveVis(f, i) THEN s = s + "    IF m." + nm + "_Hidden THEN ly" + sfx + " = lipgloss.NewLayer(" + qt + qt + ")\n"
+    RETURN s
+END FUNCTION
+
+' --- Stretching: a widget anchored to both edges of an axis -----------------
+'
+' Canvas, Panel, TabStrip and ListBox (both axes) and StatusBar (width) size
+' themselves from the live form in their own emitters. Every other kind keeps
+' its run-time size in the Model — <Name>_W / <Name>_H, one field per axis
+' that stretches — so that the View, Update and the helpers all read the same
+' number. _dbtuiStretch sets the fields and sizes the bubbles component
+' behind the widget (a ListBox's list included) whenever the form's size
+' changes: on every tea.WindowSizeMsg, and when a bordered form's minimise or
+' maximise glyph is clicked. It also brings back what a larger box leaves
+' scrolled past its end (a ScrollPanel, a TextArea, a container's offset).
+' A widget that does not stretch has no field and generates exactly the
+' constants it always did.
+
+' The form being generated (set by generateFormPrelude): the emitters that
+' are handed only a widget ask it whether that widget stretches.
+DIM liveForm AS DesignForm
+
+' rtAxesF — does wv keep a run-time width / height in the Model?
+FUNCTION rtAxesF(wv AS DesignWidget, f AS DesignForm) AS (BOOLEAN, BOOLEAN)
+    IF wv.Kind = "Canvas" OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox" OR wv.Kind = "Dialog" THEN RETURN FALSE, FALSE
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(wv, f, "w", "h", 0)
+    IF wv.Kind = "StatusBar" THEN gw = ""
+    RETURN gw <> "", gh <> ""
+END FUNCTION
+
+FUNCTION rtAxes(wv AS DesignWidget) AS (BOOLEAN, BOOLEAN)
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxesF(wv, liveForm)
+    RETURN sw, sh
+END FUNCTION
+
+' rtW / rtH — a width / height that is `base` cells at the design size, as a
+' source expression: the literal, or the Model field less the same margin
+' when wv stretches along that axis.
+FUNCTION rtW(wv AS DesignWidget, base AS INTEGER) AS STRING
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxes(wv)
+    _ = sh
+    IF NOT sw THEN RETURN strconv.Itoa(base)
+    IF base = wv.W THEN RETURN "m." + wv.Name + "_W"
+    RETURN "(m." + wv.Name + "_W - " + litInt(wv.W - base) + ")"
+END FUNCTION
+
+FUNCTION rtH(wv AS DesignWidget, base AS INTEGER) AS STRING
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxes(wv)
+    _ = sw
+    IF NOT sh THEN RETURN strconv.Itoa(base)
+    IF base = wv.H THEN RETURN "m." + wv.Name + "_H"
+    RETURN "(m." + wv.Name + "_H - " + litInt(wv.H - base) + ")"
+END FUNCTION
+
+' listStretchAny — does any live ListBox stretch (with the form, or with the
+' container it is in)? stretchAny — is there anything for _dbtuiStretch to do?
+FUNCTION listStretchAny(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Kind = "ListBox" AND widgetLive(f, i) THEN
+            DIM gw AS STRING
+            DIM gh AS STRING
+            gw, gh = widgetGrow(f.Widgets[i], f, "w", "h", 0)
+            IF gw <> "" OR gh <> "" THEN RETURN TRUE
+        END IF
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+FUNCTION stretchAny(f AS DesignForm) AS BOOLEAN
+    RETURN rtAny(f) OR listStretchAny(f) OR rtScrollClamps(f) <> ""
+END FUNCTION
+
+' rtScrollClamps — the statements that bring a scrolling container's offset
+' back into range after its height changed: a Panel or TabStrip page that
+' was scrolled to its end and is given more rows must not keep showing blank
+' ones. "" when no scrolling container changes height.
+FUNCTION rtScrollClamps(f AS DesignForm) AS STRING
+    DIM s AS STRING = ""
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF sbContainer(f, i) THEN
+            DIM xs AS STRING
+            DIM ys AS STRING
+            DIM ws AS STRING
+            DIM hs AS STRING
+            xs, ys, ws, hs = liveBox(f, i, FALSE)
+            _ = xs
+            _ = ys
+            _ = ws
+            IF hs <> strconv.Itoa(f.Widgets[i].H) THEN
+                DIM nm AS STRING = f.Widgets[i].Name
+                s = s + "    m." + nm + "_Scroll = _sbClamp(m." + nm + "_Scroll, " + panelScrollMax(f, f.Widgets[i], hs) + ")\n"
+            END IF
+        END IF
+    NEXT i
+    RETURN s
+END FUNCTION
+
+' rtAny — does any live widget of the form keep a run-time size?
+FUNCTION rtAny(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM sw AS BOOLEAN
+        DIM sh AS BOOLEAN
+        sw, sh = rtAxesF(f.Widgets[i], f)
+        IF (sw OR sh) AND widgetLive(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' rtEmitModel / rtEmitInit — the size fields, starting at the design size.
+FUNCTION rtEmitModel(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxesF(f.Widgets[i], f)
+    DIM s AS STRING = ""
+    IF sw THEN s = s + "    DIM " + f.Widgets[i].Name + "_W AS INTEGER\n"
+    IF sh THEN s = s + "    DIM " + f.Widgets[i].Name + "_H AS INTEGER\n"
+    RETURN s
+END FUNCTION
+
+FUNCTION rtEmitInit(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxesF(f.Widgets[i], f)
+    DIM s AS STRING = ""
+    IF sw THEN s = s + "    m." + f.Widgets[i].Name + "_W = " + litInt(f.Widgets[i].W) + "\n"
+    IF sh THEN s = s + "    m." + f.Widgets[i].Name + "_H = " + litInt(f.Widgets[i].H) + "\n"
+    RETURN s
+END FUNCTION
+
+' rtEmitLayerFit — after a stretched widget's layer is built: pad / clip it
+' to the widget's run-time box, so what is drawn is what the mouse hits.
+FUNCTION rtEmitLayerFit(wv AS DesignWidget, sfx AS STRING) AS STRING
+    DIM sw AS BOOLEAN
+    DIM sh AS BOOLEAN
+    sw, sh = rtAxes(wv)
+    IF NOT sw AND NOT sh THEN RETURN ""
+    RETURN "    ly" + sfx + " = _dbtuiFit(ly" + sfx + ", " + rtW(wv, wv.W) + ", " + rtH(wv, wv.H) + ")\n"
+END FUNCTION
+
+' rtEmitFit — _dbtuiFit, for a form with a widget that keeps a run-time size.
+FUNCTION rtEmitFit(qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "\n"
+    s = s + "' _dbtuiFit — a stretched widget's layer as exactly w x h cells: short rows\n"
+    s = s + "' padded, long ones cut (ANSI-aware), missing rows blank, extra ones dropped.\n"
+    s = s + "FUNCTION _dbtuiFit(l AS POINTER TO lipgloss.Layer, w AS INTEGER, h AS INTEGER) AS POINTER TO lipgloss.Layer\n"
+    s = s + "    DIM src AS []STRING = strings.Split(l.GetContent(), " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM out AS []STRING\n"
+    s = s + "    DIM r AS INTEGER\n"
+    s = s + "    FOR r = 0 TO h - 1\n"
+    s = s + "        DIM ln AS STRING = " + qt + qt + "\n"
+    s = s + "        IF r < LEN(src) THEN ln = src[r]\n"
+    s = s + "        DIM lw AS INTEGER = lipgloss.Width(ln)\n"
+    s = s + "        IF lw > w THEN ln = ansi.Truncate(ln, w, " + qt + qt + ")\n"
+    s = s + "        IF lw < w THEN ln = ln + strings.Repeat(" + qt + " " + qt + ", w - lw)\n"
+    s = s + "        out = APPEND(out, ln)\n"
+    s = s + "    NEXT r\n"
+    s = s + "    RETURN lipgloss.NewLayer(strings.Join(out, " + qt + "\\n" + qt + ")).X(l.GetX()).Y(l.GetY()).Z(l.GetZ())\n"
+    s = s + "END FUNCTION\n"
+    RETURN s
+END FUNCTION
+
+' rtEmitRuntime — _dbtuiFit, _dbtuiStretch and what they need; "" for a form
+' on which nothing stretches.
+FUNCTION rtEmitRuntime(f AS DesignForm, qt AS STRING) AS STRING
+    IF NOT stretchAny(f) THEN RETURN ""
+    DIM n AS INTEGER = LEN(f.Widgets)
+    DIM s AS STRING = ""
+    IF rtAny(f) THEN s = s + rtEmitFit(qt)
+    s = s + "\n"
+    s = s + "' _rtMin1 — a size that is never less than one cell.\n"
+    s = s + "FUNCTION _rtMin1(n AS INTEGER) AS INTEGER\n"
+    s = s + "    IF n < 1 THEN RETURN 1\n"
+    s = s + "    RETURN n\n"
+    s = s + "END FUNCTION\n"
+    DIM i AS INTEGER
+    DIM anyBtn AS BOOLEAN = FALSE
+    DIM anyGrid AS BOOLEAN = FALSE
+    FOR i = 0 TO n - 1
+        DIM sw AS BOOLEAN
+        DIM sh AS BOOLEAN
+        sw, sh = rtAxesF(f.Widgets[i], f)
+        IF widgetLive(f, i) AND sw AND f.Widgets[i].Kind = "Button" THEN anyBtn = TRUE
+        IF widgetLive(f, i) AND (sw OR sh) AND f.Widgets[i].Kind = "PropGrid" THEN anyGrid = TRUE
+    NEXT i
+    IF anyBtn THEN
+        s = s + "\n"
+        s = s + "' _rtBtn — a stretched Button's face: the caption centred between brackets\n"
+        s = s + "' w cells apart, cut by characters when it does not fit.\n"
+        s = s + "FUNCTION _rtBtn(cap AS STRING, w AS INTEGER) AS STRING\n"
+        s = s + "    DIM room AS INTEGER = w - 4\n"
+        s = s + "    IF room < 0 THEN room = 0\n"
+        s = s + "    IF LEN(cap) > room THEN cap = Mid(cap, 1, room)\n"
+        s = s + "    DIM pad AS INTEGER = room - LEN(cap)\n"
+        s = s + "    IF pad < 0 THEN pad = 0\n"
+        s = s + "    RETURN " + qt + "[ " + qt + " + strings.Repeat(" + qt + " " + qt + ", pad / 2) + cap + strings.Repeat(" + qt + " " + qt + ", pad - pad / 2) + " + qt + " ]" + qt + "\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    IF anyGrid THEN
+        s = s + "\n"
+        s = s + "' _pgResize — a PropGrid's table and value editor at w x h cells: two equal\n"
+        s = s + "' columns that fill the width, as at design time.\n"
+        s = s + "FUNCTION _pgResize(t AS table.Model, ed AS textinput.Model, w AS INTEGER, h AS INTEGER) AS (table.Model, textinput.Model)\n"
+        s = s + "    DIM c AS INTEGER = (w - 4) / 2\n"
+        s = s + "    IF c < 3 THEN c = 3\n"
+        s = s + "    DIM cols AS []table.Column = t.Columns()\n"
+        s = s + "    DIM i AS INTEGER\n"
+        s = s + "    FOR i = 0 TO LEN(cols) - 1\n"
+        s = s + "        cols[i].Width = c\n"
+        s = s + "    NEXT i\n"
+        s = s + "    t.SetColumns(cols)\n"
+        s = s + "    t.SetWidth(_rtMin1(w))\n"
+        s = s + "    t.SetHeight(_rtMin1(h))\n"
+        s = s + "    ed.SetWidth(c - 1)\n"
+        s = s + "    RETURN t, ed\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    ' The form size the View lays out on: the chromed box, else the clamped
+    ' terminal.
+    DIM fw AS STRING = "fw"
+    DIM fh AS STRING = "fh"
+    IF formChromed(f) THEN
+        fw = "m._formW"
+        fh = "m._formH"
+    END IF
+    s = s + "\n"
+    DIM stretchHead AS STRING = "' _dbtuiStretch — give every stretched widget its size for the form as it\n"
+    stretchHead = stretchHead + "' is now (the terminal was resized, the form maximised or restored).\n"
+    stretchHead = stretchHead + "SUB _dbtuiStretch(m AS POINTER TO Model)\n"
+    DIM body AS STRING = ""
+    DIM anyTa AS BOOLEAN = FALSE
+    FOR i = 0 TO n - 1
+        DIM w AS DesignWidget = f.Widgets[i]
+        DIM aw AS BOOLEAN
+        DIM ah AS BOOLEAN
+        aw, ah = rtAxesF(w, f)
+        ' A ListBox has no size field: its bubbles list is the size (the
+        ' frame, if any, is drawn around it).
+        IF widgetLive(f, i) AND w.Kind = "ListBox" THEN
+            DIM lgw AS STRING
+            DIM lgh AS STRING
+            lgw, lgh = widgetGrow(w, f, fw, fh, 0)
+            DIM lin AS INTEGER = 0
+            IF widgetFramed(w) THEN lin = 2
+            DIM lcn AS STRING = "m." + w.Name + compSuffix(w.Kind)
+            IF lgh <> "" THEN body = body + "    " + lcn + ".SetHeight(_rtMin1(" + litInt(w.H - lin) + " + " + lgh + "))\n"
+            IF lgw <> "" THEN body = body + "    " + lcn + ".SetWidth(_rtMin1(" + litInt(w.W - lin) + " + " + lgw + "))\n"
+        END IF
+        IF widgetLive(f, i) AND (aw OR ah) THEN
+            DIM gw AS STRING
+            DIM gh AS STRING
+            gw, gh = widgetGrow(w, f, fw, fh, 0)
+            IF aw THEN body = body + "    m." + w.Name + "_W = _rtMin1(" + litInt(w.W) + " + " + gw + ")\n"
+            IF ah THEN body = body + "    m." + w.Name + "_H = _rtMin1(" + litInt(w.H) + " + " + gh + ")\n"
+            DIM cn AS STRING = "m." + w.Name + compSuffix(w.Kind)
+            IF w.Kind = "TextInput" AND aw THEN body = body + "    " + cn + ".SetWidth(_rtMin1(" + rtW(w, w.W - 1) + "))\n"
+            IF w.Kind = "ProgressBar" AND aw THEN body = body + "    " + cn + ".SetWidth(" + rtW(w, w.W) + ")\n"
+            IF w.Kind = "ComboBox" AND aw THEN body = body + "    " + cn + ".SetWidth(_rtMin1(" + rtW(w, w.W - 2) + "))\n"
+            IF w.Kind = "TextArea" OR w.Kind = "ScrollPanel" THEN
+                DIM iw AS INTEGER = w.W
+                DIM ih AS INTEGER = w.H
+                IF widgetFramed(w) THEN
+                    iw = framedContentW(w)
+                    ih = framedContentH(w)
+                END IF
+                IF aw THEN body = body + "    " + cn + ".SetWidth(_rtMin1(" + rtW(w, iw) + "))\n"
+                IF ah THEN body = body + "    " + cn + ".SetHeight(_rtMin1(" + rtH(w, ih) + "))\n"
+                ' Neither component moves its view when it is given more room:
+                ' one scrolled to its end would keep showing blank rows there.
+                IF w.Kind = "ScrollPanel" AND ah THEN body = body + "    " + cn + ".SetYOffset(" + cn + ".YOffset())\n"
+                IF w.Kind = "ScrollPanel" AND aw THEN body = body + "    " + cn + ".SetXOffset(" + cn + ".XOffset())\n"
+                IF w.Kind = "TextArea" AND ah THEN
+                    body = body + "    " + cn + " = _taClamp(" + cn + ")\n"
+                    anyTa = TRUE
+                END IF
+            END IF
+            IF w.Kind = "PropGrid" THEN body = body + "    " + cn + ", m." + w.Name + "_ed = _pgResize(" + cn + ", m." + w.Name + "_ed, " + rtW(w, w.W) + ", " + rtH(w, w.H) + ")\n"
+        END IF
+    NEXT i
+    IF anyTa THEN
+        s = s + "' _taClamp — a TextArea just resized, scrolled no further than its text\n"
+        s = s + "' goes: its view follows its cursor, so the cursor is walked up until the\n"
+        s = s + "' view has come back, then down again to where it was.\n"
+        s = s + "FUNCTION _taClamp(ta AS textarea.Model) AS textarea.Model\n"
+        s = s + "    DIM maxOff AS INTEGER = _taRows(ta, " + Chr(34) + Chr(34) + ") - ta.Height()\n"
+        s = s + "    IF maxOff < 0 THEN maxOff = 0\n"
+        s = s + "    DIM col AS INTEGER = ta.Column()\n"
+        s = s + "    DIM steps AS INTEGER = 0\n"
+        s = s + "    DIM ln AS INTEGER\n"
+        s = s + "    DIM ro AS INTEGER\n"
+        s = s + "    DO WHILE ta.ScrollYOffset() > maxOff AND steps < 10000\n"
+        s = s + "        ln = ta.Line()\n"
+        s = s + "        ro = ta.LineInfo().RowOffset\n"
+        s = s + "        ta.CursorUp()\n"
+        s = s + "        IF ta.Line() = ln AND ta.LineInfo().RowOffset = ro THEN EXIT DO\n"
+        s = s + "        steps = steps + 1\n"
+        s = s + "    LOOP\n"
+        s = s + "    IF steps = 0 THEN RETURN ta\n"
+        s = s + "    DIM i AS INTEGER\n"
+        s = s + "    FOR i = 1 TO steps\n"
+        s = s + "        ta.CursorDown()\n"
+        s = s + "    NEXT i\n"
+        s = s + "    ta.SetCursorColumn(col)\n"
+        s = s + "    RETURN ta\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+    END IF
+    s = s + stretchHead
+    IF strings.Contains(body, "fw - ") THEN
+        s = s + "    DIM fw AS INTEGER = m.Width\n"
+        s = s + "    IF fw < 1 THEN fw = 80\n"
+        s = s + floorLines(f, "    ", "fw", "")
+    END IF
+    IF strings.Contains(body, "fh - ") THEN
+        s = s + "    DIM fh AS INTEGER = m.Height\n"
+        s = s + "    IF fh < 1 THEN fh = 24\n"
+        s = s + floorLines(f, "    ", "", "fh")
+    END IF
+    s = s + body
+    ' Last, with every size settled: scroll offsets that are now out of range.
+    DIM clamps AS STRING = rtScrollClamps(f)
+    IF clamps <> "" THEN
+        DIM decls AS STRING = liveEmitHitDecls(f)
+        s = s + decls
+        IF strings.Contains(decls, "_hitW") AND NOT strings.Contains(clamps, "_hitW") THEN s = s + "    _ = _hitW\n"
+        IF strings.Contains(decls, "_hitH") AND NOT strings.Contains(clamps, "_hitH") THEN s = s + "    _ = _hitH\n"
+        s = s + clamps
+    END IF
+    s = s + "END SUB\n"
+    RETURN s
+END FUNCTION
+
+' --- Container scrollbars ----------------------------------------------------
+'
+' A Panel or TabStrip page with more content than rows draws a vertical
+' scrollbar in the last column of its interior — only while there is
+' somewhere to scroll, so a container that never overflows gives up no
+' column. It is the ScrollBar widget's own bar (scrollBarEmitRuntime): the
+' thumb is as long as the share of the content in view, ▲ / ▼ step a row,
+' the track pages, and the thumb can be dragged. A drag is two Model fields:
+' _sbDrag (the index of the widget whose thumb is held, -1 for none) and
+' _sbGrab (which cell of the thumb). A vertical ScrollBar widget is dragged
+' through the same two.
+
+' sbContainer — does widget i get a scrollbar: a live Panel / paged TabStrip
+' that can overflow at all (its scroll range is not the constant 0)?
+FUNCTION sbContainer(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    IF NOT (f.Widgets[i].Kind = "Panel" OR liveTabHasPages(f, i)) THEN RETURN FALSE
+    IF NOT widgetLive(f, i) THEN RETURN FALSE
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    xs, ys, ws, hs = liveBox(f, i, FALSE)
+    _ = xs
+    _ = ys
+    _ = ws
+    RETURN panelScrollMax(f, f.Widgets[i], hs) <> "0"
+END FUNCTION
+
+' sbKind — is widget i a live vertical ScrollBar?
+FUNCTION sbKind(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    RETURN f.Widgets[i].Kind = "ScrollBar" AND strings.ToLower(f.Widgets[i].Orient) = "v" AND widgetLive(f, i)
+END FUNCTION
+
+' sbAny — does the form draw a vertical bar at all (and so need the shared
+' runtime and the drag fields)?
+FUNCTION sbAny(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF sbKind(f, i) OR sbContainer(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN gutAny(f)
+END FUNCTION
+
+' sbGeom — container i's bar in Update's terms, as source expressions: its
+' column, its first row, its height (the interior's) and the scroll range.
+FUNCTION sbGeom(f AS DesignForm, i AS INTEGER) AS (STRING, STRING, STRING, STRING)
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    xs, ys, ws, hs = liveBox(f, i, FALSE)
+    DIM il AS INTEGER
+    DIM it AS INTEGER
+    DIM ir AS INTEGER
+    DIM ib AS INTEGER
+    il, it, ir, ib = liveInsets(f.Widgets[i])
+    _ = il
+    DIM bx AS STRING = "(" + xs + " + " + ws + " - " + strconv.Itoa(ir + 1) + ")"
+    DIM ty AS STRING = "(" + ys + " + " + strconv.Itoa(it) + ")"
+    DIM ih AS STRING = "(" + hs + " - " + strconv.Itoa(it + ib) + ")"
+    RETURN bx, ty, ih, panelScrollMax(f, f.Widgets[i], hs)
+END FUNCTION
+
+' sbEmitClickPriority — a left click on a container's scrollbar, emitted
+' ahead of the widget hit-tests (the bar is drawn over whatever child reaches
+' that column). Innermost container first.
+FUNCTION sbEmitClickPriority(f AS DesignForm, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    IF NOT sbAny(f) THEN RETURN s
+    ' A press starts afresh: no thumb is held from an earlier one.
+    s = s + "        m._sbDrag = 0 - 1\n"
+    DIM order AS []INTEGER = liveHitOrder(f)
+    DIM q AS INTEGER
+    FOR q = 0 TO LEN(order) - 1
+        DIM i AS INTEGER = order[q]
+        IF sbContainer(f, i) THEN
+            DIM nm AS STRING = f.Widgets[i].Name
+            DIM p AS STRING = strconv.Itoa(i)
+            DIM bx AS STRING
+            DIM ty AS STRING
+            DIM ih AS STRING
+            DIM smax AS STRING
+            bx, ty, ih, smax = sbGeom(f, i)
+            s = s + "        IF mc.X = " + bx + " AND mc.Y >= " + ty + " AND mc.Y < " + ty + " + " + ih + liveClip(f, i, "mc.X", "mc.Y") + liveHitGuard(f, i) + " AND " + smax + " > 0 THEN\n"
+            IF liveStateExpr(f, i, "Disabled") <> "" THEN s = s + "            IF " + liveStateExpr(f, i, "Disabled") + " THEN RETURN m, NIL\n"
+            s = s + "            DIM sbcT" + p + " AS INTEGER\n"
+            s = s + "            DIM sbcL" + p + " AS INTEGER\n"
+            s = s + "            sbcT" + p + ", sbcL" + p + " = _sbThumb(" + ih + " - 2, m." + nm + "_Scroll, " + smax + ", " + ih + ")\n"
+            s = s + "            DIM sbcP" + p + " AS INTEGER = _sbPart(mc.Y - " + ty + ", " + ih + ", sbcT" + p + ", sbcL" + p + ")\n"
+            s = s + "            IF sbcP" + p + " = 1 THEN m." + nm + "_Scroll = _sbClamp(m." + nm + "_Scroll - 1, " + smax + ")\n"
+            s = s + "            IF sbcP" + p + " = 5 THEN m." + nm + "_Scroll = _sbClamp(m." + nm + "_Scroll + 1, " + smax + ")\n"
+            s = s + "            IF sbcP" + p + " = 2 THEN m." + nm + "_Scroll = _sbClamp(m." + nm + "_Scroll - " + ih + ", " + smax + ")\n"
+            s = s + "            IF sbcP" + p + " = 4 THEN m." + nm + "_Scroll = _sbClamp(m." + nm + "_Scroll + " + ih + ", " + smax + ")\n"
+            s = s + "            IF sbcP" + p + " = 3 THEN\n"
+            s = s + "                m._sbDrag = " + p + "\n"
+            s = s + "                m._sbGrab = mc.Y - " + ty + " - 1 - sbcT" + p + "\n"
+            s = s + "            END IF\n"
+            s = s + "            RETURN m, NIL\n"
+            s = s + "        END IF\n"
+        END IF
+    NEXT q
+    RETURN s
+END FUNCTION
+
+' sbEmitMotion — the mouse moved (inside Update's motion block, `mm`): while
+' a thumb is held and the left button is still down, the bar follows the
+' pointer's row and nothing else sees the move.
+FUNCTION sbEmitMotion(f AS DesignForm, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    IF NOT sbAny(f) THEN RETURN s
+    s = s + "        IF m._sbDrag >= 0 AND mm.Button <> tea.MouseLeft THEN m._sbDrag = 0 - 1\n"
+    s = s + "        IF m._sbDrag >= 0 THEN\n"
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM nm AS STRING = f.Widgets[i].Name
+        DIM p AS STRING = strconv.Itoa(i)
+        IF sbContainer(f, i) THEN
+            DIM bx AS STRING
+            DIM ty AS STRING
+            DIM ih AS STRING
+            DIM smax AS STRING
+            bx, ty, ih, smax = sbGeom(f, i)
+            _ = bx
+            s = s + "            IF m._sbDrag = " + p + " THEN m." + nm + "_Scroll = _sbDragPos(mm.Y - " + ty + ", " + ih + ", m._sbGrab, " + smax + ", " + ih + ")\n"
+        ELSEIF sbKind(f, i) THEN
+            DIM xs AS STRING
+            DIM ys AS STRING
+            DIM ws AS STRING
+            DIM hs AS STRING
+            xs, ys, ws, hs = liveBox(f, i, FALSE)
+            _ = xs
+            _ = ws
+            DIM rng AS INTEGER = f.Widgets[i].Max - f.Widgets[i].Min
+            IF rng < 1 THEN rng = 1
+            s = s + "            IF m._sbDrag = " + p + " THEN\n"
+            s = s + "                DIM sbdV" + p + " AS INTEGER = " + litInt(f.Widgets[i].Min) + " + _sbDragPos(mm.Y - " + ys + ", " + hs + ", m._sbGrab, " + strconv.Itoa(rng) + ", 1)\n"
+            s = s + "                IF sbdV" + p + " <> m." + nm + "_Val THEN\n"
+            s = s + "                    m." + nm + "_Val = sbdV" + p + "\n"
+            s = s + "                    dispatchChange(" + qt + nm + qt + ")\n"
+            s = s + "                END IF\n"
+            s = s + "            END IF\n"
+        END IF
+        ' A framed ScrollPanel / TextArea gutter's thumb (see "Framed gutters").
+        IF gutV(f, i) THEN
+            DIM gbx AS STRING
+            DIM gty AS STRING
+            DIM gvis AS STRING
+            DIM gpos AS STRING
+            DIM gmax AS STRING
+            gbx, gty, gvis, gpos, gmax = gutVGeom(f, i)
+            _ = gbx
+            _ = gpos
+            s = s + "            IF m._sbDrag = " + p + " THEN " + gutSet(f.Widgets[i], "_sbDragPos(mm.Y - " + gty + ", " + gvis + ", m._sbGrab, " + gmax + ", " + gvis + ")") + "\n"
+        END IF
+        IF gutH(f, i) THEN
+            DIM hby AS STRING
+            DIM hlx AS STRING
+            DIM hcw AS STRING
+            DIM hpos AS STRING
+            DIM hmax AS STRING
+            hby, hlx, hcw, hpos, hmax = gutHGeom(f, i)
+            _ = hby
+            _ = hpos
+            s = s + "            IF m._sbDrag = " + strconv.Itoa(LEN(f.Widgets) + i) + " THEN m." + nm + "_vp.SetXOffset(_sbDragPos(mm.X - " + hlx + ", " + hcw + ", m._sbGrab, " + hmax + ", " + hcw + "))\n"
+        END IF
+    NEXT i
+    s = s + "            RETURN m, NIL\n"
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' --- Wheel scroll chaining ------------------------------------------------------
+'
+' The wheel goes to the innermost thing that scrolls under the pointer. When
+' that is already at its end in the wheel's direction, the turn is passed to
+' the next container around it that can still scroll that way, and so on
+' outwards — what a browser does with nested scrolling boxes.
+
+' wheelState — an INTEGER expression that changes whenever the wheel moves
+' widget i: its selection, its value or its scroll offset.
+FUNCTION wheelState(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM w AS DesignWidget = f.Widgets[i]
+    IF w.Kind = "ListBox" OR w.Kind = "ComboBox" THEN RETURN "m." + w.Name + compSuffix(w.Kind) + ".Index()"
+    IF w.Kind = "PropGrid" THEN RETURN "m." + w.Name + "_tbl.Cursor()"
+    IF w.Kind = "ScrollPanel" THEN RETURN "m." + w.Name + "_vp.YOffset()"
+    IF w.Kind = "Panel" OR w.Kind = "TabStrip" THEN RETURN "m." + w.Name + "_Scroll"
+    RETURN "m." + w.Name + "_Val"
+END FUNCTION
+
+' wheelChain — the statements (inside Update's wheel block, `mw`) that hand a
+' wheel turn widget i did not use to the containers around it, nearest first:
+' the first that can scroll that way does, and the turn ends there. "" when
+' no container around widget i scrolls.
+FUNCTION wheelChain(f AS DesignForm, i AS INTEGER) AS STRING
+    DIM anc AS []INTEGER
+    DIM ok AS BOOLEAN
+    anc, ok = liveAncestors(f, i)
+    DIM s AS STRING = ""
+    IF NOT ok THEN RETURN s
+    DIM a AS INTEGER
+    FOR a = 0 TO LEN(anc) - 1
+        DIM xs AS STRING
+        DIM ys AS STRING
+        DIM ws AS STRING
+        DIM hs AS STRING
+        xs, ys, ws, hs = liveBox(f, anc[a], FALSE)
+        _ = xs
+        _ = ys
+        _ = ws
+        DIM smax AS STRING = panelScrollMax(f, f.Widgets[anc[a]], hs)
+        IF smax <> "0" THEN
+            DIM nm AS STRING = f.Widgets[anc[a]].Name
+            ' A disabled container takes no wheel, and passes none on.
+            IF liveStateExpr(f, anc[a], "Disabled") <> "" THEN s = s + "                IF " + liveStateExpr(f, anc[a], "Disabled") + " THEN RETURN m, NIL\n"
+            s = s + "                IF mw.Button = tea.MouseWheelUp AND m." + nm + "_Scroll > 0 THEN\n"
+            s = s + "                    m." + nm + "_Scroll = m." + nm + "_Scroll - 1\n"
+            s = s + "                    RETURN m, NIL\n"
+            s = s + "                END IF\n"
+            s = s + "                IF mw.Button <> tea.MouseWheelUp AND m." + nm + "_Scroll < " + smax + " THEN\n"
+            s = s + "                    m." + nm + "_Scroll = m." + nm + "_Scroll + 1\n"
+            s = s + "                    RETURN m, NIL\n"
+            s = s + "                END IF\n"
+        END IF
+    NEXT a
+    RETURN s
+END FUNCTION
+
+' --- Framed gutters -----------------------------------------------------------
+'
+' A framed ScrollPanel or TextArea with a scrollbar keeps a gutter for it
+' inside its frame: the last interior column (vertical) and, for a
+' ScrollPanel, the last interior row (horizontal). They are the same bar as a
+' container's: one thumb geometry (_sbThumb) for the drawing (_vgutter /
+' _hbar), the hit-test (_sbPart) and the drag (_sbDragPos). A held vertical
+' thumb is _sbDrag = the widget's index; a horizontal one is that plus the
+' number of widgets. A TextArea soft-wraps, so its horizontal bar only marks
+' the frame; and its view follows its cursor, so scrolling it moves the
+' cursor (_taScrollTo).
+
+' gutV / gutH — does widget i have a live vertical / horizontal gutter?
+FUNCTION gutV(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    DIM w AS DesignWidget = f.Widgets[i]
+    IF NOT (w.Kind = "ScrollPanel" OR w.Kind = "TextArea") THEN RETURN FALSE
+    RETURN widgetFramed(w) AND widgetReserveVGutter(w) AND widgetLive(f, i)
+END FUNCTION
+
+FUNCTION gutH(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    DIM w AS DesignWidget = f.Widgets[i]
+    IF w.Kind <> "ScrollPanel" THEN RETURN FALSE
+    RETURN widgetFramed(w) AND widgetReserveHGutter(w) AND widgetLive(f, i)
+END FUNCTION
+
+' gutAny — does the form draw a gutter at all (and so need the bar runtime)?
+FUNCTION gutAny(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM w AS DesignWidget = f.Widgets[i]
+        IF (w.Kind = "ScrollPanel" OR w.Kind = "TextArea") AND widgetFramed(w) THEN
+            IF widgetReserveVGutter(w) OR widgetReserveHGutter(w) THEN RETURN TRUE
+        END IF
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' gutVGeom — widget i's vertical gutter in Update's terms, as source
+' expressions: its column, its first row, its rows, the scroll position and
+' the scroll range.
+FUNCTION gutVGeom(f AS DesignForm, i AS INTEGER) AS (STRING, STRING, STRING, STRING, STRING)
+    DIM w AS DesignWidget = f.Widgets[i]
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    xs, ys, ws, hs = liveBox(f, i, FALSE)
+    _ = ws
+    _ = hs
+    DIM vis AS STRING = rtH(w, framedContentH(w))
+    DIM bx AS STRING = "(" + xs + " + " + rtW(w, w.W - 2) + ")"
+    DIM ty AS STRING = "(" + ys + " + 1)"
+    IF w.Kind = "TextArea" THEN
+        ' (Displayed rows: a soft-wrapped line counts once per row — _taRows.)
+        RETURN bx, ty, vis, "m." + w.Name + "_ta.ScrollYOffset()", "(_taRows(m." + w.Name + "_ta, " + Chr(34) + w.Name + Chr(34) + ") - " + vis + ")"
+    END IF
+    RETURN bx, ty, vis, "m." + w.Name + "_vp.YOffset()", "(m." + w.Name + "_vp.TotalLineCount() - " + vis + ")"
+END FUNCTION
+
+' gutHGeom — a ScrollPanel's horizontal gutter: its row, its first column,
+' its columns, the scroll position and the scroll range (on the widest line
+' of the content it has now — scrollPanelMaxWExpr).
+FUNCTION gutHGeom(f AS DesignForm, i AS INTEGER) AS (STRING, STRING, STRING, STRING, STRING)
+    DIM w AS DesignWidget = f.Widgets[i]
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    xs, ys, ws, hs = liveBox(f, i, FALSE)
+    _ = ws
+    _ = hs
+    DIM cw AS STRING = rtW(w, framedContentW(w))
+    DIM by AS STRING = "(" + ys + " + " + rtH(w, w.H - 2) + ")"
+    DIM lx AS STRING = "(" + xs + " + 1)"
+    RETURN by, lx, cw, "m." + w.Name + "_vp.XOffset()", "(" + scrollPanelMaxWExpr(w) + " - " + cw + ")"
+END FUNCTION
+
+' gutSet — the statement that scrolls w vertically to `expr`.
+FUNCTION gutSet(w AS DesignWidget, expr AS STRING) AS STRING
+    IF w.Kind = "TextArea" THEN RETURN "m." + w.Name + "_ta = _taScrollTo(m." + w.Name + "_ta, " + expr + ")"
+    RETURN "m." + w.Name + "_vp.SetYOffset(" + expr + ")"
+END FUNCTION
+
+' gutEmitClick — a left click on widget i's gutters, inside its click block
+' (after the focus has moved to it): an arrow steps, the track pages toward
+' the click, the thumb starts a drag that sbEmitMotion follows.
+FUNCTION gutEmitClick(f AS DesignForm, i AS INTEGER, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    DIM p AS STRING = strconv.Itoa(i)
+    DIM w AS DesignWidget = f.Widgets[i]
+    _ = qt
+    IF gutV(f, i) THEN
+        DIM bx AS STRING
+        DIM ty AS STRING
+        DIM vis AS STRING
+        DIM pos AS STRING
+        DIM smax AS STRING
+        bx, ty, vis, pos, smax = gutVGeom(f, i)
+        s = s + "            IF mc.X = " + bx + " AND mc.Y >= " + ty + " AND mc.Y < " + ty + " + " + vis + " THEN\n"
+        s = s + "                DIM gvT" + p + " AS INTEGER\n"
+        s = s + "                DIM gvL" + p + " AS INTEGER\n"
+        s = s + "                gvT" + p + ", gvL" + p + " = _sbThumb(" + vis + " - 2, " + pos + ", " + smax + ", " + vis + ")\n"
+        s = s + "                DIM gvP" + p + " AS INTEGER = _sbPart(mc.Y - " + ty + ", " + vis + ", gvT" + p + ", gvL" + p + ")\n"
+        s = s + "                DIM gvN" + p + " AS INTEGER = " + pos + "\n"
+        s = s + "                IF gvP" + p + " = 1 THEN gvN" + p + " = gvN" + p + " - 1\n"
+        s = s + "                IF gvP" + p + " = 5 THEN gvN" + p + " = gvN" + p + " + 1\n"
+        s = s + "                IF gvP" + p + " = 2 THEN gvN" + p + " = gvN" + p + " - " + vis + "\n"
+        s = s + "                IF gvP" + p + " = 4 THEN gvN" + p + " = gvN" + p + " + " + vis + "\n"
+        s = s + "                IF gvP" + p + " = 3 THEN\n"
+        s = s + "                    m._sbDrag = " + p + "\n"
+        s = s + "                    m._sbGrab = mc.Y - " + ty + " - 1 - gvT" + p + "\n"
+        s = s + "                ELSE\n"
+        s = s + "                    " + gutSet(w, "_sbClamp(gvN" + p + ", " + smax + ")") + "\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+    END IF
+    IF gutH(f, i) THEN
+        DIM by AS STRING
+        DIM lx AS STRING
+        DIM cw AS STRING
+        DIM hpos AS STRING
+        DIM hmax AS STRING
+        by, lx, cw, hpos, hmax = gutHGeom(f, i)
+        s = s + "            IF mc.Y = " + by + " AND mc.X >= " + lx + " AND mc.X < " + lx + " + " + cw + " THEN\n"
+        s = s + "                DIM ghT" + p + " AS INTEGER\n"
+        s = s + "                DIM ghL" + p + " AS INTEGER\n"
+        s = s + "                ghT" + p + ", ghL" + p + " = _sbThumb(" + cw + " - 2, " + hpos + ", " + hmax + ", " + cw + ")\n"
+        s = s + "                DIM ghP" + p + " AS INTEGER = _sbPart(mc.X - " + lx + ", " + cw + ", ghT" + p + ", ghL" + p + ")\n"
+        s = s + "                DIM ghN" + p + " AS INTEGER = " + hpos + "\n"
+        s = s + "                IF ghP" + p + " = 1 THEN ghN" + p + " = ghN" + p + " - 1\n"
+        s = s + "                IF ghP" + p + " = 5 THEN ghN" + p + " = ghN" + p + " + 1\n"
+        s = s + "                IF ghP" + p + " = 2 THEN ghN" + p + " = ghN" + p + " - " + cw + "\n"
+        s = s + "                IF ghP" + p + " = 4 THEN ghN" + p + " = ghN" + p + " + " + cw + "\n"
+        s = s + "                IF ghP" + p + " = 3 THEN\n"
+        s = s + "                    m._sbDrag = " + strconv.Itoa(LEN(f.Widgets) + i) + "\n"
+        s = s + "                    m._sbGrab = mc.X - " + lx + " - 1 - ghT" + p + "\n"
+        s = s + "                ELSE\n"
+        s = s + "                    m." + w.Name + "_vp.SetXOffset(_sbClamp(ghN" + p + ", " + hmax + "))\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+    END IF
+    RETURN s
+END FUNCTION
+
+' gutEmitRuntime — _taScrollTo, for a form with a framed TextArea that has a
+' scrollbar. The bubbles textarea shows what its cursor is on and has no
+' scroll setter: the cursor is walked up or down until the view's first row
+' is the one asked for (or it can go no further).
+FUNCTION gutEmitRuntime(f AS DesignForm, qt AS STRING) AS STRING
+    DIM any AS BOOLEAN = FALSE
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Kind = "TextArea" AND gutV(f, i) THEN any = TRUE
+    NEXT i
+    _ = qt
+    IF NOT any THEN RETURN ""
+    DIM s AS STRING = ""
+    s = s + "\n"
+    s = s + "' _taScrollTo — a TextArea scrolled so that row `target` is its first: its\n"
+    s = s + "' cursor is moved until the view follows it there.\n"
+    s = s + "FUNCTION _taScrollTo(ta AS textarea.Model, target AS INTEGER) AS textarea.Model\n"
+    s = s + "    DIM guard AS INTEGER\n"
+    s = s + "    DIM off AS INTEGER\n"
+    s = s + "    DIM ln AS INTEGER\n"
+    s = s + "    DIM ro AS INTEGER\n"
+    s = s + "    FOR guard = 0 TO 9999\n"
+    s = s + "        off = ta.ScrollYOffset()\n"
+    s = s + "        IF off = target THEN EXIT FOR\n"
+    s = s + "        ln = ta.Line()\n"
+    s = s + "        ro = ta.LineInfo().RowOffset\n"
+    s = s + "        IF off > target THEN\n"
+    s = s + "            ta.CursorUp()\n"
+    s = s + "        ELSE\n"
+    s = s + "            ta.CursorDown()\n"
+    s = s + "        END IF\n"
+    s = s + "        IF ta.ScrollYOffset() = off AND ta.Line() = ln AND ta.LineInfo().RowOffset = ro THEN EXIT FOR\n"
+    s = s + "    NEXT guard\n"
+    s = s + "    RETURN ta\n"
+    s = s + "END FUNCTION\n"
+    RETURN s
+END FUNCTION
+
+' --- Runtime: focus, mouse routing, layer helpers --------------------------
+
+' liveEmitHitDecls — the _hitW / _hitH locals an anchored hit box refers to,
+' for the generated functions that hit-test outside Update.
+FUNCTION liveEmitHitDecls(f AS DesignForm) AS STRING
+    DIM needW AS BOOLEAN
+    DIM needH AS BOOLEAN
+    needW, needH = anchorHitNeeds(f)
+    DIM s AS STRING = ""
+    IF needW THEN
+        s = s + "    DIM _hitW AS INTEGER = m.Width\n"
+        s = s + "    IF _hitW < 1 THEN _hitW = 80\n"
+        s = s + floorLines(f, "    ", "_hitW", "")
+    END IF
+    IF needH THEN
+        s = s + "    DIM _hitH AS INTEGER = m.Height\n"
+        s = s + "    IF _hitH < 1 THEN _hitH = 24\n"
+        s = s + floorLines(f, "    ", "", "_hitH")
+    END IF
+    RETURN s
+END FUNCTION
+
+FUNCTION liveEmitRuntime(f AS DesignForm, hasSync AS BOOLEAN, qt AS STRING) AS STRING
+    DIM n AS INTEGER = LEN(f.Widgets)
+    DIM nStr AS STRING = strconv.Itoa(n)
+    DIM s AS STRING = ""
+    DIM i AS INTEGER
+    DIM anyMouse AS BOOLEAN = liveAnyMouse(f)
+    IF liveFocusFn(f) OR anyMouse THEN
+        s = s + "\n"
+        s = s + "' _dbtuiCanFocus — can widget i take focus and input: a real control\n"
+        s = s + "' that is neither hidden nor disabled (itself or the Panel it is in)?\n"
+        s = s + "FUNCTION _dbtuiCanFocus(m AS POINTER TO Model, i AS INTEGER) AS BOOLEAN\n"
+        s = s + dynEmitCanFocusHook(nStr)
+        s = s + "    IF i < 0 OR i >= " + nStr + " THEN RETURN FALSE\n"
+        FOR i = 0 TO n - 1
+            IF f.Widgets[i].Kind = "Dialog" OR NOT widgetLive(f, i) THEN
+                s = s + "    IF i = " + strconv.Itoa(i) + " THEN RETURN FALSE\n"
+            ELSEIF liveBlockedExpr(f, i) <> "" THEN
+                s = s + "    IF i = " + strconv.Itoa(i) + " AND (" + liveBlockedExpr(f, i) + ") THEN RETURN FALSE\n"
+            END IF
+        NEXT i
+        s = s + "    _ = m\n"
+        s = s + "    RETURN TRUE\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    IF liveFocusFn(f) THEN
+        s = s + "\n"
+        s = s + "' _dbtuiNextFocus — the next focusable widget after `start`, walking\n"
+        s = s + "' forward (delta 1) or back (delta -1); `start` itself when there is none.\n"
+        s = s + "FUNCTION _dbtuiNextFocus(m AS POINTER TO Model, start AS INTEGER, delta AS INTEGER) AS INTEGER\n"
+        s = s + "    DIM i AS INTEGER = start\n"
+        s = s + "    DIM c AS INTEGER\n"
+        s = s + "    FOR c = 1 TO " + dynFocusCount(nStr) + "\n"
+        s = s + "        i = i + delta\n"
+        s = s + "        IF i >= " + dynFocusCount(nStr) + " THEN i = 0\n"
+        s = s + "        IF i < 0 THEN i = " + dynFocusCount(nStr) + " - 1\n"
+        s = s + "        IF _dbtuiCanFocus(m, i) THEN RETURN i\n"
+        s = s + "    NEXT c\n"
+        s = s + "    RETURN start\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiSetFocus — the one place focus changes (Tab, a click, <Name>_SetFocus,\n"
+        s = s + "' a focused widget being hidden): fires LostFocus on the old widget, then\n"
+        s = s + "' GotFocus on the new one.\n"
+        s = s + "SUB _dbtuiSetFocus(m AS POINTER TO Model, idx AS INTEGER)\n"
+        s = s + "    IF idx = m.Focus THEN RETURN\n"
+        s = s + "    IF NOT _dbtuiCanFocus(m, idx) THEN RETURN\n"
+        s = s + "    DIM old AS INTEGER = m.Focus\n"
+        s = s + "    m.Focus = idx\n"
+        IF hasSync THEN s = s + "    syncFocusComp(m)\n"
+        FOR i = 0 TO n - 1
+            IF liveHas(f, i, "LostFocus") THEN s = s + "    IF old = " + strconv.Itoa(i) + " THEN " + f.Widgets[i].Name + "_LostFocus()\n"
+        NEXT i
+        FOR i = 0 TO n - 1
+            IF liveHas(f, i, "GotFocus") THEN s = s + "    IF idx = " + strconv.Itoa(i) + " THEN " + f.Widgets[i].Name + "_GotFocus()\n"
+        NEXT i
+        s = s + dynEmitSetFocusHook()
+        s = s + "    _ = old\n"
+        s = s + "END SUB\n"
+    END IF
+    IF anyMouse THEN
+        s = s + "\n"
+        s = s + "' _dbtuiHit — index of the widget drawn at screen cell (x, y), or -1.\n"
+        s = s + "' Nothing is hit while a dialog, menu or ComboBox popup is open over the form.\n"
+        s = s + "FUNCTION _dbtuiHit(m AS POINTER TO Model, x AS INTEGER, y AS INTEGER) AS INTEGER\n"
+        FOR i = 0 TO n - 1
+            IF f.Widgets[i].Kind = "Dialog" THEN s = s + "    IF m." + f.Widgets[i].Name + "_Active THEN RETURN 0 - 1\n"
+            IF (f.Widgets[i].Kind = "Menubar" OR f.Widgets[i].Kind = "ComboBox") AND widgetLive(f, i) THEN s = s + "    IF m." + f.Widgets[i].Name + "_Open THEN RETURN 0 - 1\n"
+        NEXT i
+        s = s + liveEmitHitDecls(f)
+        DIM order AS []INTEGER = liveHitOrder(f)
+        DIM q AS INTEGER
+        FOR q = 0 TO LEN(order) - 1
+            DIM hi AS INTEGER = order[q]
+            IF f.Widgets[hi].Kind <> "Dialog" THEN
+                DIM hxs AS STRING
+                DIM hys AS STRING
+                DIM hws AS STRING
+                DIM hhs AS STRING
+                hxs, hys, hws, hhs = liveBox(f, hi, FALSE)
+                s = s + "    IF x >= " + hxs + " AND x < " + hxs + " + " + hws + " AND y >= " + hys + " AND y < " + hys + " + " + hhs + liveClip(f, hi, "x", "y") + liveHitGuard(f, hi) + " THEN RETURN " + strconv.Itoa(hi) + "\n"
+            END IF
+        NEXT q
+        s = s + "    RETURN 0 - 1\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiOrigin — screen cell of widget i's top-left corner.\n"
+        s = s + "FUNCTION _dbtuiOrigin(m AS POINTER TO Model, i AS INTEGER) AS (INTEGER, INTEGER)\n"
+        DIM decls AS STRING = liveEmitHitDecls(f)
+        s = s + decls
+        IF strings.Contains(decls, "_hitW") THEN s = s + "    _ = _hitW\n"
+        IF strings.Contains(decls, "_hitH") THEN s = s + "    _ = _hitH\n"
+        FOR i = 0 TO n - 1
+            IF liveHas(f, i, "MouseDown") OR liveHas(f, i, "MouseUp") OR liveHas(f, i, "MouseMove") THEN
+                DIM oxs AS STRING
+                DIM oys AS STRING
+                DIM ows AS STRING
+                DIM ohs AS STRING
+                oxs, oys, ows, ohs = liveBox(f, i, FALSE)
+                _ = ows
+                _ = ohs
+                s = s + "    IF i = " + strconv.Itoa(i) + " THEN RETURN " + oxs + ", " + oys + "\n"
+            END IF
+        NEXT i
+        s = s + "    _ = m\n"
+        s = s + "    RETURN 0, 0\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiMouseEv — route a raw mouse event (kind: down / up / move) to the\n"
+        s = s + "' handler of the widget under the cursor, in that widget's own cells (0,0 =\n"
+        s = s + "' its top-left). An up goes to the widget the button went down on.\n"
+        s = s + "SUB _dbtuiMouseEv(m AS POINTER TO Model, kind AS STRING, button AS STRING, x AS INTEGER, y AS INTEGER)\n"
+        s = s + "    DIM i AS INTEGER = _dbtuiHit(m, x, y)\n"
+        s = s + "    IF kind = " + qt + "up" + qt + " THEN\n"
+        s = s + "        IF m._mCap >= 0 THEN i = m._mCap\n"
+        s = s + "        m._mCap = 0 - 1\n"
+        s = s + "    END IF\n"
+        s = s + "    IF kind = " + qt + "down" + qt + " THEN m._mCap = i\n"
+        s = s + "    IF NOT _dbtuiCanFocus(m, i) THEN RETURN\n"
+        s = s + "    DIM ox AS INTEGER\n"
+        s = s + "    DIM oy AS INTEGER\n"
+        s = s + "    ox, oy = _dbtuiOrigin(m, i)\n"
+        DIM evk AS INTEGER
+        FOR evk = 0 TO 2
+            DIM evName AS STRING = "MouseDown"
+            DIM evKind AS STRING = "down"
+            IF evk = 1 THEN
+                evName = "MouseUp"
+                evKind = "up"
+            END IF
+            IF evk = 2 THEN
+                evName = "MouseMove"
+                evKind = "move"
+            END IF
+            IF liveAny(f, evName) THEN
+                s = s + "    IF kind = " + qt + evKind + qt + " THEN\n"
+                FOR i = 0 TO n - 1
+                    IF liveHas(f, i, evName) THEN s = s + "        IF i = " + strconv.Itoa(i) + " THEN " + f.Widgets[i].Name + "_" + evName + "(button, x - ox, y - oy)\n"
+                NEXT i
+                s = s + "    END IF\n"
+            END IF
+        NEXT evk
+        s = s + "END SUB\n"
+    END IF
+    ' (A file dialog puts the picker's rows on its own background with it.)
+    IF formUsesColors(f) OR formHasFileDialog(f) THEN
+        s = s + "\n"
+        s = s + "' _dbtuiTintStr — text drawn in the given foreground / background colour (a\n"
+        s = s + "' 256-colour index or #rrggbb; " + qt + qt + " = leave that one alone). Styling already in\n"
+        s = s + "' the text (a focus highlight, a component's own colours) is kept: the tint is\n"
+        s = s + "' switched back on after every reset inside it.\n"
+        s = s + "FUNCTION _dbtuiTintStr(v AS STRING, fg AS STRING, bg AS STRING) AS STRING\n"
+        s = s + "    DIM st AS lipgloss.Style = lipgloss.NewStyle()\n"
+        s = s + "    IF fg <> " + qt + qt + " THEN st = st.Foreground(lipgloss.Color(fg))\n"
+        s = s + "    IF bg <> " + qt + qt + " THEN st = st.Background(lipgloss.Color(bg))\n"
+        ' What the style writes ahead of its text is the "colours on" sequence.
+        s = s + "    DIM tintOn AS STRING = strings.SplitN(st.Render(" + qt + "X" + qt + "), " + qt + "X" + qt + ", 2)[0]\n"
+        s = s + "    IF tintOn = " + qt + qt + " THEN RETURN v\n"
+        s = s + "    DIM off AS STRING = Chr(27) + " + qt + "[m" + qt + "\n"
+        s = s + "    DIM ls AS []STRING = strings.Split(v, " + qt + "\\n" + qt + ")\n"
+        s = s + "    DIM i AS INTEGER\n"
+        s = s + "    FOR i = 0 TO LEN(ls) - 1\n"
+        s = s + "        DIM ln AS STRING = strings.ReplaceAll(ls[i], Chr(27) + " + qt + "[0m" + qt + ", off)\n"
+        s = s + "        ls[i] = tintOn + strings.ReplaceAll(ln, off, off + tintOn) + off\n"
+        s = s + "    NEXT i\n"
+        s = s + "    RETURN strings.Join(ls, " + qt + "\\n" + qt + ")\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiTint — a widget's layer redrawn in its designed colours.\n"
+        s = s + "FUNCTION _dbtuiTint(l AS POINTER TO lipgloss.Layer, fg AS STRING, bg AS STRING) AS POINTER TO lipgloss.Layer\n"
+        s = s + "    RETURN lipgloss.NewLayer(_dbtuiTintStr(l.GetContent(), fg, bg)).X(l.GetX()).Y(l.GetY()).Z(l.GetZ())\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    IF liveAnyEn(f) THEN
+        s = s + "\n"
+        s = s + "' _dbtuiDimLayer — a disabled widget's layer: same place, its own colours\n"
+        s = s + "' and focus highlight dropped, drawn faint.\n"
+        s = s + "FUNCTION _dbtuiDimLayer(l AS POINTER TO lipgloss.Layer) AS POINTER TO lipgloss.Layer\n"
+        s = s + "    DIM v AS STRING = lipgloss.NewStyle().Faint(TRUE).Render(ansi.Strip(l.GetContent()))\n"
+        s = s + "    RETURN lipgloss.NewLayer(v).X(l.GetX()).Y(l.GetY()).Z(l.GetZ())\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    IF liveHasChildren(f) THEN
+        s = s + "\n"
+        s = s + "' _pnClip — crop a Panel child's layer to the Panel interior (w x h cells,\n"
+        s = s + "' origin 0,0): rows scrolled above / below it are dropped, columns past\n"
+        s = s + "' either edge are cut (ANSI-aware). An empty layer when nothing is left.\n"
+        s = s + "FUNCTION _pnClip(l AS POINTER TO lipgloss.Layer, w AS INTEGER, h AS INTEGER) AS POINTER TO lipgloss.Layer\n"
+        s = s + "    DIM x AS INTEGER = l.GetX()\n"
+        s = s + "    DIM y AS INTEGER = l.GetY()\n"
+        s = s + "    DIM src AS []STRING = strings.Split(l.GetContent(), " + qt + "\\n" + qt + ")\n"
+        s = s + "    DIM out AS []STRING\n"
+        s = s + "    DIM r AS INTEGER\n"
+        s = s + "    FOR r = 0 TO LEN(src) - 1\n"
+        s = s + "        IF y + r >= 0 AND y + r < h THEN\n"
+        s = s + "            DIM c0 AS INTEGER = 0\n"
+        s = s + "            IF x < 0 THEN c0 = 0 - x\n"
+        s = s + "            DIM c1 AS INTEGER = lipgloss.Width(src[r])\n"
+        s = s + "            IF x + c1 > w THEN c1 = w - x\n"
+        s = s + "            IF c1 > c0 THEN\n"
+        s = s + "                out = APPEND(out, ansi.Cut(src[r], c0, c1))\n"
+        s = s + "            ELSE\n"
+        s = s + "                out = APPEND(out, " + qt + qt + ")\n"
+        s = s + "            END IF\n"
+        s = s + "        END IF\n"
+        s = s + "    NEXT r\n"
+        s = s + "    IF LEN(out) = 0 THEN RETURN lipgloss.NewLayer(" + qt + qt + ")\n"
+        s = s + "    IF x < 0 THEN x = 0\n"
+        s = s + "    IF y < 0 THEN y = 0\n"
+        s = s + "    RETURN lipgloss.NewLayer(strings.Join(out, " + qt + "\\n" + qt + ")).X(x).Y(y).Z(l.GetZ())\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    ' Only a Panel that stretches vertically needs its scroll range worked out
+    ' at run time (panelScrollMax emits a constant otherwise).
+    DIM anyPanel AS BOOLEAN = FALSE
+    DIM pgRowsCode AS STRING = ""
+    FOR i = 0 TO n - 1
+        IF (f.Widgets[i].Kind = "Panel" OR liveTabHasPages(f, i)) AND widgetLive(f, i) THEN
+            DIM pmXs AS STRING
+            DIM pmYs AS STRING
+            DIM pmWs AS STRING
+            DIM pmHs AS STRING
+            pmXs, pmYs, pmWs, pmHs = liveBox(f, i, FALSE)
+            _ = pmXs
+            _ = pmYs
+            _ = pmWs
+            DIM pmMax AS STRING = panelScrollMax(f, f.Widgets[i], pmHs)
+            IF strings.Contains(pmMax, "_pnMax") THEN anyPanel = TRUE
+            ' A TabStrip's content differs from page to page.
+            IF strings.Contains(pmMax, "_pgRows(") THEN pgRowsCode = pgRowsCode + tabStripEmitPgRows(f, i)
+        END IF
+    NEXT i
+    IF anyPanel THEN
+        s = s + "\n"
+        s = s + "' _pnMax — the furthest a Panel scrolls: its rows of content less the rows\n"
+        s = s + "' it shows, never negative.\n"
+        s = s + "FUNCTION _pnMax(content AS INTEGER, vis AS INTEGER) AS INTEGER\n"
+        s = s + "    IF content <= vis THEN RETURN 0\n"
+        s = s + "    RETURN content - vis\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    s = s + pgRowsCode
+    ' (A run-time widget in a container is revealed with _pnReveal too.)
+    IF liveHasChildren(f) OR dynHasContainers(f) THEN
+        s = s + "\n"
+        s = s + "' _pnReveal — the scroll offset that brings rows top .. top+h-1 of a Panel's\n"
+        s = s + "' content into its vis visible rows (the top wins when it cannot all fit),\n"
+        s = s + "' moving no further than needed and staying within 0 .. maxS.\n"
+        s = s + "FUNCTION _pnReveal(scroll AS INTEGER, top AS INTEGER, h AS INTEGER, vis AS INTEGER, maxS AS INTEGER) AS INTEGER\n"
+        s = s + "    IF top + h > scroll + vis THEN scroll = top + h - vis\n"
+        s = s + "    IF top < scroll THEN scroll = top\n"
+        s = s + "    IF scroll > maxS THEN scroll = maxS\n"
+        s = s + "    IF scroll < 0 THEN scroll = 0\n"
+        s = s + "    RETURN scroll\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiReveal — scroll the Panel(s) around widget idx so that it is in view\n"
+        s = s + "' (keyboard focus moved to it: Tab, Shift+Tab, <Name>_SetFocus).\n"
+        s = s + "SUB _dbtuiReveal(m AS POINTER TO Model, idx AS INTEGER)\n"
+        DIM rvDecls AS STRING = liveEmitHitDecls(f)
+        s = s + rvDecls
+        IF strings.Contains(rvDecls, "_hitW") THEN s = s + "    _ = _hitW\n"
+        IF strings.Contains(rvDecls, "_hitH") THEN s = s + "    _ = _hitH\n"
+        FOR i = 0 TO n - 1
+            DIM rvAnc AS []INTEGER
+            DIM rvOk AS BOOLEAN
+            rvAnc, rvOk = liveAncestors(f, i)
+            IF rvOk AND LEN(rvAnc) > 0 AND f.Widgets[i].Kind <> "Dialog" THEN
+                DIM rvXs AS STRING
+                DIM rvYs AS STRING
+                DIM rvWs AS STRING
+                DIM rvHs AS STRING
+                rvXs, rvYs, rvWs, rvHs = liveBox(f, i, FALSE)
+                _ = rvXs
+                _ = rvYs
+                _ = rvWs
+                s = s + "    IF idx = " + strconv.Itoa(i) + " THEN\n"
+                DIM rvK AS INTEGER
+                FOR rvK = 0 TO LEN(rvAnc) - 1
+                    DIM rvP AS DesignWidget = f.Widgets[rvAnc[rvK]]
+                    DIM pXs AS STRING
+                    DIM pYs AS STRING
+                    DIM pWs AS STRING
+                    DIM pHs AS STRING
+                    pXs, pYs, pWs, pHs = liveBox(f, rvAnc[rvK], FALSE)
+                    _ = pXs
+                    _ = pYs
+                    _ = pWs
+                    ' The rows a container shows: its box less its top and bottom insets.
+                    DIM rvIl AS INTEGER
+                    DIM rvIt AS INTEGER
+                    DIM rvIr AS INTEGER
+                    DIM rvIb AS INTEGER
+                    rvIl, rvIt, rvIr, rvIb = liveInsets(rvP)
+                    _ = rvIl
+                    _ = rvIr
+                    s = s + "        m." + rvP.Name + "_Scroll = _pnReveal(m." + rvP.Name + "_Scroll, " + liveRelTop(f, i, rvAnc, rvK) + ", " + rvHs + ", " + pHs + " - " + strconv.Itoa(rvIt + rvIb) + ", " + panelScrollMax(f, rvP, pHs) + ")\n"
+                NEXT rvK
+                s = s + "    END IF\n"
+            END IF
+        NEXT i
+        s = s + "    _ = m\n"
+        s = s + "    _ = idx\n"
+        s = s + "END SUB\n"
+    END IF
+    IF liveAnyPbVal(f) THEN
+        s = s + "\n"
+        s = s + "' _dbtuiFrac — where v sits in lo..hi as a 0..1 fraction (a ProgressBar's fill).\n"
+        s = s + "FUNCTION _dbtuiFrac(v AS INTEGER, lo AS INTEGER, hi AS INTEGER) AS DOUBLE\n"
+        s = s + "    IF hi <= lo OR v <= lo THEN RETURN 0.0\n"
+        s = s + "    IF v >= hi THEN RETURN 1.0\n"
+        s = s + "    RETURN CDbl(v - lo) / CDbl(hi - lo)\n"
+        s = s + "END FUNCTION\n"
+    END IF
+    RETURN s
+END FUNCTION
+
+' --- Runtime: per-widget helpers -------------------------------------------
+
+' liveGet / liveSet — one accessor pair over a Model field or component
+' expression. `expr` is the value read through cm (the "_currentModel."
+' prefix); `setStmts` are the statements that store _v.
+FUNCTION liveGet(name AS STRING, typ AS STRING, zero AS STRING, expr AS STRING, about AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' " + name + " — " + about + "\n"
+    s = s + "FUNCTION " + name + "() AS " + typ + "\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN " + zero + "\n"
+    s = s + "    RETURN " + expr + "\n"
+    s = s + "END FUNCTION\n"
+    RETURN s
+END FUNCTION
+
+FUNCTION liveSet(name AS STRING, typ AS STRING, setStmts AS STRING, about AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' " + name + " — " + about + "\n"
+    s = s + "SUB " + name + "(_v AS " + typ + ")\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + setStmts
+    s = s + "END SUB\n"
+    RETURN s
+END FUNCTION
+
+' liveEmitHelpers — the <Name>_... helpers the user section calls, per kind.
+' All go through _currentModel, so they work inside any handler (and in
+' Form_Load, where Main points _currentModel at the Model being built).
+FUNCTION liveEmitHelpers(f AS DesignForm, qt AS STRING) AS STRING
+    DIM n AS INTEGER = LEN(f.Widgets)
+    DIM cm AS STRING = "_currentModel."
+    DIM s AS STRING = ""
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        DIM w AS DesignWidget = f.Widgets[i]
+        DIM nm AS STRING = w.Name
+        DIM iStr AS STRING = strconv.Itoa(i)
+        DIM h AS STRING = ""
+        IF liveCap(f, i) THEN
+            DIM capSet AS STRING = "    IF " + cm + nm + "_Cap = _v THEN RETURN\n"
+            capSet = capSet + "    " + cm + nm + "_Cap = _v\n"
+            IF liveHas(f, i, "Change") THEN capSet = capSet + "    " + nm + "_Change()\n"
+            h = h + liveSet(nm + "_SetText", "STRING", capSet, "replace the caption.")
+            h = h + liveGet(nm + "_Text", "STRING", qt + escapeForDBString(w.Text) + qt, cm + nm + "_Cap", "the current caption.")
+        END IF
+        IF w.Kind = "TextArea" AND (liveUses(f, i, "SetText") OR liveUses(f, i, "Text")) THEN
+            h = h + liveSet(nm + "_SetText", "STRING", "    " + cm + nm + "_ta.SetValue(_v)\n", "replace the text.")
+            h = h + liveGet(nm + "_Text", "STRING", qt + qt, cm + nm + "_ta.Value()", "the current text.")
+        END IF
+        IF (w.Kind = "ProgressBar" AND livePbVal(f, i)) OR (w.Kind = "ScrollBar" AND (liveUses(f, i, "SetValue") OR liveUses(f, i, "Value"))) THEN
+            DIM valSet AS STRING = "    IF _v < " + litInt(w.Min) + " THEN _v = " + litInt(w.Min) + "\n"
+            valSet = valSet + "    IF _v > " + litInt(w.Max) + " THEN _v = " + litInt(w.Max) + "\n"
+            valSet = valSet + "    " + cm + nm + "_Val = _v\n"
+            h = h + liveSet(nm + "_SetValue", "INTEGER", valSet, "set the value (clamped to Min..Max).")
+            h = h + liveGet(nm + "_Value", "INTEGER", litInt(w.Value), cm + nm + "_Val", "the current value.")
+        END IF
+        IF (w.Kind = "Checkbox" OR w.Kind = "RadioButton") AND (liveUses(f, i, "SetChecked") OR liveUses(f, i, "Checked")) THEN
+            DIM chkSet AS STRING = "    " + cm + nm + "_Val = _v\n"
+            IF w.Kind = "RadioButton" THEN
+                ' Checking a radio clears the rest of its Group, as a click does.
+                DIM sib AS INTEGER
+                FOR sib = 0 TO n - 1
+                    IF sib <> i AND f.Widgets[sib].Kind = "RadioButton" AND f.Widgets[sib].Group = w.Group AND widgetLive(f, sib) THEN
+                        chkSet = chkSet + "    IF _v THEN " + cm + f.Widgets[sib].Name + "_Val = FALSE\n"
+                    END IF
+                NEXT sib
+            END IF
+            h = h + liveSet(nm + "_SetChecked", "BOOLEAN", chkSet, "check / uncheck (does not fire _Change).")
+            h = h + liveGet(nm + "_Checked", "BOOLEAN", "FALSE", cm + nm + "_Val", "is it checked?")
+        END IF
+        IF liveSpContent(w) AND widgetLive(f, i) THEN
+            ' The new text's widest line is the horizontal bar's range from
+            ' now on; and the viewport keeps its column offset over a change
+            ' of content, so one scrolled further right than the new text
+            ' goes is brought back to its end.
+            DIM spSet AS STRING = "    " + cm + nm + "_vp.SetContent(_v)\n"
+            spSet = spSet + "    " + cm + nm + "_MaxW = lipgloss.Width(_v)\n"
+            spSet = spSet + "    " + cm + nm + "_vp.SetXOffset(" + cm + nm + "_vp.XOffset())\n"
+            h = h + liveSet(nm + "_SetContent", "STRING", spSet, "replace the scrolled text (lines split on newlines).")
+        END IF
+        IF (w.Kind = "TabStrip" OR w.Kind = "Tree") AND (liveUses(f, i, "SetSelected") OR liveUses(f, i, "Selected") OR liveUses(f, i, "SelectedText")) THEN
+            DIM selWhat AS STRING = "tab"
+            IF w.Kind = "Tree" THEN selWhat = "node"
+            DIM selCount AS STRING = strconv.Itoa(LEN(w.Items))
+            IF liveTreeItems(w) THEN selCount = "LEN(" + cm + nm + "_Items)"
+            DIM selSet AS STRING = "    IF _v < 0 OR _v >= " + selCount + " THEN RETURN\n"
+            selSet = selSet + "    " + cm + nm + "_Val = _v\n"
+            ' The focused widget may sit on the page just hidden: move on.
+            IF liveTabHasPages(f, i) THEN selSet = selSet + "    " + cm + nm + "_Scroll = 0\n"
+            IF liveTabHasPages(f, i) THEN selSet = selSet + "    IF NOT _dbtuiCanFocus(_currentModel, " + cm + "Focus) THEN _dbtuiSetFocus(_currentModel, _dbtuiNextFocus(_currentModel, " + cm + "Focus, 1))\n"
+            h = h + liveSet(nm + "_SetSelected", "INTEGER", selSet, "select a " + selWhat + " by 0-based index (does not fire _Change).")
+            h = h + liveGet(nm + "_Selected", "INTEGER", litInt(w.Selected), cm + nm + "_Val", "0-based index of the selected " + selWhat + ".")
+            IF w.Kind = "Tree" THEN
+                h = h + "' " + nm + "_SelectedText — label of the selected node.\n"
+                h = h + "FUNCTION " + nm + "_SelectedText() AS STRING\n"
+                h = h + "    DIM _l AS []STRING = " + nm + "_labels()\n"
+                h = h + "    DIM _i AS INTEGER = " + nm + "_Selected()\n"
+                h = h + "    IF _i < 0 OR _i >= LEN(_l) THEN RETURN " + qt + qt + "\n"
+                h = h + "    RETURN _l[_i]\n"
+                h = h + "END FUNCTION\n"
+            END IF
+        END IF
+        IF liveTreeItems(w) AND widgetLive(f, i) THEN
+            h = h + "' " + nm + "_SetItems — replace the nodes: one string per node, top to bottom, with a\n"
+            h = h + "' leading " + qt + "-" + qt + " per level of depth (" + qt + "src" + qt + ", " + qt + "-main.dbas" + qt + ", " + qt + "--notes" + qt + "). Every node\n"
+            h = h + "' starts expanded and the first is selected (does not fire _Change).\n"
+            h = h + "SUB " + nm + "_SetItems(_items AS []STRING)\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN\n"
+            h = h + "    DIM _open AS []BOOLEAN\n"
+            h = h + "    DIM _i AS INTEGER\n"
+            h = h + "    FOR _i = 0 TO LEN(_items) - 1\n"
+            h = h + "        _open = APPEND(_open, FALSE)\n"
+            h = h + "    NEXT _i\n"
+            h = h + "    " + cm + nm + "_Items = _items\n"
+            h = h + "    " + cm + nm + "_Collapsed = _open\n"
+            h = h + "    " + cm + nm + "_Val = 0\n"
+            h = h + "END SUB\n"
+        END IF
+        IF (w.Kind = "ListBox" OR w.Kind = "ComboBox") AND liveUses(f, i, "SetSelectedIndex") THEN
+            h = h + liveSet(nm + "_SetSelectedIndex", "INTEGER", "    " + cm + nm + compSuffix(w.Kind) + ".Select(_v)\n", "highlight a row by 0-based index (does not fire _Change).")
+        END IF
+        IF w.Kind = "PropGrid" AND liveUses(f, i, "SetItems") THEN
+            h = h + "' " + nm + "_SetItems — replace the rows from " + qt + "key=value" + qt + " strings.\n"
+            h = h + "SUB " + nm + "_SetItems(_items AS []STRING)\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN\n"
+            h = h + "    DIM _rs AS []table.Row\n"
+            h = h + "    DIM _none AS table.Row\n"
+            h = h + "    DIM _i AS INTEGER\n"
+            h = h + "    FOR _i = 0 TO LEN(_items) - 1\n"
+            h = h + "        DIM _kv AS []STRING = strings.SplitN(_items[_i], " + qt + "=" + qt + ", 2)\n"
+            h = h + "        DIM _r AS table.Row = APPEND(_none, _kv[0])\n"
+            h = h + "        IF LEN(_kv) > 1 THEN\n"
+            h = h + "            _r = APPEND(_r, _kv[1])\n"
+            h = h + "        ELSE\n"
+            h = h + "            _r = APPEND(_r, " + qt + qt + ")\n"
+            h = h + "        END IF\n"
+            h = h + "        _rs = APPEND(_rs, _r)\n"
+            h = h + "    NEXT _i\n"
+            h = h + "    " + cm + nm + "_tbl.SetRows(_rs)\n"
+            h = h + "END SUB\n"
+        END IF
+        IF w.Kind = "PropGrid" AND liveUses(f, i, "SelectedKey") THEN
+            h = h + "' " + nm + "_SelectedKey — the key of the selected row (empty when there is none).\n"
+            h = h + "FUNCTION " + nm + "_SelectedKey() AS STRING\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN " + qt + qt + "\n"
+            h = h + "    DIM _r AS table.Row = " + cm + nm + "_tbl.SelectedRow()\n"
+            h = h + "    IF LEN(_r) < 1 THEN RETURN " + qt + qt + "\n"
+            h = h + "    RETURN _r[0]\n"
+            h = h + "END FUNCTION\n"
+        END IF
+        IF w.Kind = "PropGrid" AND (liveUses(f, i, "SetValue") OR liveUses(f, i, "Value")) THEN
+            h = h + "' " + nm + "_SetValue — set the value shown for a key (no-op if the key is absent).\n"
+            h = h + "SUB " + nm + "_SetValue(_key AS STRING, _v AS STRING)\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN\n"
+            h = h + "    DIM _rs AS []table.Row = " + cm + nm + "_tbl.Rows()\n"
+            h = h + "    DIM _i AS INTEGER\n"
+            h = h + "    FOR _i = 0 TO LEN(_rs) - 1\n"
+            h = h + "        DIM _r AS table.Row = _rs[_i]\n"
+            h = h + "        IF LEN(_r) > 1 AND _r[0] = _key THEN _r[1] = _v\n"
+            h = h + "    NEXT _i\n"
+            h = h + "    " + cm + nm + "_tbl.SetRows(_rs)\n"
+            h = h + "END SUB\n"
+            h = h + "' " + nm + "_Value — the value shown for a key (empty if the key is absent).\n"
+            h = h + "FUNCTION " + nm + "_Value(_key AS STRING) AS STRING\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN " + qt + qt + "\n"
+            h = h + "    DIM _rs AS []table.Row = " + cm + nm + "_tbl.Rows()\n"
+            h = h + "    DIM _i AS INTEGER\n"
+            h = h + "    FOR _i = 0 TO LEN(_rs) - 1\n"
+            h = h + "        DIM _r AS table.Row = _rs[_i]\n"
+            h = h + "        IF LEN(_r) > 1 AND _r[0] = _key THEN RETURN _r[1]\n"
+            h = h + "    NEXT _i\n"
+            h = h + "    RETURN " + qt + qt + "\n"
+            h = h + "END FUNCTION\n"
+        END IF
+        ' Visible / Enabled / focus — any kind. Taking a widget out of play
+        ' closes its popup and moves focus on if it (or a child) held it.
+        DIM offStmts AS STRING = ""
+        IF w.Kind = "ComboBox" OR w.Kind = "Menubar" THEN offStmts = "    IF NOT _v THEN " + cm + nm + "_Open = FALSE\n"
+        IF w.Kind = "PropGrid" THEN offStmts = "    IF NOT _v THEN " + cm + nm + "_Editing = FALSE\n"
+        offStmts = offStmts + "    IF NOT _dbtuiCanFocus(_currentModel, " + cm + "Focus) THEN _dbtuiSetFocus(_currentModel, _dbtuiNextFocus(_currentModel, " + cm + "Focus, 1))\n"
+        IF liveVis(f, i) THEN
+            h = h + liveSet(nm + "_SetVisible", "BOOLEAN", "    " + cm + nm + "_Hidden = NOT _v\n" + offStmts, "show / hide (hidden: not drawn, not focusable, not clickable).")
+            h = h + liveGet(nm + "_Visible", "BOOLEAN", "TRUE", "NOT " + cm + nm + "_Hidden", "is it shown?")
+        END IF
+        IF liveEn(f, i) THEN
+            h = h + liveSet(nm + "_SetEnabled", "BOOLEAN", "    " + cm + nm + "_Disabled = NOT _v\n" + offStmts, "enable / disable (disabled: drawn dimmed, takes no input).")
+            h = h + liveGet(nm + "_Enabled", "BOOLEAN", "TRUE", "NOT " + cm + nm + "_Disabled", "does it take input?")
+        END IF
+        IF liveUses(f, i, "SetFocus") THEN
+            h = h + "' " + nm + "_SetFocus — move keyboard focus here (if shown and enabled).\n"
+            h = h + "SUB " + nm + "_SetFocus()\n"
+            h = h + "    IF _currentModel = NIL THEN RETURN\n"
+            h = h + "    _dbtuiSetFocus(_currentModel, " + iStr + ")\n"
+            IF liveHasChildren(f) THEN h = h + "    _dbtuiReveal(_currentModel, " + cm + "Focus)\n"
+            h = h + "END SUB\n"
+        END IF
+        IF h <> "" THEN s = s + "\n" + h
+    NEXT i
+    RETURN s
+END FUNCTION
+
+' --- View: a container's children ------------------------------------------
+
+' liveEmitChildLayers — the View code that builds the layer of every child of
+' container pi, placed in the container's interior coordinates (0,0 = its
+' first interior cell) and cropped to innerW x innerH. Returns that code and
+' the ", lyA, lyB" list of the layers built, for the container's compositor.
+' A child is a LIVE widget: its layer comes from the same emitter a top-level
+' widget uses (so it shows state, focus and hover, and a nested container
+' composes its own children). Its index is its suffix, exactly as on the
+' form, so m.Focus / m.Hover apply.
+FUNCTION liveEmitChildLayers(f AS DesignForm, pi AS INTEGER, n AS INTEGER, innerWExpr AS STRING, innerHExpr AS STRING, qt AS STRING) AS (STRING, STRING)
+    DIM wv AS DesignWidget = f.Widgets[pi]
+    DIM isPanel AS BOOLEAN = (wv.Kind = "Panel")
+    DIM il AS INTEGER
+    DIM it AS INTEGER
+    DIM ir AS INTEGER
+    DIM ib AS INTEGER
+    il, it, ir, ib = liveInsets(wv)
+    _ = ir
+    _ = ib
+    DIM s AS STRING = ""
+    DIM childLayers AS STRING = ""
+    DIM zc AS INTEGER = 1
+    DIM ci AS INTEGER
+    FOR ci = 0 TO n - 1
+        DIM child AS DesignWidget = f.Widgets[ci]
+        IF child.Parent = wv.Name AND child.Kind <> "Dialog" THEN
+            DIM tag AS STRING = strconv.Itoa(ci)
+            ' Children are anchored against the container, never the form
+            ' edges: one pinned to the right / bottom edge only follows that
+            ' edge as the container stretches (one pinned to both stretches, through
+            ' anchorWDelta / anchorHDelta in its own emitter).
+            DIM ceT AS BOOLEAN
+            DIM ceB AS BOOLEAN
+            DIM ceL AS BOOLEAN
+            DIM ceR AS BOOLEAN
+            ceT, ceB, ceL, ceR = anchorEdges(child.Anchors)
+            DIM cxs AS STRING = litInt(child.X - (wv.X + il))
+            IF ceR AND NOT ceL THEN cxs = cxs + anchorWDelta(wv, f)
+            DIM cys AS STRING = litInt(child.Y - (wv.Y + it))
+            IF ceB AND NOT ceT THEN cys = cys + anchorHDelta(wv, f)
+            ' A container moves its children up by its scroll offset.
+            cys = cys + " - m." + wv.Name + "_Scroll"
+            s = s + widgetEmitLayer(child, tag, cxs, cys, strconv.Itoa(zc), f, n, qt)
+            s = s + liveEmitLayerPost(f, ci, tag, qt)
+            ' Crop to the interior: lipgloss composes a layer wherever it is
+            ' put, so anything past the edge has to be cut away here.
+            s = s + "    ly" + tag + " = _pnClip(ly" + tag + ", " + innerWExpr + ", " + innerHExpr + ")\n"
+            ' A TabStrip shows only the selected tab's page.
+            IF NOT isPanel THEN s = s + "    IF m." + wv.Name + "_Val <> " + strconv.Itoa(livePage(f, ci, pi)) + " THEN ly" + tag + " = lipgloss.NewLayer(" + qt + qt + ")\n"
+            childLayers = childLayers + ", ly" + tag
+            zc = zc + 1
+        END IF
+    NEXT ci
+    ' A container with more content than rows draws a scrollbar in the last
+    ' column of its interior, while there is somewhere to scroll. (Its track is
+    ' shaded: beside a border, the ScrollBar widget's line would read as a
+    ' second border.)
+    DIM hsView AS STRING = strconv.Itoa(wv.H)
+    IF anchorHDelta(wv, f) <> "" THEN hsView = "(" + hsView + anchorHDelta(wv, f) + ")"
+    DIM smax AS STRING = "0"
+    IF isPanel OR liveTabHasPages(f, pi) THEN smax = panelScrollMax(f, wv, hsView)
+    IF smax <> "0" THEN
+        DIM ptag AS STRING = strconv.Itoa(pi)
+        DIM ihv AS STRING = "(" + innerHExpr + ")"
+        s = s + "    DIM lySb" + ptag + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(" + qt + qt + ")\n"
+        s = s + "    IF " + smax + " > 0 THEN\n"
+        s = s + "        DIM sbvT" + ptag + " AS INTEGER\n"
+        s = s + "        DIM sbvL" + ptag + " AS INTEGER\n"
+        s = s + "        sbvT" + ptag + ", sbvL" + ptag + " = _sbThumb(" + ihv + " - 2, m." + wv.Name + "_Scroll, " + smax + ", " + ihv + ")\n"
+        s = s + "        lySb" + ptag + " = lipgloss.NewLayer(_sbVView(" + ihv + ", sbvT" + ptag + ", sbvL" + ptag + ", " + qt + "░" + qt + ")).X(" + innerWExpr + " - 1).Y(0).Z(" + strconv.Itoa(zc) + ")\n"
+        s = s + "    END IF\n"
+        childLayers = childLayers + ", lySb" + ptag
+    END IF
+    RETURN s, childLayers
+END FUNCTION

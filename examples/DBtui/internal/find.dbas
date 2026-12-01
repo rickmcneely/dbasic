@@ -8,6 +8,7 @@ TYPE OutlineEntry
     DIM Kind AS STRING                ' "SUB" / "FUNCTION" / "TYPE"
     DIM Name AS STRING
     DIM Row  AS INTEGER               ' 0-based line index
+    DIM Depth AS INTEGER              ' 1 = a name declared inside the block above (scope.dbas)
 END TYPE
 
 ' extractDeclName — given the text after the SUB/FUNCTION/TYPE
@@ -133,6 +134,143 @@ SUB moveCursorToOffset(m AS POINTER TO Model, offset AS INTEGER)
     m.Tabs[m.TabIdx].Editor.SetCursorColumn(col)
 END SUB
 
+' --- Find options ----------------------------------------------------------
+' Find, Replace and Find in Files share three switches: match case, whole
+' word, regular expression (Go's regexp, RE2 syntax). Every search goes
+' through one compiled pattern — plain text is quoted into it — so the three
+' combine freely and the walk, the count and F3 cannot disagree.
+'   m.FindNoCase   editor find / replace ignores case (off: exact, as typed)
+'   m.FifCase      Find in Files matches case (off: it never did)
+'   m.FindWord, m.FindRegex   shared by all three
+
+' findIsCtx — the input modals that show the switches.
+FUNCTION findIsCtx(ctx AS STRING) AS BOOLEAN
+    RETURN ctx = "find" OR ctx = "replace-find" OR ctx = "findinfiles"
+END FUNCTION
+
+' findCaseOn — is "match case" on for this modal?
+FUNCTION findCaseOn(m AS POINTER TO Model, ctx AS STRING) AS BOOLEAN
+    IF ctx = "findinfiles" THEN RETURN m.FifCase
+    RETURN NOT m.FindNoCase
+END FUNCTION
+
+FUNCTION findBox(on AS BOOLEAN) AS STRING
+    IF on THEN RETURN "[x]"
+    RETURN "[ ]"
+END FUNCTION
+
+' findPrompt — the modal's message: the label, then the switches with the
+' keys that flip them (function keys, since a terminal may keep Alt).
+FUNCTION findPrompt(m AS POINTER TO Model, label AS STRING, ctx AS STRING) AS STRING
+    RETURN label + "\n" + findBox(findCaseOn(m, ctx)) + " Case F6  " + findBox(m.FindWord) + " Word F7  " + findBox(m.FindRegex) + " Regex F8"
+END FUNCTION
+
+' findToggleKey — a key pressed in one of those modals. TRUE when it was a
+' switch (F6 / F7 / F8, or Alt+C / Alt+W / Alt+R): the flag is flipped and
+' the prompt redrawn with the typed text untouched.
+FUNCTION findToggleKey(m AS POINTER TO Model, key AS STRING) AS BOOLEAN
+    IF NOT findIsCtx(m.ModalContext) THEN RETURN FALSE
+    IF key = "f6" OR key = "alt+c" THEN
+        IF m.ModalContext = "findinfiles" THEN
+            m.FifCase = NOT m.FifCase
+        ELSE
+            m.FindNoCase = NOT m.FindNoCase
+        END IF
+    ELSEIF key = "f7" OR key = "alt+w" THEN
+        m.FindWord = NOT m.FindWord
+    ELSEIF key = "f8" OR key = "alt+r" THEN
+        m.FindRegex = NOT m.FindRegex
+    ELSE
+        RETURN FALSE
+    END IF
+    DIM label AS STRING = strings.Split(m.ModalMessage, "\n")[0]
+    m.ModalMessage = findPrompt(m, label, m.ModalContext)
+    RETURN TRUE
+END FUNCTION
+
+' findCompileOpts — the pattern for `q` under the given switches. In regex
+' mode ^ and $ match at line ends, since the buffer is searched whole.
+FUNCTION findCompileOpts(q AS STRING, matchCase AS BOOLEAN, word AS BOOLEAN, rx AS BOOLEAN) AS (POINTER TO regexp.Regexp, ERROR)
+    DIM pat AS STRING = q
+    IF NOT rx THEN pat = regexp.QuoteMeta(q)
+    IF word THEN pat = "\\b(?:" + pat + ")\\b"
+    DIM flags AS STRING = "(?m)"
+    IF NOT matchCase THEN flags = "(?mi)"
+    DIM re AS POINTER TO regexp.Regexp
+    DIM err AS ERROR
+    re, err = regexp.Compile(flags + pat)
+    RETURN re, err
+END FUNCTION
+
+' findCompile — the editor's pattern for `q`. On a bad regular expression
+' the status bar says what is wrong and ok is FALSE.
+FUNCTION findCompile(m AS POINTER TO Model, q AS STRING) AS (POINTER TO regexp.Regexp, BOOLEAN)
+    DIM re AS POINTER TO regexp.Regexp
+    DIM err AS ERROR
+    re, err = findCompileOpts(q, NOT m.FindNoCase, m.FindWord, m.FindRegex)
+    IF err <> NIL THEN
+        m.Status = "bad pattern: " + findErrText(err)
+        RETURN re, FALSE
+    END IF
+    RETURN re, TRUE
+END FUNCTION
+
+' findErrText — regexp's message without its "error parsing regexp: " lead
+' and without the pattern it quotes (which carries flags the user never typed).
+FUNCTION findErrText(err AS ERROR) AS STRING
+    DIM t AS STRING = strings.TrimPrefix(err.Error(), "error parsing regexp: ")
+    DIM cut AS INTEGER = strings.Index(t, ": `")
+    IF cut > 0 THEN t = Mid(t, 1, cut)
+    RETURN t
+END FUNCTION
+
+' findMatches — every non-empty match in `content`, each as regexp's index
+' list (start, end, then the groups). Empty matches (`x*`) are dropped: a
+' walk over them would never move.
+FUNCTION findMatches(re AS POINTER TO regexp.Regexp, content AS STRING) AS [][]INTEGER
+    DIM out AS [][]INTEGER
+    DIM all AS [][]INTEGER = re.FindAllStringSubmatchIndex(content, 0 - 1)
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(all) - 1
+        IF all[i][1] > all[i][0] THEN out = APPEND(out, all[i])
+    NEXT i
+    RETURN out
+END FUNCTION
+
+' findFrom — index into `ms` of the first match starting at or after byte
+' offset `fromOff`, or -1.
+FUNCTION findFrom(ms AS [][]INTEGER, fromOff AS INTEGER) AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(ms) - 1
+        IF ms[i][0] >= fromOff THEN RETURN i
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
+' findExpand — the text that replaces match `loc`: the replacement as typed,
+' or in regex mode with $1, ${name}, ... filled from the match's groups.
+FUNCTION findExpand(m AS POINTER TO Model, re AS POINTER TO regexp.Regexp, content AS STRING, loc AS []INTEGER, repl AS STRING) AS STRING
+    IF NOT m.FindRegex THEN RETURN repl
+    DIM dst AS BYTES
+    dst = re.ExpandString(dst, repl, content, loc)
+    RETURN string(dst)
+END FUNCTION
+
+' findReplaceFrom — `content` with every match from index `first` on
+' replaced; the text before that match is returned unchanged.
+FUNCTION findReplaceFrom(m AS POINTER TO Model, re AS POINTER TO regexp.Regexp, content AS STRING, ms AS [][]INTEGER, first AS INTEGER, repl AS STRING) AS STRING
+    DIM sb AS strings.Builder
+    DIM pos AS INTEGER = 0
+    DIM i AS INTEGER
+    FOR i = first TO LEN(ms) - 1
+        sb.WriteString(Mid(content, pos + 1, ms[i][0] - pos))
+        sb.WriteString(findExpand(m, re, content, ms[i], repl))
+        pos = ms[i][1]
+    NEXT i
+    sb.WriteString(Mid(content, pos + 1, LEN(content) - pos))
+    RETURN sb.String()
+END FUNCTION
+
 ' findNextInActive — search the active tab's content for FindQuery,
 ' starting at byte offset `fromOff`. Wraps around to the top of the
 ' buffer if nothing is found in the tail. Status bar reports the
@@ -146,25 +284,25 @@ SUB findNextInActive(m AS POINTER TO Model, fromOff AS INTEGER)
         m.Status = "Ctrl+F to set a find query"
         RETURN
     END IF
+    DIM re AS POINTER TO regexp.Regexp
+    DIM ok AS BOOLEAN
+    re, ok = findCompile(m, m.FindQuery)
+    IF NOT ok THEN RETURN
     DIM content AS STRING = m.Tabs[m.TabIdx].Editor.Value()
     IF fromOff < 0 THEN fromOff = 0
     IF fromOff > LEN(content) THEN fromOff = LEN(content)
-    DIM tail AS STRING = ""
-    IF fromOff < LEN(content) THEN tail = Mid(content, fromOff + 1, LEN(content) - fromOff)
-    DIM rel AS INTEGER = strings.Index(tail, m.FindQuery)
-    DIM abs AS INTEGER = 0 - 1
-    DIM wrapped AS BOOLEAN = FALSE
-    IF rel >= 0 THEN
-        abs = fromOff + rel
-    ELSE
-        abs = strings.Index(content, m.FindQuery)
-        wrapped = TRUE
-    END IF
-    IF abs < 0 THEN
+    DIM ms AS [][]INTEGER = findMatches(re, content)
+    IF LEN(ms) = 0 THEN
         m.Status = "not found: " + m.FindQuery
         RETURN
     END IF
-    moveCursorToOffset(m, abs)
+    DIM hit AS INTEGER = findFrom(ms, fromOff)
+    DIM wrapped AS BOOLEAN = FALSE
+    IF hit < 0 THEN
+        hit = 0
+        wrapped = TRUE
+    END IF
+    moveCursorToOffset(m, ms[hit][0])
     invalidateEditorCache(m)
     setFocus(m, "editor")
     IF wrapped THEN
@@ -178,8 +316,7 @@ END SUB
 ' `replace` in the active tab's buffer. Status bar reports the
 ' match count (or "no matches"). Marks the buffer dirty and
 ' invalidates the editor cache so the next render shows the
-' updated text. v1 has no per-match interactive walk — Replace All
-' is the only mode for now.
+' updated text. One undo step restores the buffer.
 SUB replaceAllInActive(m AS POINTER TO Model, find AS STRING, replace AS STRING)
     IF NOT hasActiveTab(^m) THEN
         m.Status = "no file open"
@@ -189,19 +326,170 @@ SUB replaceAllInActive(m AS POINTER TO Model, find AS STRING, replace AS STRING)
         m.Status = "empty find pattern"
         RETURN
     END IF
+    DIM re AS POINTER TO regexp.Regexp
+    DIM ok AS BOOLEAN
+    re, ok = findCompile(m, find)
+    IF NOT ok THEN RETURN
     DIM content AS STRING = m.Tabs[m.TabIdx].Editor.Value()
-    DIM count AS INTEGER = strings.Count(content, find)
+    DIM ms AS [][]INTEGER = findMatches(re, content)
+    DIM count AS INTEGER = LEN(ms)
     IF count = 0 THEN
         m.Status = "no matches: " + find
         RETURN
     END IF
-    DIM updated AS STRING = strings.ReplaceAll(content, find, replace)
+    DIM updated AS STRING = findReplaceFrom(m, re, content, ms, 0, replace)
+    padSnap(@m.Tabs[m.TabIdx].Editor)
     m.Tabs[m.TabIdx].Editor.SetValue(updated)
     m.Tabs[m.TabIdx].Editor.MoveToBegin()
     m.Tabs[m.TabIdx].Dirty = TRUE
     invalidateEditorCache(m)
     m.Status = "replaced " + fmt.Sprintf("%d", count) + " occurrence(s)"
 END SUB
+
+' --- Replace walk ---------------------------------------------------------
+' After the two Replace prompts the editor enters a walk over the matches
+' (m.ReplaceActive): the current match is selected, and one key decides it —
+' Enter / R replaces it and moves on, N / F3 skips it, A replaces it and
+' every later one, Esc stops. The walk runs once from the top of the buffer
+' to its end (no wrap), so replacing "a" with "aa" still terminates.
+
+' Status texts here are short on purpose: beside the global key hints the
+' status bar has room for about a dozen characters.
+
+' replaceHint — the status text during the walk (the keys themselves are
+' shown by the status bar's hint strip, see renderStatusBar). `left` is the
+' number of matches from the current one on.
+FUNCTION replaceHint(m AS POINTER TO Model, left AS INTEGER) AS STRING
+    RETURN fmt.Sprintf("replace '%s' with '%s'? (%d left)", m.ReplaceFind, m.ReplaceText, left)
+END FUNCTION
+
+' replaceSelectAt — select the `n` bytes at byte offset `at` (anchor at the
+' start, cursor at the end; n = 0 just places the cursor) and scroll there.
+SUB replaceSelectAt(m AS POINTER TO Model, at AS INTEGER, n AS INTEGER)
+    DIM content AS STRING = m.Tabs[m.TabIdx].Editor.Value()
+    DIM r0 AS INTEGER = strings.Count(Mid(content, 1, at), "\n")
+    DIM c0 AS INTEGER = at - (strings.LastIndex(Mid(content, 1, at), "\n") + 1)
+    IF at > LEN(content) THEN at = LEN(content)
+    DIM endOff AS INTEGER = at + n
+    DIM r1 AS INTEGER = strings.Count(Mid(content, 1, endOff), "\n")
+    DIM c1 AS INTEGER = endOff - (strings.LastIndex(Mid(content, 1, endOff), "\n") + 1)
+    m.Tabs[m.TabIdx].Editor.SelActive = n > 0
+    m.Tabs[m.TabIdx].Editor.SelRow = r0
+    m.Tabs[m.TabIdx].Editor.SelCol = c0
+    m.Tabs[m.TabIdx].Editor.Row = r1
+    m.Tabs[m.TabIdx].Editor.Col = c1
+    padEnsureVisible(@m.Tabs[m.TabIdx].Editor)
+    invalidateEditorCache(m)
+END SUB
+
+' replaceSeek — move the walk to the first match at or after byte offset
+' `fromOff`; ends the walk (reporting the tally) when there is none.
+SUB replaceSeek(m AS POINTER TO Model, fromOff AS INTEGER)
+    DIM content AS STRING = m.Tabs[m.TabIdx].Editor.Value()
+    DIM re AS POINTER TO regexp.Regexp
+    DIM ok AS BOOLEAN
+    re, ok = findCompile(m, m.ReplaceFind)
+    DIM hit AS INTEGER = 0 - 1
+    DIM ms AS [][]INTEGER
+    IF ok THEN
+        ms = findMatches(re, content)
+        hit = findFrom(ms, fromOff)
+    END IF
+    IF hit < 0 THEN
+        m.ReplaceActive = FALSE
+        ' Leave the cursor where the walk ended, not at the top.
+        replaceSelectAt(m, fromOff, 0)
+        m.Status = fmt.Sprintf("replaced %d", m.ReplaceCount)
+        RETURN
+    END IF
+    m.ReplaceAt = ms[hit][0]
+    m.ReplaceLen = ms[hit][1] - ms[hit][0]
+    replaceSelectAt(m, m.ReplaceAt, m.ReplaceLen)
+    m.Status = replaceHint(m, LEN(ms) - hit)
+END SUB
+
+' replaceWalkStart — begin the walk at the first match in the active buffer.
+SUB replaceWalkStart(m AS POINTER TO Model, find AS STRING, replace AS STRING)
+    IF NOT hasActiveTab(^m) THEN
+        m.Status = "no file open"
+        RETURN
+    END IF
+    IF find = "" THEN
+        m.Status = "empty find pattern"
+        RETURN
+    END IF
+    DIM re AS POINTER TO regexp.Regexp
+    DIM ok AS BOOLEAN
+    re, ok = findCompile(m, find)
+    IF NOT ok THEN RETURN
+    IF LEN(findMatches(re, m.Tabs[m.TabIdx].Editor.Value())) = 0 THEN
+        m.Status = "no matches: " + find
+        RETURN
+    END IF
+    m.ReplaceFind = find
+    m.ReplaceText = replace
+    m.ReplaceCount = 0
+    m.ReplaceActive = TRUE
+    m.ViewMode = "code"
+    setFocus(m, "editor")
+    replaceSeek(m, 0)
+END SUB
+
+' replaceWalkKey — one key of the walk. Returns FALSE for a key the walk
+' does not own: the walk has then ended and the key is handled as usual.
+FUNCTION replaceWalkKey(m AS POINTER TO Model, key AS STRING) AS BOOLEAN
+    IF NOT hasActiveTab(^m) THEN
+        m.ReplaceActive = FALSE
+        RETURN FALSE
+    END IF
+    DIM content AS STRING = m.Tabs[m.TabIdx].Editor.Value()
+    DIM re AS POINTER TO regexp.Regexp
+    DIM ok AS BOOLEAN
+    re, ok = findCompile(m, m.ReplaceFind)
+    DIM ms AS [][]INTEGER
+    DIM hit AS INTEGER = 0 - 1
+    IF ok THEN
+        ms = findMatches(re, content)
+        hit = findFrom(ms, m.ReplaceAt)
+    END IF
+    ' The buffer changed under the walk (another tab, an external reload):
+    ' the match the walk was showing is no longer there.
+    IF hit < 0 OR ms[hit][0] <> m.ReplaceAt OR ms[hit][1] - ms[hit][0] <> m.ReplaceLen THEN
+        m.ReplaceActive = FALSE
+        RETURN FALSE
+    END IF
+    DIM flen AS INTEGER = m.ReplaceLen
+    DIM head AS STRING = Mid(content, 1, m.ReplaceAt)
+    DIM tail AS STRING = Mid(content, m.ReplaceAt + flen + 1, LEN(content) - m.ReplaceAt - flen)
+    IF key = "enter" OR key = "r" OR key = "y" THEN
+        DIM one AS STRING = findExpand(m, re, content, ms[hit], m.ReplaceText)
+        padSnap(@m.Tabs[m.TabIdx].Editor)
+        m.Tabs[m.TabIdx].Editor.SetValue(head + one + tail)
+        m.Tabs[m.TabIdx].Dirty = TRUE
+        m.ReplaceCount = m.ReplaceCount + 1
+        replaceSeek(m, m.ReplaceAt + LEN(one))
+        RETURN TRUE
+    END IF
+    IF key = "n" OR key = "f3" THEN
+        replaceSeek(m, m.ReplaceAt + flen)
+        RETURN TRUE
+    END IF
+    IF key = "a" THEN
+        padSnap(@m.Tabs[m.TabIdx].Editor)
+        m.Tabs[m.TabIdx].Editor.SetValue(findReplaceFrom(m, re, content, ms, hit, m.ReplaceText))
+        m.Tabs[m.TabIdx].Dirty = TRUE
+        m.ReplaceCount = m.ReplaceCount + LEN(ms) - hit
+        replaceSelectAt(m, m.ReplaceAt, 0)
+        m.ReplaceActive = FALSE
+        m.Status = fmt.Sprintf("replaced %d", m.ReplaceCount)
+        RETURN TRUE
+    END IF
+    m.ReplaceActive = FALSE
+    m.Tabs[m.TabIdx].Editor.SelActive = FALSE
+    invalidateEditorCache(m)
+    m.Status = fmt.Sprintf("stopped: %d", m.ReplaceCount)
+    RETURN key = "esc"
+END FUNCTION
 
 ' gotoLine — jump the cursor to the start of line `line` (1-based)
 ' in the active tab AND scroll so that line lands at the *top* of

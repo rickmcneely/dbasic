@@ -1,17 +1,23 @@
 ' =========================================================================
 ' widgets/combobox.dbas — ComboBox widget (per-kind module).
 '
-' Code extracted verbatim from internal/form.dbas during the per-widget
-' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]).
+' A real dropdown. Collapsed it is ONE row, "[selected   v]" (the same face
+' the designer previews). Enter / Space / Down or a click opens a popup: the
+' widget's bubbles `list` in a border, composited over the finished frame
+' as a high-Z lipgloss layer (like Menubar dropdowns). While open the popup
+' is modal: Up/Down/Home/End/PgUp/PgDn move, Enter / Space / a click on a row
+' commit, Esc or a click elsewhere cancel, Tab commits and moves on. A commit
+' that changes the selection fires <Name>_Change.
 '
-' A single-row dropdown showing the selected item. Runtime index in
-' <Name>_Val (INTEGER — shared Model group stays in form.dbas). Up/Down
-' (keyboard, shared with ListBox) or a click cycles the selection.
+' Runtime state: <Name>_cb (list.Model — also what <Name>_SetItems /
+' _SelectedIndex / _SelectedText read), <Name>_Open, and <Name>_Prev (the
+' selection when the popup opened, restored on cancel).
 '
-' Owns: A default, B visibleText, G mouse, H View. The keyboard branch is
-' shared with ListBox, so comboListEmitKey() lives here and ListBox calls
-' it too. Stays inline: Model _Val, Items/Selected property rows,
-' dispatchChange membership, seed line, _Change stub.
+' Owns: A default, B visibleText, E Model extras, F closed-state key, the
+' open-popup key / click / wheel priority blocks, G closed-state click,
+' the face layer, the popup View pass and the shared _cb* runtime. Stays
+' inline in form.dbas: the list.Model field + its init (shared with ListBox),
+' dispatchChange membership, the runtime list API, the _Change stub.
 ' =========================================================================
 
 ' A — defaults: a red/green/blue combo.
@@ -36,51 +42,192 @@ FUNCTION comboBoxVisibleText(w AS DesignWidget) AS STRING
     RETURN "[" + cur + " v]"
 END FUNCTION
 
-' F (shared with ListBox) — Up/Down move the selection, firing _Change.
-FUNCTION comboListEmitKey(ww AS DesignWidget, qt AS STRING) AS STRING
-    DIM nItems AS STRING = strconv.Itoa(LEN(ww.Items))
+' comboBoxOpenCode — statements that open the popup: remember the selection
+' (for cancel) and size the list to its items (SetItems may have changed them).
+FUNCTION comboBoxOpenCode(nm AS STRING, ind AS STRING) AS STRING
     DIM s AS STRING = ""
-    s = s + "            IF key = " + qt + "up" + qt + " THEN\n"
-    s = s + "                IF m." + ww.Name + "_Val > 0 THEN\n"
-    s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val - 1\n"
-    s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
-    s = s + "                END IF\n"
+    s = s + ind + "m." + nm + "_Prev = m." + nm + "_cb.Index()\n"
+    s = s + ind + "m." + nm + "_cb.SetHeight(_cbRows(LEN(m." + nm + "_cb.Items())))\n"
+    s = s + ind + "m." + nm + "_Open = TRUE\n"
+    RETURN s
+END FUNCTION
+
+' E — Model extras (the list.Model itself is emitted by compEmitModelField).
+FUNCTION comboBoxEmitModel(w AS DesignWidget) AS STRING
+    DIM s AS STRING = ""
+    s = s + "    DIM " + w.Name + "_Open AS BOOLEAN\n"
+    s = s + "    DIM " + w.Name + "_Prev AS INTEGER\n"
+    RETURN s
+END FUNCTION
+
+' Open-popup keys. Emitted in Update's priority key block (`kpdK` is the key),
+' ahead of the quit / focus-cycle handling, so Esc closes the popup instead of
+' quitting. Only the navigation keys reach the list (its own Update would act
+' on letters — "q" quits). Tab commits, then falls through to the focus cycle.
+FUNCTION comboBoxEmitKeyPriority(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "        IF m." + nm + "_Open AND kpdK <> " + qt + "ctrl+c" + qt + " THEN\n"
+    s = s + "            IF kpdK = " + qt + "up" + qt + " OR kpdK = " + qt + "down" + qt + " OR kpdK = " + qt + "home" + qt + " OR kpdK = " + qt + "end" + qt + " OR kpdK = " + qt + "pgup" + qt + " OR kpdK = " + qt + "pgdown" + qt + " THEN\n"
+    s = s + "                DIM cbKC" + sfx + " AS tea.Cmd\n"
+    s = s + "                m." + nm + "_cb, cbKC" + sfx + " = m." + nm + "_cb.Update(msg)\n"
+    s = s + "                _ = cbKC" + sfx + "\n"
+    s = s + "            ELSEIF kpdK = " + qt + "esc" + qt + " THEN\n"
+    s = s + "                m." + nm + "_cb.Select(m." + nm + "_Prev)\n"
+    s = s + "                m." + nm + "_Open = FALSE\n"
+    s = s + "            ELSEIF kpdK = " + qt + "enter" + qt + " OR kpdK = " + qt + "space" + qt + " OR kpdK = " + qt + "tab" + qt + " OR kpdK = " + qt + "shift+tab" + qt + " THEN\n"
+    s = s + "                m." + nm + "_Open = FALSE\n"
+    s = s + "                IF m." + nm + "_cb.Index() <> m." + nm + "_Prev THEN dispatchChange(" + qt + nm + qt + ")\n"
     s = s + "            END IF\n"
-    s = s + "            IF key = " + qt + "down" + qt + " THEN\n"
-    s = s + "                IF m." + ww.Name + "_Val < " + nItems + " - 1 THEN\n"
-    s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val + 1\n"
-    s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
+    s = s + "            IF kpdK <> " + qt + "tab" + qt + " AND kpdK <> " + qt + "shift+tab" + qt + " THEN RETURN m, NIL\n"
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' Open-popup click. Emitted ahead of the widget hit-tests. Inside the popup
+' rect (stashed by the View): a row commits, the border / paginator rows do
+' nothing. Outside: cancel — and unless the click was on the combo's own face
+' (which just closes it), let it fall through to whatever is under it.
+' xs/ys/ws/hs are the face's hit box.
+FUNCTION comboBoxEmitClickPriority(w AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, ws AS STRING, hs AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "        IF m." + nm + "_Open THEN\n"
+    s = s + "            IF mc.X >= _cbPX AND mc.X < _cbPX + _cbPW AND mc.Y >= _cbPY AND mc.Y < _cbPY + _cbPH THEN\n"
+    ' Row 0 of the rect is the top border; items follow, one per row.
+    s = s + "                DIM cbRel" + sfx + " AS INTEGER = mc.Y - _cbPY - 1\n"
+    s = s + "                DIM cbPP" + sfx + " AS INTEGER = m." + nm + "_cb.Paginator.PerPage\n"
+    s = s + "                DIM cbTgt" + sfx + " AS INTEGER = m." + nm + "_cb.Paginator.Page * cbPP" + sfx + " + cbRel" + sfx + "\n"
+    s = s + "                IF cbRel" + sfx + " >= 0 AND cbRel" + sfx + " < cbPP" + sfx + " AND cbTgt" + sfx + " < LEN(m." + nm + "_cb.VisibleItems()) THEN\n"
+    s = s + "                    m." + nm + "_cb.Select(cbTgt" + sfx + ")\n"
+    s = s + "                    m." + nm + "_Open = FALSE\n"
+    s = s + "                    IF m." + nm + "_cb.Index() <> m." + nm + "_Prev THEN dispatchChange(" + qt + nm + qt + ")\n"
     s = s + "                END IF\n"
+    s = s + "                RETURN m, NIL\n"
+    s = s + "            END IF\n"
+    s = s + "            m." + nm + "_cb.Select(m." + nm + "_Prev)\n"
+    s = s + "            m." + nm + "_Open = FALSE\n"
+    s = s + "            IF mc.X >= " + xs + " AND mc.X < " + xs + " + " + ws + " AND mc.Y >= " + ys + " AND mc.Y < " + ys + " + " + hs + " THEN RETURN m, NIL\n"
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' Open-popup wheel: scroll the highlight (no commit) wherever the pointer is.
+FUNCTION comboBoxEmitWheelPriority(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "        IF m." + nm + "_Open THEN\n"
+    s = s + "            IF mw.Button = tea.MouseWheelUp THEN\n"
+    s = s + "                m." + nm + "_cb.CursorUp()\n"
+    s = s + "            ELSE\n"
+    s = s + "                m." + nm + "_cb.CursorDown()\n"
+    s = s + "            END IF\n"
+    s = s + "            RETURN m, NIL\n"
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' F — closed-state keyboard: Enter / Space / Down open the popup.
+FUNCTION comboBoxEmitKey(ww AS DesignWidget, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "            IF key = " + qt + "enter" + qt + " OR key = " + qt + "space" + qt + " OR key = " + qt + "down" + qt + " THEN\n"
+    s = s + comboBoxOpenCode(ww.Name, "                ")
     s = s + "            END IF\n"
     RETURN s
 END FUNCTION
 
-' G — mouse: a click cycles to the next item (v1; full dropdown is Tier 3).
+' G — closed-state mouse: a click on the face opens the popup.
 FUNCTION comboBoxEmitMouse(mcw AS DesignWidget, qt AS STRING) AS STRING
-    DIM mcCbN AS STRING = strconv.Itoa(LEN(mcw.Items))
+    RETURN comboBoxOpenCode(mcw.Name, "            ")
+END FUNCTION
+
+' Layer view: the one-row face. It stays highlighted while its popup is open.
+FUNCTION comboBoxEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = wv.Name
     DIM s AS STRING = ""
-    IF LEN(mcw.Items) > 0 THEN
-        s = s + "            m." + mcw.Name + "_Val = (m." + mcw.Name + "_Val + 1) MOD " + mcCbN + "\n"
-        s = s + "            dispatchChange(" + qt + mcw.Name + qt + ")\n"
-    END IF
+    s = s + "    DIM vw" + sfx + " AS STRING = compFocusView(_cbBody(m." + nm + "_cb, " + rtW(wv, wv.W) + "), m.Focus = " + sfx + " OR m." + nm + "_Open, m.Hover = " + sfx + ")\n"
+    s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
     RETURN s
 END FUNCTION
 
-' H — View paint: "[ selected   v]" body, value-driven and padded to W-4.
-FUNCTION comboBoxEmitView(wv AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
-    DIM cwidStr AS STRING = strconv.Itoa(wv.W - 4)
-    IF wv.W - 4 < 1 THEN cwidStr = "1"
+' View post-pass: composite the open popup over the finished frame. xs/ys are
+' the face's (anchor-aware) position; `h` is the View's screen height.
+FUNCTION comboBoxEmitPopupPass(wv AS DesignWidget, xs AS STRING, ys AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = wv.Name
+    RETURN "    IF m." + nm + "_Open THEN fullView = _cbCompose(fullView, m." + nm + "_cb, " + xs + ", " + ys + ", " + rtW(wv, wv.W) + ", h)\n"
+END FUNCTION
+
+' comboBoxEmitRuntime — the shared ComboBox runtime, emitted once per form
+' that has a ComboBox: the popup-rect stash and the _cb* helpers.
+FUNCTION comboBoxEmitRuntime(qt AS STRING) AS STRING
     DIM s AS STRING = ""
-    s = s + "    DIM cbItems" + sfx + " AS []STRING\n"
-    DIM cbI AS INTEGER
-    FOR cbI = 0 TO LEN(wv.Items) - 1
-        s = s + "    cbItems" + sfx + " = APPEND(cbItems" + sfx + ", " + qt + escapeForDBString(wv.Items[cbI]) + qt + ")\n"
-    NEXT cbI
-    s = s + "    DIM cbCur" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "    IF m." + wv.Name + "_Val >= 0 AND m." + wv.Name + "_Val < LEN(cbItems" + sfx + ") THEN cbCur" + sfx + " = cbItems" + sfx + "[m." + wv.Name + "_Val]\n"
-    s = s + "    DIM cbPad" + sfx + " AS STRING = cbCur" + sfx + "\n"
-    s = s + "    IF cellLen(cbPad" + sfx + ") > " + cwidStr + " THEN cbPad" + sfx + " = Mid(cbPad" + sfx + ", 1, cellByteIdx(cbPad" + sfx + ", " + cwidStr + "))\n"
-    s = s + "    IF cellLen(cbPad" + sfx + ") < " + cwidStr + " THEN cbPad" + sfx + " = cbPad" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + cwidStr + " - cellLen(cbPad" + sfx + "))\n"
-    s = s + "    body" + sfx + " = " + qt + "[" + qt + " + cbPad" + sfx + " + " + qt + " v]" + qt + "\n"
+    s = s + "' Open ComboBox popup rect — written by View (_cbCompose), read by the\n"
+    s = s + "' click hit-test in Update.\n"
+    s = s + "DIM _cbPX AS INTEGER\n"
+    s = s + "DIM _cbPY AS INTEGER\n"
+    s = s + "DIM _cbPW AS INTEGER\n"
+    s = s + "DIM _cbPH AS INTEGER\n"
+    s = s + "\n"
+    s = s + "' _cbBody — a ComboBox's collapsed face: " + qt + "[selected   v]" + qt + ", wid cells wide.\n"
+    s = s + "FUNCTION _cbBody(l AS list.Model, wid AS INTEGER) AS STRING\n"
+    s = s + "    DIM cur AS STRING = " + qt + qt + "\n"
+    s = s + "    DIM si AS list.Item = l.SelectedItem()\n"
+    s = s + "    IF si <> NIL THEN\n"
+    s = s + "        DIM lit AS _LItem\n"
+    s = s + "        DIM ok AS BOOLEAN\n"
+    s = s + "        lit, ok = si.(_LItem)\n"
+    s = s + "        IF ok THEN cur = lit.cap\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM cw AS INTEGER = wid - 4\n"
+    s = s + "    IF cw < 1 THEN cw = 1\n"
+    s = s + "    IF LEN(cur) > cw THEN cur = Mid(cur, 1, cw)\n"
+    s = s + "    IF LEN(cur) < cw THEN cur = cur + strings.Repeat(" + qt + " " + qt + ", cw - LEN(cur))\n"
+    s = s + "    RETURN " + qt + "[" + qt + " + cur + " + qt + " v]" + qt + "\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _cbRows — popup height for n items: every item, up to 6 rows (the list\n"
+    s = s + "' pages beyond that).\n"
+    s = s + "FUNCTION _cbRows(n AS INTEGER) AS INTEGER\n"
+    s = s + "    IF n < 1 THEN RETURN 1\n"
+    s = s + "    IF n > 6 THEN RETURN 6\n"
+    s = s + "    RETURN n\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _cbCompose — composite an open ComboBox popup (its list `l`, in a border,\n"
+    s = s + "' wid cells wide) over `full` as a high-Z layer: under the face at (x, y), or\n"
+    s = s + "' above it when it would run off the bottom of the screen. When the list\n"
+    s = s + "' has more items than rows, the bottom border says so: the highlighted\n"
+    s = s + "' item's position and ▲ / ▼ for items above / below the rows shown.\n"
+    s = s + "FUNCTION _cbCompose(full AS STRING, l AS list.Model, x AS INTEGER, y AS INTEGER, wid AS INTEGER, scrH AS INTEGER) AS STRING\n"
+    s = s + "    IF wid < 3 THEN wid = 3\n"
+    s = s + "    DIM box AS STRING = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).Width(wid).Render(strings.TrimRight(l.View(), " + qt + "\\n" + qt + "))\n"
+    s = s + "    DIM total AS INTEGER = LEN(l.Items())\n"
+    s = s + "    DIM pp AS INTEGER = l.Paginator.PerPage\n"
+    s = s + "    IF pp > 0 AND total > pp AND wid >= 4 THEN\n"
+    s = s + "        DIM first AS INTEGER = l.Paginator.Page * pp\n"
+    s = s + "        DIM up AS STRING = " + qt + "─" + qt + "\n"
+    s = s + "        DIM dn AS STRING = " + qt + "─" + qt + "\n"
+    s = s + "        IF first > 0 THEN up = " + qt + "▲" + qt + "\n"
+    s = s + "        IF first + pp < total THEN dn = " + qt + "▼" + qt + "\n"
+    ' The count is plain ASCII, so LEN is its width in cells.
+    s = s + "        DIM num AS STRING = fmt.Sprintf(" + qt + " %d/%d " + qt + ", l.Index() + 1, total)\n"
+    s = s + "        IF LEN(num) + 2 > wid - 2 THEN num = " + qt + qt + "\n"
+    s = s + "        DIM bx AS []STRING = strings.Split(box, " + qt + "\\n" + qt + ")\n"
+    s = s + "        bx[LEN(bx) - 1] = " + qt + "└" + qt + " + strings.Repeat(" + qt + "─" + qt + ", wid - 4 - LEN(num)) + num + up + dn + " + qt + "┘" + qt + "\n"
+    s = s + "        box = strings.Join(bx, " + qt + "\\n" + qt + ")\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM bh AS INTEGER = lipgloss.Height(box)\n"
+    s = s + "    DIM py AS INTEGER = y + 1\n"
+    s = s + "    IF py + bh > scrH AND y - bh >= 0 THEN py = y - bh\n"
+    s = s + "    _cbPX = x\n"
+    s = s + "    _cbPY = py\n"
+    s = s + "    _cbPW = wid\n"
+    s = s + "    _cbPH = bh\n"
+    s = s + "    DIM bg AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(full)\n"
+    s = s + "    DIM ly AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(box).X(x).Y(py).Z(90)\n"
+    s = s + "    DIM cmp AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(bg, ly)\n"
+    s = s + "    RETURN cmp.Render()\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
     RETURN s
 END FUNCTION

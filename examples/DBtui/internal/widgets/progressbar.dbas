@@ -1,17 +1,12 @@
 ' =========================================================================
-' widgets/progressbar.dbas — ProgressBar widget (per-kind module).
+' widgets/progressbar.dbas — ProgressBar widget.
 '
-' A passive bar: shows Value within [Min,Max] as a filled portion. No
-' keyboard/mouse/_Change of its own. Runtime value lives in <Name>_Val
-' (INTEGER — declared by the shared multi-kind Model group in form.dbas).
+' A passive bar showing Value within [Min, Max]. At run time it is a bubbles
+' `progress` (<Name>_pb) drawn with ViewAs: a constant fill from the design,
+' or the live <Name>_Val when the program calls <Name>_SetValue / _Value.
 '
-' Dispatch points this module owns:
-'   A  progressBarDefault      — defaultWidget() defaults
-'   B  progressBarVisibleText  — single-line preview (design-time)
-'   H  progressBarEmitView     — View() paint fragment (sets body<sfx>)
-'
-' Stays inline in form.dbas (shared with other kinds): the _Val Model decl
-' and the Min/Max/Value property rows.
+' Owns: A default, B visibleText (design preview). The component field, init
+' and layer are in form.dbas.
 ' =========================================================================
 
 ' A — defaults: a 0..100 bar at 40%.
@@ -34,20 +29,4 @@ FUNCTION progressBarVisibleText(w AS DesignWidget) AS STRING
     IF filled < 0 THEN filled = 0
     IF filled > pwid THEN filled = pwid
     RETURN "[" + strings.Repeat("█", filled) + strings.Repeat("░", pwid - filled) + "]"
-END FUNCTION
-
-' H — View paint: emits code that fills body<sfx> from the live _Val. The
-' shared single-row painter overlays body<sfx> onto the canvas afterward.
-FUNCTION progressBarEmitView(wv AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
-    DIM pwStr AS STRING = strconv.Itoa(wv.W - 2)
-    IF wv.W - 2 < 1 THEN pwStr = "1"
-    DIM pMinStr AS STRING = strconv.Itoa(wv.Min)
-    DIM pRngStr AS STRING = strconv.Itoa(wv.Max - wv.Min)
-    IF wv.Max - wv.Min <= 0 THEN pRngStr = "1"
-    DIM s AS STRING = ""
-    s = s + "    DIM pbFilled" + sfx + " AS INTEGER = (m." + wv.Name + "_Val - " + pMinStr + ") * " + pwStr + " / " + pRngStr + "\n"
-    s = s + "    IF pbFilled" + sfx + " < 0 THEN pbFilled" + sfx + " = 0\n"
-    s = s + "    IF pbFilled" + sfx + " > " + pwStr + " THEN pbFilled" + sfx + " = " + pwStr + "\n"
-    s = s + "    body" + sfx + " = " + qt + "[" + qt + " + strings.Repeat(" + qt + "█" + qt + ", pbFilled" + sfx + ") + strings.Repeat(" + qt + "░" + qt + ", " + pwStr + " - pbFilled" + sfx + ") + " + qt + "]" + qt + "\n"
-    RETURN s
 END FUNCTION

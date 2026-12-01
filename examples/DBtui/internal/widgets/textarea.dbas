@@ -1,21 +1,15 @@
 ' =========================================================================
 ' widgets/textarea.dbas — TextArea (multi-line editor) widget.
 '
-' Code extracted verbatim from internal/form.dbas during the per-widget
-' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]).
+' At run time it is a bubbles `textarea` (<Name>_ta): keys are forwarded to
+' it, a click places the cursor, and _Change fires when the text changes if
+' the program defines that handler. With a border, caption or scrollbar set
+' it is drawn framed (textAreaEmitFramedLayer); otherwise the component's own
+' view is the layer.
 '
-' A framed multi-line edit box. Runtime: <Name>_Val is the text (STRING,
-' newlines embedded), <Name>_Cur is the insertion-point byte offset. Full
-' cursor editing — printable insert, space/enter/backspace/delete, and
-' arrow/Home/End/Up/Down movement via the generated taLineHome/taLineEnd/
-' taMoveVert/taRowCol helpers (emitted by textAreaEmitHelpers when any
-' TextArea is present).
-'
-' Owns: A default, B visibleText, C visibleLines, E Model (_Val+_Cur),
-' F keyboard (full edit), H View, textAreaEmitSeed (NewModel seed), and
-' textAreaEmitHelpers (the ta* helper-function block). Uses shared
-' overlayRow/escapeForDBString. Stays inline: property rows, hasTextArea
-' scan flag.
+' Owns: A default, B visibleText, C visibleLines (design render), and the
+' framed layer. The component field, init and Update forwarding are in
+' form.dbas, shared with the other component kinds.
 ' =========================================================================
 
 ' A — defaults: a 28x6 box with placeholder content.
@@ -65,192 +59,99 @@ FUNCTION textAreaVisibleLines(w AS DesignWidget) AS []STRING
     RETURN lines
 END FUNCTION
 
-' E — Model fields: the text plus the cursor byte offset.
-FUNCTION textAreaEmitModel(w AS DesignWidget) AS STRING
-    DIM s AS STRING = ""
-    s = s + "    DIM " + w.Name + "_Val AS STRING\n"
-    s = s + "    DIM " + w.Name + "_Cur AS INTEGER\n"
-    RETURN s
-END FUNCTION
-
-' Seed line in NewModel: load the initial content, cursor at end.
-FUNCTION textAreaEmitSeed(mw AS DesignWidget, qt AS STRING) AS STRING
-    DIM s AS STRING = ""
-    s = s + "    m." + mw.Name + "_Val = " + qt + escapeForDBString(mw.Text) + qt + "\n"
-    s = s + "    m." + mw.Name + "_Cur = LEN(m." + mw.Name + "_Val)\n"
-    RETURN s
-END FUNCTION
-
-' F — keyboard: full cursor editing. Byte-offset based (exact for ASCII).
-FUNCTION textAreaEmitKey(ww AS DesignWidget, qt AS STRING) AS STRING
-    DIM tan AS STRING = ww.Name
-    DIM s AS STRING = ""
-    ' Insert a printable char at the cursor.
-    s = s + "            IF LEN(key) = 1 THEN\n"
-    s = s + "                m." + tan + "_Val = Mid(m." + tan + "_Val, 1, m." + tan + "_Cur) + key + Mid(m." + tan + "_Val, m." + tan + "_Cur + 1, LEN(m." + tan + "_Val) - m." + tan + "_Cur)\n"
-    s = s + "                m." + tan + "_Cur = m." + tan + "_Cur + 1\n"
-    s = s + "            END IF\n"
-    s = s + "            IF key = " + qt + "space" + qt + " THEN\n"
-    s = s + "                m." + tan + "_Val = Mid(m." + tan + "_Val, 1, m." + tan + "_Cur) + " + qt + " " + qt + " + Mid(m." + tan + "_Val, m." + tan + "_Cur + 1, LEN(m." + tan + "_Val) - m." + tan + "_Cur)\n"
-    s = s + "                m." + tan + "_Cur = m." + tan + "_Cur + 1\n"
-    s = s + "            END IF\n"
-    s = s + "            IF key = " + qt + "enter" + qt + " THEN\n"
-    s = s + "                m." + tan + "_Val = Mid(m." + tan + "_Val, 1, m." + tan + "_Cur) + " + qt + "\\n" + qt + " + Mid(m." + tan + "_Val, m." + tan + "_Cur + 1, LEN(m." + tan + "_Val) - m." + tan + "_Cur)\n"
-    s = s + "                m." + tan + "_Cur = m." + tan + "_Cur + 1\n"
-    s = s + "            END IF\n"
-    ' Backspace deletes the char before the cursor.
-    s = s + "            IF key = " + qt + "backspace" + qt + " AND m." + tan + "_Cur > 0 THEN\n"
-    s = s + "                m." + tan + "_Val = Mid(m." + tan + "_Val, 1, m." + tan + "_Cur - 1) + Mid(m." + tan + "_Val, m." + tan + "_Cur + 1, LEN(m." + tan + "_Val) - m." + tan + "_Cur)\n"
-    s = s + "                m." + tan + "_Cur = m." + tan + "_Cur - 1\n"
-    s = s + "            END IF\n"
-    ' Delete removes the char under the cursor.
-    s = s + "            IF key = " + qt + "delete" + qt + " AND m." + tan + "_Cur < LEN(m." + tan + "_Val) THEN\n"
-    s = s + "                m." + tan + "_Val = Mid(m." + tan + "_Val, 1, m." + tan + "_Cur) + Mid(m." + tan + "_Val, m." + tan + "_Cur + 2, LEN(m." + tan + "_Val) - m." + tan + "_Cur - 1)\n"
-    s = s + "            END IF\n"
-    ' Movement.
-    s = s + "            IF key = " + qt + "left" + qt + " AND m." + tan + "_Cur > 0 THEN m." + tan + "_Cur = m." + tan + "_Cur - 1\n"
-    s = s + "            IF key = " + qt + "right" + qt + " AND m." + tan + "_Cur < LEN(m." + tan + "_Val) THEN m." + tan + "_Cur = m." + tan + "_Cur + 1\n"
-    s = s + "            IF key = " + qt + "home" + qt + " THEN m." + tan + "_Cur = taLineHome(m." + tan + "_Val, m." + tan + "_Cur)\n"
-    s = s + "            IF key = " + qt + "end" + qt + " THEN m." + tan + "_Cur = taLineEnd(m." + tan + "_Val, m." + tan + "_Cur)\n"
-    s = s + "            IF key = " + qt + "up" + qt + " THEN m." + tan + "_Cur = taMoveVert(m." + tan + "_Val, m." + tan + "_Cur, 0 - 1)\n"
-    s = s + "            IF key = " + qt + "down" + qt + " THEN m." + tan + "_Cur = taMoveVert(m." + tan + "_Val, m." + tan + "_Cur, 1)\n"
-    RETURN s
-END FUNCTION
-
-' H — View paint: framed box; taRowCol maps _Cur to (row,col); the view
-' scrolls vertically so the cursor row stays visible and draws a █ block at
-' the cursor cell when focused.
-FUNCTION textAreaEmitView(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, qt AS STRING) AS STRING
-    DIM taInWStr AS STRING = strconv.Itoa(wv.W - 2)
-    DIM taHStr AS STRING = strconv.Itoa(wv.H)
-    DIM taVisStr AS STRING = strconv.Itoa(wv.H - 2)
-    DIM s AS STRING = ""
-    s = s + "    DIM taTop" + sfx + " AS STRING = " + qt + "┌" + qt + " + strings.Repeat(" + qt + "─" + qt + ", " + taInWStr + ") + " + qt + "┐" + qt + "\n"
-    ' Hover-highlight the whole box, but only while NOT focused — focused
-    ' shows the █ edit cursor, and reverse-video would invert it mid-edit.
-    s = s + "    IF " + ys + " >= 0 AND " + ys + " < LEN(rows) THEN rows[" + ys + "] = overlayFocus(rows[" + ys + "], " + xs + ", taTop" + sfx + ", FALSE, m.Hover = " + sfx + " AND m.Focus <> " + sfx + ")\n"
-    s = s + "    DIM taLines" + sfx + " AS []STRING = strings.Split(m." + wv.Name + "_Val, " + qt + "\\n" + qt + ")\n"
-    s = s + "    DIM taCRow" + sfx + " AS INTEGER\n"
-    s = s + "    DIM taCCol" + sfx + " AS INTEGER\n"
-    s = s + "    taCRow" + sfx + ", taCCol" + sfx + " = taRowCol(m." + wv.Name + "_Val, m." + wv.Name + "_Cur)\n"
-    s = s + "    DIM taStart" + sfx + " AS INTEGER = 0\n"
-    s = s + "    IF taCRow" + sfx + " >= " + taVisStr + " THEN taStart" + sfx + " = taCRow" + sfx + " - " + taVisStr + " + 1\n"
-    s = s + "    DIM taRow" + sfx + " AS INTEGER\n"
-    s = s + "    FOR taRow" + sfx + " = 0 TO " + taVisStr + " - 1\n"
-    s = s + "        DIM taSrc" + sfx + " AS INTEGER = taStart" + sfx + " + taRow" + sfx + "\n"
-    s = s + "        DIM taLn" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "        IF taSrc" + sfx + " < LEN(taLines" + sfx + ") THEN taLn" + sfx + " = taLines" + sfx + "[taSrc" + sfx + "]\n"
-    s = s + "        IF m.Focus = " + sfx + " AND taSrc" + sfx + " = taCRow" + sfx + " THEN\n"
-    s = s + "            DIM taCp" + sfx + " AS INTEGER = taCCol" + sfx + "\n"
-    s = s + "            IF taCp" + sfx + " >= LEN(taLn" + sfx + ") THEN\n"
-    s = s + "                taLn" + sfx + " = taLn" + sfx + " + " + qt + "█" + qt + "\n"
-    s = s + "            ELSE\n"
-    s = s + "                taLn" + sfx + " = Mid(taLn" + sfx + ", 1, taCp" + sfx + ") + " + qt + "█" + qt + " + Mid(taLn" + sfx + ", taCp" + sfx + " + 2, LEN(taLn" + sfx + ") - taCp" + sfx + " - 1)\n"
-    s = s + "            END IF\n"
-    s = s + "        END IF\n"
-    s = s + "        IF lipgloss.Width(taLn" + sfx + ") > " + taInWStr + " THEN taLn" + sfx + " = Mid(taLn" + sfx + ", 1, " + taInWStr + ")\n"
-    s = s + "        IF lipgloss.Width(taLn" + sfx + ") < " + taInWStr + " THEN taLn" + sfx + " = taLn" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + taInWStr + " - lipgloss.Width(taLn" + sfx + "))\n"
-    s = s + "        DIM taLine" + sfx + " AS STRING = " + qt + "│" + qt + " + taLn" + sfx + " + " + qt + "│" + qt + "\n"
-    s = s + "        DIM taY" + sfx + " AS INTEGER = " + ys + " + 1 + taRow" + sfx + "\n"
-    s = s + "        IF taY" + sfx + " >= 0 AND taY" + sfx + " < LEN(rows) THEN rows[taY" + sfx + "] = overlayFocus(rows[taY" + sfx + "], " + xs + ", taLine" + sfx + ", FALSE, m.Hover = " + sfx + " AND m.Focus <> " + sfx + ")\n"
-    s = s + "    NEXT taRow" + sfx + "\n"
-    s = s + "    DIM taBot" + sfx + " AS STRING = " + qt + "└" + qt + " + strings.Repeat(" + qt + "─" + qt + ", " + taInWStr + ") + " + qt + "┘" + qt + "\n"
-    s = s + "    DIM taBotY" + sfx + " AS INTEGER = " + ys + " + " + taHStr + " - 1\n"
-    s = s + "    IF taBotY" + sfx + " >= 0 AND taBotY" + sfx + " < LEN(rows) THEN rows[taBotY" + sfx + "] = overlayFocus(rows[taBotY" + sfx + "], " + xs + ", taBot" + sfx + ", FALSE, m.Hover = " + sfx + " AND m.Focus <> " + sfx + ")\n"
-    RETURN s
-END FUNCTION
-
 ' Framed layer: wrap the bubbles textarea's view in a border + caption, with
-' an optional vertical scrollbar gutter (thumb tracks the cursor line, since
-' the textarea doesn't expose its scroll offset). Used when widgetFramed(wv).
+' an optional vertical scrollbar gutter (the thumb tracks the view's first
+' row, out of the rows the text takes as displayed — _taRows). Used when
+' widgetFramed(wv).
 FUNCTION textAreaEmitFramedLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
     DIM nm AS STRING = wv.Name
     DIM innerH AS INTEGER = framedContentH(wv)
     DIM contentW AS INTEGER = framedContentW(wv)
     DIM showV AS BOOLEAN = widgetReserveVGutter(wv)
     DIM showH AS BOOLEAN = widgetReserveHGutter(wv)
-    DIM cwS AS STRING = strconv.Itoa(contentW)
-    DIM vhS AS STRING = strconv.Itoa(innerH)
+    DIM cwS AS STRING = rtW(wv, contentW)
+    DIM vhS AS STRING = rtH(wv, innerH)
     DIM s AS STRING = ""
     s = s + "    DIM tav" + sfx + " AS STRING = m." + nm + "_ta.View()\n"
     s = s + "    DIM tal" + sfx + " AS []STRING = strings.Split(tav" + sfx + ", " + qt + "\\n" + qt + ")\n"
     s = s + "    DIM tafin" + sfx + " AS []STRING\n"
     s = s + "    DIM tar" + sfx + " AS INTEGER\n"
+    ' The bar is about the rows displayed: a line that wraps is several.
+    IF showV THEN s = s + "    DIM tatot" + sfx + " AS INTEGER = _taRows(m." + nm + "_ta, " + qt + nm + qt + ")\n"
     s = s + "    FOR tar" + sfx + " = 0 TO " + vhS + " - 1\n"
     s = s + "        DIM tac" + sfx + " AS STRING = " + qt + qt + "\n"
     s = s + "        IF tar" + sfx + " < LEN(tal" + sfx + ") THEN tac" + sfx + " = tal" + sfx + "[tar" + sfx + "]\n"
     s = s + "        IF lipgloss.Width(tac" + sfx + ") > " + cwS + " THEN tac" + sfx + " = Mid(tac" + sfx + ", 1, " + cwS + ")\n"
     s = s + "        IF lipgloss.Width(tac" + sfx + ") < " + cwS + " THEN tac" + sfx + " = tac" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + cwS + " - lipgloss.Width(tac" + sfx + "))\n"
     IF showV THEN
-        s = s + "        tac" + sfx + " = tac" + sfx + " + _vgutter(tar" + sfx + ", " + vhS + ", m." + nm + "_ta.Line(), m." + nm + "_ta.LineCount())\n"
+        s = s + "        tac" + sfx + " = tac" + sfx + " + _vgutter(tar" + sfx + ", " + vhS + ", m." + nm + "_ta.ScrollYOffset(), tatot" + sfx + ")\n"
     END IF
     s = s + "        tafin" + sfx + " = APPEND(tafin" + sfx + ", tac" + sfx + ")\n"
     s = s + "    NEXT tar" + sfx + "\n"
     IF showH THEN
         ' TextArea soft-wraps, so there's no horizontal scroll offset to track;
-        ' the bar is indicative (thumb parked at the left).
-        s = s + "    tafin" + sfx + " = APPEND(tafin" + sfx + ", _hbar(" + cwS + ", 0))\n"
+        ' the bar is indicative (no thumb).
+        s = s + "    tafin" + sfx + " = APPEND(tafin" + sfx + ", _hbar(" + cwS + ", 0, 0))\n"
     END IF
-    s = s + "    DIM vw" + sfx + " AS STRING = _frame(tafin" + sfx + ", " + strconv.Itoa(wv.W - 2) + ", " + frameCallArgs(wv, qt) + ")\n"
+    s = s + "    DIM vw" + sfx + " AS STRING = _frame(tafin" + sfx + ", " + rtW(wv, wv.W - 2) + ", " + frameCallArgs(wv, qt) + ")\n"
     s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
     RETURN s
 END FUNCTION
 
-' Helper-function emitter: byte-offset cursor helpers, emitted once when any
-' TextArea is present (the prelude's `IF hasTextArea` block).
-FUNCTION textAreaEmitHelpers(qt AS STRING) AS STRING
+' textAreaNeedsRows — does the form's code call _taRows? A framed TextArea
+' with a vertical scrollbar does (its thumb), and so does one that stretches
+' in height (_taClamp).
+FUNCTION textAreaNeedsRows(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM w AS DesignWidget = f.Widgets[i]
+        IF w.Kind = "TextArea" THEN
+            IF widgetFramed(w) AND widgetReserveVGutter(w) THEN RETURN TRUE
+            DIM aw AS BOOLEAN
+            DIM ah AS BOOLEAN
+            aw, ah = rtAxesF(w, f)
+            _ = aw
+            IF ah AND widgetLive(f, i) THEN RETURN TRUE
+        END IF
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' textAreaEmitRows — _taRows: the number of rows a TextArea's text takes as
+' it is displayed, each soft-wrapped line counting once per row. The bubbles
+' textarea scrolls by those rows (ScrollYOffset) but only tells its logical
+' lines (LineCount), so a scrollbar sized on LineCount is wrong as soon as a
+' line wraps. The count is taken from a second textarea of the same text
+' width and one row high: with its cursor at the end of the text, the row it
+' has scrolled to is the last one. It is kept per widget (`key`) until the
+' text or the width changes.
+FUNCTION textAreaEmitRows(f AS DesignForm, qt AS STRING) AS STRING
+    IF NOT textAreaNeedsRows(f) THEN RETURN ""
     DIM s AS STRING = ""
     s = s + "\n"
-    s = s + "FUNCTION taLineHome(text AS STRING, cur AS INTEGER) AS INTEGER\n"
-    s = s + "    DIM h AS INTEGER = cur\n"
-    s = s + "    DO WHILE h > 0 AND Mid(text, h, 1) <> " + qt + "\\n" + qt + "\n"
-    s = s + "        h = h - 1\n"
-    s = s + "    LOOP\n"
-    s = s + "    RETURN h\n"
-    s = s + "END FUNCTION\n"
-    s = s + "\n"
-    s = s + "FUNCTION taLineEnd(text AS STRING, cur AS INTEGER) AS INTEGER\n"
-    s = s + "    DIM e AS INTEGER = cur\n"
-    s = s + "    DO WHILE e < LEN(text) AND Mid(text, e + 1, 1) <> " + qt + "\\n" + qt + "\n"
-    s = s + "        e = e + 1\n"
-    s = s + "    LOOP\n"
-    s = s + "    RETURN e\n"
-    s = s + "END FUNCTION\n"
-    s = s + "\n"
-    s = s + "FUNCTION taMoveVert(text AS STRING, cur AS INTEGER, dir AS INTEGER) AS INTEGER\n"
-    s = s + "    DIM home AS INTEGER = taLineHome(text, cur)\n"
-    s = s + "    DIM col AS INTEGER = cur - home\n"
-    s = s + "    IF dir < 0 THEN\n"
-    s = s + "        IF home = 0 THEN RETURN cur\n"
-    s = s + "        DIM prevHome AS INTEGER = taLineHome(text, home - 1)\n"
-    s = s + "        DIM prevLen AS INTEGER = (home - 1) - prevHome\n"
-    s = s + "        DIM ncol AS INTEGER = col\n"
-    s = s + "        IF ncol > prevLen THEN ncol = prevLen\n"
-    s = s + "        RETURN prevHome + ncol\n"
-    s = s + "    END IF\n"
-    s = s + "    DIM le AS INTEGER = taLineEnd(text, cur)\n"
-    s = s + "    IF le >= LEN(text) THEN RETURN cur\n"
-    s = s + "    DIM nextHome AS INTEGER = le + 1\n"
-    s = s + "    DIM nextEnd AS INTEGER = taLineEnd(text, nextHome)\n"
-    s = s + "    DIM nextLen AS INTEGER = nextEnd - nextHome\n"
-    s = s + "    DIM ncol2 AS INTEGER = col\n"
-    s = s + "    IF ncol2 > nextLen THEN ncol2 = nextLen\n"
-    s = s + "    RETURN nextHome + ncol2\n"
-    s = s + "END FUNCTION\n"
-    s = s + "\n"
-    s = s + "FUNCTION taRowCol(text AS STRING, cur AS INTEGER) AS (INTEGER, INTEGER)\n"
-    s = s + "    DIM row AS INTEGER = 0\n"
-    s = s + "    DIM col AS INTEGER = 0\n"
-    s = s + "    DIM i AS INTEGER\n"
-    s = s + "    FOR i = 0 TO cur - 1\n"
-    s = s + "        IF i < LEN(text) AND Mid(text, i + 1, 1) = " + qt + "\\n" + qt + " THEN\n"
-    s = s + "            row = row + 1\n"
-    s = s + "            col = 0\n"
-    s = s + "        ELSE\n"
-    s = s + "            col = col + 1\n"
-    s = s + "        END IF\n"
-    s = s + "    NEXT i\n"
-    s = s + "    RETURN row, col\n"
+    s = s + "' _taRows — the rows a TextArea's text takes as displayed: a line that\n"
+    s = s + "' wraps counts once for every row it is shown on. Measured on a second\n"
+    s = s + "' textarea of the same text width, one row high, its cursor at the end;\n"
+    s = s + "' remembered per widget until the text or the width changes.\n"
+    s = s + "DIM _taRowsText AS MAP OF STRING TO STRING\n"
+    s = s + "DIM _taRowsWidth AS MAP OF STRING TO INTEGER\n"
+    s = s + "DIM _taRowsCount AS MAP OF STRING TO INTEGER\n"
+    s = s + "FUNCTION _taRows(ta AS textarea.Model, key AS STRING) AS INTEGER\n"
+    s = s + "    DIM txt AS STRING = ta.Value()\n"
+    s = s + "    IF _taRowsCount[key] > 0 AND _taRowsWidth[key] = ta.Width() AND _taRowsText[key] = txt THEN RETURN _taRowsCount[key]\n"
+    s = s + "    DIM probe AS textarea.Model = textarea.New()\n"
+    s = s + "    probe.Prompt = " + qt + qt + "\n"
+    s = s + "    probe.ShowLineNumbers = FALSE\n"
+    s = s + "    probe.SetWidth(ta.Width())\n"
+    s = s + "    probe.SetHeight(1)\n"
+    s = s + "    probe.SetValue(txt)\n"
+    s = s + "    _ = probe.View()\n"
+    s = s + "    probe.MoveToEnd()\n"
+    s = s + "    DIM rows AS INTEGER = probe.ScrollYOffset() + 1\n"
+    s = s + "    _taRowsText[key] = txt\n"
+    s = s + "    _taRowsWidth[key] = ta.Width()\n"
+    s = s + "    _taRowsCount[key] = rows\n"
+    s = s + "    RETURN rows\n"
     s = s + "END FUNCTION\n"
     RETURN s
 END FUNCTION

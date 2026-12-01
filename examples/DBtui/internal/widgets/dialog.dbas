@@ -3,8 +3,9 @@
 '
 ' Code extracted verbatim from internal/form.dbas during the per-widget
 ' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]). The
-' HEAVIEST kind: a modal overlay with two sub-kinds, confirm (button row)
-' and input (text field + OK/Cancel). Non-visual on the canvas (just a ◇
+' HEAVIEST kind: a modal overlay with three sub-kinds, confirm (button row),
+' input (text field + OK/Cancel) and file (an Open / Save file picker — the
+' second half of this file). Non-visual on the canvas (just a ◇
 ' marker); at runtime a Show<Name>() pops it and <Name>_Close fires on
 ' commit/cancel.
 '
@@ -22,6 +23,14 @@
 '   dialogEmitClickPriority — modal click handling (dcW loop)
 '   dialogEmitViewBuild     — per-dialog dlgStr builder (dlgVW loop)
 ' =========================================================================
+
+' dialogShowName — the SUB that shows the Dialog called `name`: Show<Name>.
+' In a project with several forms the widget's name carries its form's prefix
+' (genNS), which stays in front: <Form>_Show<Name>.
+FUNCTION dialogShowName(name AS STRING) AS STRING
+    IF genNS <> "" AND strings.HasPrefix(name, genNS) THEN RETURN genNS + "Show" + Mid(name, LEN(genNS) + 1, LEN(name) - LEN(genNS))
+    RETURN "Show" + name
+END FUNCTION
 
 ' A — defaults: a confirm dialog with OK/Cancel.
 FUNCTION dialogDefault(w AS DesignWidget) AS DesignWidget
@@ -41,11 +50,16 @@ END FUNCTION
 FUNCTION dialogVisibleText(w AS DesignWidget) AS STRING
     DIM dk AS STRING = w.DialogKind
     IF dk = "" THEN dk = "confirm"
+    IF dialogIsFile(w) THEN
+        dk = "open file"
+        IF dialogIsSave(w) THEN dk = "save file"
+    END IF
     RETURN "◇ Dialog(" + dk + "): " + w.Text
 END FUNCTION
 
 ' E — Model fields: _Active + _Idx always; input adds _Text + _OnField.
 FUNCTION dialogEmitModel(w AS DesignWidget) AS STRING
+    IF dialogIsFile(w) THEN RETURN fileDlgEmitModel(w)
     DIM s AS STRING = ""
     s = s + "    DIM " + w.Name + "_Active AS BOOLEAN\n"
     s = s + "    DIM " + w.Name + "_Idx    AS INTEGER\n"
@@ -59,6 +73,7 @@ END FUNCTION
 ' Priority key handling while this dialog is active (modal). Emitted inside
 ' the Update key block's per-dialog FOR loop. `kpdK` is the key string.
 FUNCTION dialogEmitKeyPriority(dlgUW AS DesignWidget, qt AS STRING) AS STRING
+    IF dialogIsFile(dlgUW) THEN RETURN fileDlgEmitKeyPriority(dlgUW, qt)
     DIM dlgUK AS STRING = dlgUW.DialogKind
     IF dlgUK = "" THEN dlgUK = "confirm"
     DIM s AS STRING = ""
@@ -174,6 +189,7 @@ END FUNCTION
 ' inside the mouse handler's per-dialog FOR loop, hit-testing the on-screen
 ' dialog rect (_dlg*) stashed by View.
 FUNCTION dialogEmitClickPriority(dcW AS DesignWidget, qt AS STRING) AS STRING
+    IF dialogIsFile(dcW) THEN RETURN fileDlgEmitClickPriority(dcW, qt)
     DIM dcK AS STRING = dcW.DialogKind
     IF dcK = "" THEN dcK = "confirm"
     ' Per-kind button-row layout: confirm buttons at ly=4, input at ly=6.
@@ -250,6 +266,7 @@ END FUNCTION
 ' empty, build it via fdRenderInput/fdRenderConfirm. The outer overlay pass
 ' (positioning + _dlg* stash) stays in form.dbas.
 FUNCTION dialogEmitViewBuild(dlgVW AS DesignWidget, qt AS STRING) AS STRING
+    IF dialogIsFile(dlgVW) THEN RETURN fileDlgEmitViewBuild(dlgVW, qt)
     DIM dlgVK AS STRING = dlgVW.DialogKind
     IF dlgVK = "" THEN dlgVK = "confirm"
     DIM s AS STRING = ""
@@ -267,5 +284,886 @@ FUNCTION dialogEmitViewBuild(dlgVW AS DesignWidget, qt AS STRING) AS STRING
         s = s + "        dlgStr = fdRenderConfirm(" + qt + escapeForDBString(dlgVW.Text) + qt + ", " + qt + escapeForDBString(dlgVW.DialogMsg) + qt + ", btns" + dlgVW.Name + ", m." + dlgVW.Name + "_Idx)\n"
     END IF
     s = s + "    END IF\n"
+    RETURN s
+END FUNCTION
+
+' =========================================================================
+' File kind — an Open / Save file picker.
+'
+' Built on the bubbles filepicker component (<Name>_fp): it lists the
+' directory, moves the highlight, opens directories and applies the extension
+' filter. The picker has no field to type a NEW name into, so a Save dialog
+' composes it with a bubbles textinput (<Name>_ti). It has no mouse handling
+' either: a click is turned into the Up / Down / Enter key presses the picker
+' understands (_fdMove / _fdAccept), the clicked row being found from its View.
+'
+' The picker reads a directory through a tea.Cmd. The dialog runs that command
+' at once and feeds the result back (_fdStep) instead of returning it from
+' Update: Show<Name>() is called from a no-argument handler, which has no
+' command to return.
+'
+' Properties: Text (title), DialogMode (open | save), DialogDir (start
+' directory, "" = the current one), DialogMask (extensions offered, comma-
+' separated, "" = all), DialogHidden (hidden files listed from the start)
+' and, for save, DialogDef (the name first shown).
+' Model: _Active, _Idx (focused button), _Area (0 list, 1 name field, 2
+' buttons), _fp, and for save _ti. <Name>_Close(button, path) reports the
+' result: "Open" / "Save" with the path chosen, otherwise path is "".
+'
+' Alt+H turns the hidden files on and off (the picker's ShowHidden, then a
+' fresh read of the directory). In a Save dialog Ctrl+N asks for the name of
+' a new folder in a second textinput (_nf, in the name field's row while
+' _NewDir is set), makes it in the directory being shown and goes into it;
+' what went wrong is put in _Err and drawn on the hint line. Every row of
+' the list has its entry's size and date in two columns (_fdList, composed
+' around the picker's own rows); the row under the list gives the highlighted
+' entry's whole name when its row had to cut it, the last row the keys (the
+' hint line).
+' =========================================================================
+
+CONST fileDlgRows   AS INTEGER = 10   ' entries the list shows at a time
+CONST fileDlgInnerW AS INTEGER = 56   ' cells between the dialog's padding
+CONST fileDlgListLy AS INTEGER = 4    ' dialog row of the first list entry
+CONST fileDlgInfoW  AS INTEGER = 29   ' cells of a row's size and date columns
+
+' dialogIsFile / dialogIsSave — a Dialog of the file kind (in Save mode).
+FUNCTION dialogIsFile(w AS DesignWidget) AS BOOLEAN
+    RETURN w.Kind = "Dialog" AND w.DialogKind = "file"
+END FUNCTION
+
+FUNCTION dialogIsSave(w AS DesignWidget) AS BOOLEAN
+    RETURN dialogIsFile(w) AND strings.ToLower(w.DialogMode) = "save"
+END FUNCTION
+
+' formHasFileDialog / formHasSaveDialog — does the form have one?
+FUNCTION formHasFileDialog(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF dialogIsFile(f.Widgets[i]) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+FUNCTION formHasSaveDialog(f AS DesignForm) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF dialogIsSave(f.Widgets[i]) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' fileDlgExts — the DialogMask as the list of name endings the picker offers:
+' ".txt" from any of ".txt", "txt" or "*.txt"; entries split on commas,
+' semicolons or spaces. Empty = every file.
+FUNCTION fileDlgExts(mask AS STRING) AS []STRING
+    DIM out AS []STRING
+    DIM parts AS []STRING = strings.Split(strings.ReplaceAll(strings.ReplaceAll(mask, ";", ","), " ", ","), ",")
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(parts) - 1
+        DIM e AS STRING = strings.TrimPrefix(strings.TrimSpace(parts[i]), "*")
+        IF e <> "" AND e <> "." AND e <> ".*" THEN
+            IF NOT strings.HasPrefix(e, ".") THEN e = "." + e
+            out = APPEND(out, e)
+        END IF
+    NEXT i
+    RETURN out
+END FUNCTION
+
+' Model fields of a file dialog.
+FUNCTION fileDlgEmitModel(w AS DesignWidget) AS STRING
+    DIM s AS STRING = ""
+    s = s + "    DIM " + w.Name + "_Active AS BOOLEAN\n"
+    s = s + "    DIM " + w.Name + "_Idx    AS INTEGER\n"
+    s = s + "    DIM " + w.Name + "_Area   AS INTEGER\n"
+    s = s + "    DIM " + w.Name + "_fp AS filepicker.Model\n"
+    IF dialogIsSave(w) THEN
+        s = s + "    DIM " + w.Name + "_ti AS textinput.Model\n"
+        s = s + "    DIM " + w.Name + "_nf AS textinput.Model\n"
+        s = s + "    DIM " + w.Name + "_NewDir AS BOOLEAN\n"
+        s = s + "    DIM " + w.Name + "_Err AS STRING\n"
+    END IF
+    RETURN s
+END FUNCTION
+
+' fileDlgRowsOf — the dialog rows of the name field (-1 = none) and of the
+' buttons: below the top border, padding, directory row, spacer and the list.
+FUNCTION fileDlgRowsOf(w AS DesignWidget) AS (INTEGER, INTEGER)
+    DIM after AS INTEGER = fileDlgListLy + fileDlgRows + 1
+    IF dialogIsSave(w) THEN RETURN after, after + 2
+    RETURN 0 - 1, after
+END FUNCTION
+
+' Show<Name>() for a file dialog, up to but not including its END SUB: a
+' fresh picker on the start directory.
+FUNCTION fileDlgEmitShow(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM okLbl AS STRING = "Open"
+    IF dialogIsSave(w) THEN okLbl = "Save"
+    DIM hidLit AS STRING = "FALSE"
+    IF w.DialogHidden THEN hidLit = "TRUE"
+    DIM s AS STRING = ""
+    s = s + "' " + dialogShowName(w.Name) + " — pop the " + w.Name + " file dialog, listing its start directory.\n"
+    s = s + "' Call from inside a _Click / _Change handler. When it is dismissed\n"
+    s = s + "' " + w.Name + "_Close(button, path) fires: button is " + qt + okLbl + qt + " and path the file chosen,\n"
+    s = s + "' or path is " + qt + qt + " (button " + qt + "Cancel" + qt + ", or " + qt + qt + " for Esc / the close glyph).\n"
+    s = s + "SUB " + dialogShowName(w.Name) + "()\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    _currentModel." + w.Name + "_Active = TRUE\n"
+    s = s + "    _currentModel." + w.Name + "_Idx    = 0\n"
+    s = s + "    DIM _exts AS []STRING\n"
+
+    DIM exts AS []STRING = fileDlgExts(w.DialogMask)
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(exts) - 1
+        s = s + "    _exts = APPEND(_exts, " + qt + escapeForDBString(exts[i]) + qt + ")\n"
+    NEXT i
+    IF dialogIsSave(w) THEN
+        s = s + "    _currentModel." + w.Name + "_fp = _fdNew(" + qt + escapeForDBString(w.DialogDir) + qt + ", _exts, " + strconv.Itoa(fileDlgRows) + ", " + hidLit + ")\n"
+        s = s + "    _currentModel." + w.Name + "_ti = textinput.New()\n"
+        s = s + "    _currentModel." + w.Name + "_ti.Prompt = " + qt + qt + "\n"
+        s = s + "    _currentModel." + w.Name + "_ti.SetWidth(" + strconv.Itoa(fileDlgInnerW - 7) + ")\n"
+        s = s + "    _currentModel." + w.Name + "_ti.SetValue(" + qt + escapeForDBString(w.DialogDef) + qt + ")\n"
+        s = s + "    _currentModel." + w.Name + "_ti.CursorEnd()\n"
+        s = s + "    DIM _fc AS tea.Cmd = _currentModel." + w.Name + "_ti.Focus()\n"
+        s = s + "    _ = _fc\n"
+        s = s + "    _currentModel." + w.Name + "_Area = 1\n"
+        s = s + "    _currentModel." + w.Name + "_NewDir = FALSE\n"
+        s = s + "    _currentModel." + w.Name + "_Err = " + qt + qt + "\n"
+
+    ELSE
+        s = s + "    _currentModel." + w.Name + "_fp = _fdNew(" + qt + escapeForDBString(w.DialogDir) + qt + ", _exts, " + strconv.Itoa(fileDlgRows) + ", " + hidLit + ")\n"
+        s = s + "    _currentModel." + w.Name + "_Area = 0\n"
+
+    END IF
+    RETURN s
+END FUNCTION
+
+' Priority key handling while a file dialog is up. `kpd` is the key message,
+' `kpdK` its name. Esc cancels; Tab / Shift+Tab move between the list, the
+' name field and the buttons; in the list every other key is the picker's.
+FUNCTION fileDlgEmitKeyPriority(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM tag AS STRING = "K"
+    DIM saveLit AS STRING = "FALSE"
+    DIM firstExt AS STRING = ""
+    DIM exts AS []STRING = fileDlgExts(w.DialogMask)
+    IF LEN(exts) > 0 THEN firstExt = exts[0]
+    DIM s AS STRING = ""
+    IF dialogIsSave(w) THEN
+        saveLit = "TRUE"
+        s = s + "        IF m." + w.Name + "_Active THEN\n"
+        s = s + "            DIM fdP" + tag + w.Name + " AS STRING = " + qt + qt + "\n"
+        s = s + "            IF m." + w.Name + "_NewDir THEN\n"
+        s = s + "                IF kpdK = " + qt + "esc" + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_NewDir = FALSE\n"
+        s = s + "                    m." + w.Name + "_Err = " + qt + qt + "\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                IF kpdK = " + qt + "enter" + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_fp, m." + w.Name + "_Err = _fdMkdir(m." + w.Name + "_fp, m." + w.Name + "_nf.Value())\n"
+        s = s + "                    IF m." + w.Name + "_Err = " + qt + qt + " THEN\n"
+        s = s + "                        m." + w.Name + "_NewDir = FALSE\n"
+        s = s + "                        m." + w.Name + "_Area = 1\n"
+        s = s + "                    END IF\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                DIM fdNc" + w.Name + " AS tea.Cmd\n"
+        s = s + "                m." + w.Name + "_nf, fdNc" + w.Name + " = m." + w.Name + "_nf.Update(kpd)\n"
+        s = s + "                _ = fdNc" + w.Name + "\n"
+        s = s + "                m." + w.Name + "_Err = " + qt + qt + "\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "esc" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Active = FALSE\n"
+        s = s + "                " + w.Name + "_Close(" + qt + qt + ", " + qt + qt + ")\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "alt+h" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_fp = _fdHidden(m." + w.Name + "_fp)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "ctrl+n" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_nf = _fdAsk(" + strconv.Itoa(fileDlgInnerW - 13) + ")\n"
+        s = s + "                m." + w.Name + "_NewDir = TRUE\n"
+        s = s + "                m." + w.Name + "_Err = " + qt + qt + "\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "tab" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(m." + w.Name + "_Area, m." + w.Name + "_Idx, " + saveLit + ", 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "shift+tab" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(m." + w.Name + "_Area, m." + w.Name + "_Idx, " + saveLit + ", 0 - 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF m." + w.Name + "_Area = 0 THEN\n"
+        s = s + "                m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, kpd)\n"
+        s = s + "                IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_ti.SetValue(filepath.Base(fdP" + tag + w.Name + "))\n"
+        s = s + "                    m." + w.Name + "_ti.CursorEnd()\n"
+        s = s + "                    m." + w.Name + "_Area = 1\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "\n"
+        s = s + "            IF m." + w.Name + "_Area = 1 THEN\n"
+        s = s + "                IF kpdK = " + qt + "enter" + qt + " THEN\n"
+        s = s + "                    fdP" + tag + w.Name + " = _fdSaveName(m." + w.Name + "_ti.Value(), " + qt + escapeForDBString(firstExt) + qt + ")\n"
+        s = s + "                    IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                        m." + w.Name + "_Active = FALSE\n"
+        s = s + "                        " + w.Name + "_Close(" + qt + "Save" + qt + ", filepath.Join(m." + w.Name + "_fp.CurrentDirectory, fdP" + tag + w.Name + "))\n"
+        s = s + "                    ELSE\n"
+        s = s + "                        m." + w.Name + "_Area = 1\n"
+        s = s + "                    END IF\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                IF kpdK = " + qt + "up" + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_Area = 0\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                IF kpdK = " + qt + "down" + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_Area = 2\n"
+        s = s + "                    m." + w.Name + "_Idx = 0\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                DIM fdTc" + w.Name + " AS tea.Cmd\n"
+        s = s + "                m." + w.Name + "_ti, fdTc" + w.Name + " = m." + w.Name + "_ti.Update(kpd)\n"
+        s = s + "                _ = fdTc" + w.Name + "\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "\n"
+        s = s + "            IF kpdK = " + qt + "left" + qt + " OR kpdK = " + qt + "right" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Idx = 1 - m." + w.Name + "_Idx\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "up" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(2, 0, " + saveLit + ", 0 - 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "enter" + qt + " OR kpdK = " + qt + "space" + qt + " THEN\n"
+        s = s + "                IF m." + w.Name + "_Idx = 1 THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + "Cancel" + qt + ", " + qt + qt + ")\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                fdP" + tag + w.Name + " = _fdSaveName(m." + w.Name + "_ti.Value(), " + qt + escapeForDBString(firstExt) + qt + ")\n"
+        s = s + "                IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + "Save" + qt + ", filepath.Join(m." + w.Name + "_fp.CurrentDirectory, fdP" + tag + w.Name + "))\n"
+        s = s + "                ELSE\n"
+        s = s + "                    m." + w.Name + "_Area = 1\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            RETURN m, NIL\n"
+        s = s + "        END IF\n"
+
+    ELSE
+        s = s + "        IF m." + w.Name + "_Active THEN\n"
+        s = s + "            DIM fdP" + tag + w.Name + " AS STRING = " + qt + qt + "\n"
+        s = s + "            IF kpdK = " + qt + "esc" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Active = FALSE\n"
+        s = s + "                " + w.Name + "_Close(" + qt + qt + ", " + qt + qt + ")\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "alt+h" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_fp = _fdHidden(m." + w.Name + "_fp)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "tab" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(m." + w.Name + "_Area, m." + w.Name + "_Idx, " + saveLit + ", 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "shift+tab" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(m." + w.Name + "_Area, m." + w.Name + "_Idx, " + saveLit + ", 0 - 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF m." + w.Name + "_Area = 0 THEN\n"
+        s = s + "                m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, kpd)\n"
+        s = s + "                IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + "Open" + qt + ", fdP" + tag + w.Name + ")\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "\n"
+        s = s + "            IF kpdK = " + qt + "left" + qt + " OR kpdK = " + qt + "right" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Idx = 1 - m." + w.Name + "_Idx\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "up" + qt + " THEN\n"
+        s = s + "                m." + w.Name + "_Area, m." + w.Name + "_Idx = _fdTab(2, 0, " + saveLit + ", 0 - 1)\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            IF kpdK = " + qt + "enter" + qt + " OR kpdK = " + qt + "space" + qt + " THEN\n"
+        s = s + "                IF m." + w.Name + "_Idx = 1 THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + "Cancel" + qt + ", " + qt + qt + ")\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, _fdKey(" + qt + "enter" + qt + "))\n"
+        s = s + "                IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + "Open" + qt + ", fdP" + tag + w.Name + ")\n"
+        s = s + "                ELSE\n"
+        s = s + "                    m." + w.Name + "_Area = 0\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "            RETURN m, NIL\n"
+        s = s + "        END IF\n"
+
+    END IF
+    _ = firstExt
+    RETURN s
+END FUNCTION
+
+' Priority click handling while a file dialog is up, in dialog-local cells
+' (the dialog's rect is stashed by View in _dlg*). A click on a list row moves
+' the highlight there; on the highlighted row it acts like Enter.
+FUNCTION fileDlgEmitClickPriority(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM tag AS STRING = "C"
+    DIM firstExt AS STRING = ""
+    DIM exts AS []STRING = fileDlgExts(w.DialogMask)
+    IF LEN(exts) > 0 THEN firstExt = exts[0]
+    DIM nameLy AS INTEGER
+    DIM btnLy AS INTEGER
+    nameLy, btnLy = fileDlgRowsOf(w)
+    DIM s AS STRING = ""
+    IF dialogIsSave(w) THEN
+        s = s + "        IF m." + w.Name + "_Active AND _dlgW > 0 THEN\n"
+        ' The new-folder prompt takes the keyboard only: a click waits for it.
+        s = s + "            IF m." + w.Name + "_NewDir THEN RETURN m, NIL\n"
+        s = s + "            DIM lx" + w.Name + " AS INTEGER = mc.X - _dlgX\n"
+        s = s + "            DIM ly" + w.Name + " AS INTEGER = mc.Y - _dlgY\n"
+        s = s + "            IF lx" + w.Name + " >= 0 AND ly" + w.Name + " >= 0 AND lx" + w.Name + " < _dlgW AND ly" + w.Name + " < _dlgH THEN\n"
+        s = s + "                DIM fdP" + tag + w.Name + " AS STRING = " + qt + qt + "\n"
+        s = s + "                IF ly" + w.Name + " = 0 AND (lx" + w.Name + " = _dlgW - 3 OR lx" + w.Name + " = _dlgW - 4) THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + qt + ", " + qt + qt + ")\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                IF ly" + w.Name + " >= " + strconv.Itoa(fileDlgListLy) + " AND ly" + w.Name + " < " + strconv.Itoa(fileDlgListLy) + " + " + strconv.Itoa(fileDlgRows) + " THEN\n"
+        s = s + "                    m." + w.Name + "_Area = 0\n"
+        s = s + "                    DIM fdCnt" + w.Name + " AS INTEGER\n"
+        s = s + "                    DIM fdCur" + w.Name + " AS INTEGER\n"
+        s = s + "                    fdCnt" + w.Name + ", fdCur" + w.Name + " = _fdRows(m." + w.Name + "_fp)\n"
+        s = s + "                    IF ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " < fdCnt" + w.Name + " THEN\n"
+        s = s + "                        IF ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " = fdCur" + w.Name + " THEN\n"
+        s = s + "                            m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, _fdKey(" + qt + "enter" + qt + "))\n"
+        s = s + "                            IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                                m." + w.Name + "_ti.SetValue(filepath.Base(fdP" + tag + w.Name + "))\n"
+        s = s + "                                m." + w.Name + "_ti.CursorEnd()\n"
+        s = s + "                                m." + w.Name + "_Area = 1\n"
+        s = s + "                            END IF\n"
+        s = s + "                        ELSE\n"
+        s = s + "                            m." + w.Name + "_fp = _fdMove(m." + w.Name + "_fp, ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " - fdCur" + w.Name + ")\n"
+        s = s + "                        END IF\n"
+        s = s + "                    END IF\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "\n"
+        s = s + "                IF ly" + w.Name + " = " + strconv.Itoa(nameLy) + " THEN m." + w.Name + "_Area = 1\n"
+        s = s + "\n"
+        s = s + "                IF ly" + w.Name + " = " + strconv.Itoa(btnLy) + " THEN\n"
+        s = s + "                    DIM bxD" + w.Name + " AS INTEGER = 3 + (_dlgW - 6 - 20)\n"
+        s = s + "                    IF lx" + w.Name + " >= bxD" + w.Name + " AND lx" + w.Name + " < bxD" + w.Name + " + 8 THEN\n"
+        s = s + "                        m." + w.Name + "_Area = 2\n"
+        s = s + "                        m." + w.Name + "_Idx = 0\n"
+        s = s + "                        fdP" + tag + w.Name + " = _fdSaveName(m." + w.Name + "_ti.Value(), " + qt + escapeForDBString(firstExt) + qt + ")\n"
+        s = s + "                        IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                            m." + w.Name + "_Active = FALSE\n"
+        s = s + "                            " + w.Name + "_Close(" + qt + "Save" + qt + ", filepath.Join(m." + w.Name + "_fp.CurrentDirectory, fdP" + tag + w.Name + "))\n"
+        s = s + "                        ELSE\n"
+        s = s + "                            m." + w.Name + "_Area = 1\n"
+        s = s + "                        END IF\n"
+        s = s + "                        RETURN m, NIL\n"
+        s = s + "                    END IF\n"
+        s = s + "                    IF lx" + w.Name + " >= bxD" + w.Name + " + 10 AND lx" + w.Name + " < bxD" + w.Name + " + 20 THEN\n"
+        s = s + "                        m." + w.Name + "_Active = FALSE\n"
+        s = s + "                        " + w.Name + "_Close(" + qt + "Cancel" + qt + ", " + qt + qt + ")\n"
+        s = s + "                        RETURN m, NIL\n"
+        s = s + "                    END IF\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "        END IF\n"
+
+    ELSE
+        s = s + "        IF m." + w.Name + "_Active AND _dlgW > 0 THEN\n"
+        s = s + "            DIM lx" + w.Name + " AS INTEGER = mc.X - _dlgX\n"
+        s = s + "            DIM ly" + w.Name + " AS INTEGER = mc.Y - _dlgY\n"
+        s = s + "            IF lx" + w.Name + " >= 0 AND ly" + w.Name + " >= 0 AND lx" + w.Name + " < _dlgW AND ly" + w.Name + " < _dlgH THEN\n"
+        s = s + "                DIM fdP" + tag + w.Name + " AS STRING = " + qt + qt + "\n"
+        s = s + "                IF ly" + w.Name + " = 0 AND (lx" + w.Name + " = _dlgW - 3 OR lx" + w.Name + " = _dlgW - 4) THEN\n"
+        s = s + "                    m." + w.Name + "_Active = FALSE\n"
+        s = s + "                    " + w.Name + "_Close(" + qt + qt + ", " + qt + qt + ")\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "                IF ly" + w.Name + " >= " + strconv.Itoa(fileDlgListLy) + " AND ly" + w.Name + " < " + strconv.Itoa(fileDlgListLy) + " + " + strconv.Itoa(fileDlgRows) + " THEN\n"
+        s = s + "                    m." + w.Name + "_Area = 0\n"
+        s = s + "                    DIM fdCnt" + w.Name + " AS INTEGER\n"
+        s = s + "                    DIM fdCur" + w.Name + " AS INTEGER\n"
+        s = s + "                    fdCnt" + w.Name + ", fdCur" + w.Name + " = _fdRows(m." + w.Name + "_fp)\n"
+        s = s + "                    IF ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " < fdCnt" + w.Name + " THEN\n"
+        s = s + "                        IF ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " = fdCur" + w.Name + " THEN\n"
+        s = s + "                            m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, _fdKey(" + qt + "enter" + qt + "))\n"
+        s = s + "                            IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                                m." + w.Name + "_Active = FALSE\n"
+        s = s + "                                " + w.Name + "_Close(" + qt + "Open" + qt + ", fdP" + tag + w.Name + ")\n"
+        s = s + "                            END IF\n"
+        s = s + "                        ELSE\n"
+        s = s + "                            m." + w.Name + "_fp = _fdMove(m." + w.Name + "_fp, ly" + w.Name + " - " + strconv.Itoa(fileDlgListLy) + " - fdCur" + w.Name + ")\n"
+        s = s + "                        END IF\n"
+        s = s + "                    END IF\n"
+        s = s + "                    RETURN m, NIL\n"
+        s = s + "                END IF\n"
+        s = s + "\n"
+        s = s + "                IF ly" + w.Name + " = " + strconv.Itoa(btnLy) + " THEN\n"
+        s = s + "                    DIM bxD" + w.Name + " AS INTEGER = 3 + (_dlgW - 6 - 20)\n"
+        s = s + "                    IF lx" + w.Name + " >= bxD" + w.Name + " AND lx" + w.Name + " < bxD" + w.Name + " + 8 THEN\n"
+        s = s + "                        m." + w.Name + "_Area = 2\n"
+        s = s + "                        m." + w.Name + "_Idx = 0\n"
+        s = s + "                        m." + w.Name + "_fp, fdP" + tag + w.Name + " = _fdAccept(m." + w.Name + "_fp, _fdKey(" + qt + "enter" + qt + "))\n"
+        s = s + "                        IF fdP" + tag + w.Name + " <> " + qt + qt + " THEN\n"
+        s = s + "                            m." + w.Name + "_Active = FALSE\n"
+        s = s + "                            " + w.Name + "_Close(" + qt + "Open" + qt + ", fdP" + tag + w.Name + ")\n"
+        s = s + "                        ELSE\n"
+        s = s + "                            m." + w.Name + "_Area = 0\n"
+        s = s + "                        END IF\n"
+        s = s + "                        RETURN m, NIL\n"
+        s = s + "                    END IF\n"
+        s = s + "                    IF lx" + w.Name + " >= bxD" + w.Name + " + 10 AND lx" + w.Name + " < bxD" + w.Name + " + 20 THEN\n"
+        s = s + "                        m." + w.Name + "_Active = FALSE\n"
+        s = s + "                        " + w.Name + "_Close(" + qt + "Cancel" + qt + ", " + qt + qt + ")\n"
+        s = s + "                        RETURN m, NIL\n"
+        s = s + "                    END IF\n"
+        s = s + "                END IF\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
+        s = s + "        END IF\n"
+
+    END IF
+    _ = firstExt
+    _ = nameLy
+    RETURN s
+END FUNCTION
+
+' The wheel moves the list's highlight while a file dialog is up.
+FUNCTION fileDlgEmitWheelPriority(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "        IF m." + w.Name + "_Active THEN\n"
+    s = s + "            IF mw.Button = tea.MouseWheelUp THEN\n"
+    s = s + "                m." + w.Name + "_fp = _fdMove(m." + w.Name + "_fp, 0 - 1)\n"
+    s = s + "            ELSE\n"
+    s = s + "                m." + w.Name + "_fp = _fdMove(m." + w.Name + "_fp, 1)\n"
+    s = s + "            END IF\n"
+    s = s + "            RETURN m, NIL\n"
+    s = s + "        END IF\n"
+
+    _ = qt
+    RETURN s
+END FUNCTION
+
+' Per-dialog View builder for a file dialog.
+FUNCTION fileDlgEmitViewBuild(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    IF dialogIsSave(w) THEN
+        s = s + "    IF dlgStr = " + qt + qt + " AND m." + w.Name + "_Active THEN\n"
+        s = s + "        DIM actIdx" + w.Name + " AS INTEGER = 0 - 1\n"
+        s = s + "        IF m." + w.Name + "_Area = 2 THEN actIdx" + w.Name + " = m." + w.Name + "_Idx\n"
+        s = s + "\n"
+        s = s + "        DIM tiV" + w.Name + " AS textinput.Model = m." + w.Name + "_ti\n"
+        s = s + "        IF m." + w.Name + "_Area <> 1 THEN tiV" + w.Name + ".Blur()\n"
+        s = s + "        DIM nmR" + w.Name + " AS STRING = " + qt + "Name: " + qt + " + tiV" + w.Name + ".View()\n"
+        s = s + "        DIM hnt" + w.Name + " AS STRING = _fdHint(m." + w.Name + "_fp, TRUE)\n"
+        s = s + "        IF m." + w.Name + "_NewDir THEN\n"
+        s = s + "            nmR" + w.Name + " = " + qt + "New folder: " + qt + " + m." + w.Name + "_nf.View()\n"
+        s = s + "            hnt" + w.Name + " = " + qt + "Enter create · Esc back" + qt + "\n"
+        s = s + "        END IF\n"
+        s = s + "        dlgStr = fdRenderFile(" + qt + escapeForDBString(w.Text) + qt + ", m." + w.Name + "_fp.CurrentDirectory, _fdList(m." + w.Name + "_fp), " + strconv.Itoa(fileDlgRows) + ", nmR" + w.Name + ", " + qt + "Save" + qt + ", actIdx" + w.Name + ", _fdInfo(m." + w.Name + "_fp), hnt" + w.Name + ", m." + w.Name + "_Err)\n"
+        s = s + "    END IF\n"
+
+    ELSE
+        s = s + "    IF dlgStr = " + qt + qt + " AND m." + w.Name + "_Active THEN\n"
+        s = s + "        DIM actIdx" + w.Name + " AS INTEGER = 0 - 1\n"
+        s = s + "        IF m." + w.Name + "_Area = 2 THEN actIdx" + w.Name + " = m." + w.Name + "_Idx\n"
+        s = s + "\n"
+        s = s + "        dlgStr = fdRenderFile(" + qt + escapeForDBString(w.Text) + qt + ", m." + w.Name + "_fp.CurrentDirectory, _fdList(m." + w.Name + "_fp), " + strconv.Itoa(fileDlgRows) + ", " + qt + qt + ", " + qt + "Open" + qt + ", actIdx" + w.Name + ", _fdInfo(m." + w.Name + "_fp), _fdHint(m." + w.Name + "_fp, FALSE), " + qt + qt + ")\n"
+        s = s + "    END IF\n"
+
+    END IF
+    RETURN s
+END FUNCTION
+
+' The runtime shared by every file dialog of a form (emitted once).
+FUNCTION fileDlgEmitRuntime(qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' _fdKey — a key press for a file picker: " + qt + "enter" + qt + ", " + qt + "up" + qt + ", " + qt + "down" + qt + " or " + qt + "top" + qt + "\n"
+    s = s + "' (the picker's g: its first row).\n"
+    s = s + "FUNCTION _fdKey(name AS STRING) AS tea.KeyPressMsg\n"
+    s = s + "    DIM k AS tea.KeyPressMsg\n"
+    s = s + "    k.Code = tea.KeyEnter\n"
+    s = s + "    IF name = " + qt + "up" + qt + " THEN k.Code = tea.KeyUp\n"
+    s = s + "    IF name = " + qt + "down" + qt + " THEN k.Code = tea.KeyDown\n"
+    s = s + "    IF name = " + qt + "top" + qt + " THEN\n"
+    s = s + "        k.Code = 103\n"
+    s = s + "        k.Text = " + qt + "g" + qt + "\n"
+    s = s + "    END IF\n"
+    s = s + "    RETURN k\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdStep — hand one message to a file picker. When it answers with a command\n"
+    s = s + "' (it wants a directory read), that is run here and now and its result handed\n"
+    s = s + "' straight back, so the listing is current as soon as this returns.\n"
+    s = s + "FUNCTION _fdStep(fp AS filepicker.Model, msg AS tea.Msg) AS filepicker.Model\n"
+    s = s + "    DIM c AS tea.Cmd\n"
+    s = s + "    fp, c = fp.Update(msg)\n"
+    s = s + "    IF c <> NIL THEN\n"
+    s = s + "        DIM c2 AS tea.Cmd\n"
+    s = s + "        fp, c2 = fp.Update(c())\n"
+    s = s + "        _ = c2\n"
+    s = s + "    END IF\n"
+    s = s + "    ' A listing that came back shorter (hidden files turned off, a file gone)\n"
+    s = s + "    ' can leave the highlight past its end, where the picker cannot act on it:\n"
+    s = s + "    ' back to the first row.\n"
+    s = s + "    IF fp.HighlightedPath() = " + qt + qt + " THEN\n"
+    s = s + "        DIM c3 AS tea.Cmd\n"
+    s = s + "        fp, c3 = fp.Update(_fdKey(" + qt + "top" + qt + "))\n"
+    s = s + "        _ = c3\n"
+    s = s + "    END IF\n"
+    s = s + "    RETURN fp\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdAccept — hand a file picker the key `msg` and report the file it chose\n"
+    s = s + "' with it; " + qt + qt + " when it chose none (it opened a directory, the file is filtered\n"
+    s = s + "' out, the list is empty).\n"
+    s = s + "FUNCTION _fdAccept(fp AS filepicker.Model, msg AS tea.Msg) AS (filepicker.Model, STRING)\n"
+    s = s + "    fp = _fdStep(fp, msg)\n"
+    s = s + "    DIM ok AS BOOLEAN\n"
+    s = s + "    DIM p AS STRING\n"
+    s = s + "    ok, p = fp.DidSelectFile(msg)\n"
+    s = s + "    IF NOT ok THEN p = " + qt + qt + "\n"
+    s = s + "    RETURN fp, p\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdMove — move a file picker's highlight by delta rows (negative = up).\n"
+    s = s + "FUNCTION _fdMove(fp AS filepicker.Model, delta AS INTEGER) AS filepicker.Model\n"
+    s = s + "    DIM name AS STRING = " + qt + "down" + qt + "\n"
+    s = s + "    IF delta < 0 THEN\n"
+    s = s + "        name = " + qt + "up" + qt + "\n"
+    s = s + "        delta = 0 - delta\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 1 TO delta\n"
+    s = s + "        fp = _fdStep(fp, _fdKey(name))\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN fp\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdRows — what a file picker is showing: how many rows hold an entry, and\n"
+    s = s + "' which row is highlighted (-1 = none). Read off its View: the picker keeps\n"
+    s = s + "' its cursor to itself, but draws its Cursor mark on that row.\n"
+    s = s + "FUNCTION _fdRows(fp AS filepicker.Model) AS (INTEGER, INTEGER)\n"
+    s = s + "    DIM ls AS []STRING = strings.Split(fp.View(), " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM count AS INTEGER = 0\n"
+    s = s + "    DIM cur AS INTEGER = 0 - 1\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(ls) - 1\n"
+    s = s + "        DIM t AS STRING = ansi.Strip(ls[i])\n"
+    s = s + "        IF strings.TrimSpace(t) <> " + qt + qt + " THEN count = i + 1\n"
+    s = s + "        IF strings.HasPrefix(t, fp.Cursor) THEN cur = i\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN count, cur\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdTab — the next stop for Tab (dir 1) / Shift+Tab (dir -1) in a file\n"
+    s = s + "' dialog: the list (area 0), the name field (area 1, a Save dialog only), then\n"
+    s = s + "' the two buttons (area 2, idx 0 and 1).\n"
+    s = s + "FUNCTION _fdTab(area AS INTEGER, idx AS INTEGER, hasName AS BOOLEAN, dir AS INTEGER) AS (INTEGER, INTEGER)\n"
+    s = s + "    DIM pos AS INTEGER = area\n"
+    s = s + "    IF area = 2 THEN pos = 2 + idx\n"
+    s = s + "    pos = pos + dir\n"
+    s = s + "    IF pos = 1 AND NOT hasName THEN pos = pos + dir\n"
+    s = s + "    IF pos > 3 THEN pos = 0\n"
+    s = s + "    IF pos < 0 THEN pos = 3\n"
+    s = s + "    IF pos >= 2 THEN RETURN 2, pos - 2\n"
+    s = s + "    RETURN pos, 0\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdSaveName — the name typed into a Save dialog, trimmed; it gets the\n"
+    s = s + "' dialog's first allowed extension when it has none of its own.\n"
+    s = s + "FUNCTION _fdSaveName(name AS STRING, ext AS STRING) AS STRING\n"
+    s = s + "    name = strings.TrimSpace(name)\n"
+    s = s + "    IF name = " + qt + qt + " THEN RETURN " + qt + qt + "\n"
+    s = s + "    IF ext <> " + qt + qt + " AND filepath.Ext(name) = " + qt + qt + " THEN name = name + ext\n"
+    s = s + "    RETURN name\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdNew — the file picker of a dialog being shown: it lists `dir` (" + qt + qt + " = the\n"
+    s = s + "' current directory) `rows` entries at a time, names only, and offers the\n"
+    s = s + "' files whose names end in one of `exts` (none = every file); `hidden` = it\n"
+    s = s + "' lists the hidden files too.\n"
+    s = s + "FUNCTION _fdNew(dir AS STRING, exts AS []STRING, rows AS INTEGER, hidden AS BOOLEAN) AS filepicker.Model\n"
+    s = s + "    DIM fp AS filepicker.Model = filepicker.New()\n"
+    s = s + "    fp.AutoHeight = FALSE\n"
+    s = s + "    fp.SetHeight(rows)\n"
+    s = s + "    fp.ShowPermissions = FALSE\n"
+    s = s + "    fp.ShowSize = FALSE\n"
+    s = s + "    fp.ShowHidden = hidden\n"
+    s = s + "    fp.AllowedTypes = exts\n"
+    s = s + "    ' An absolute path, so that going up from it always leads somewhere.\n"
+    s = s + "    IF dir = " + qt + qt + " THEN dir = " + qt + "." + qt + "\n"
+    s = s + "    DIM full AS STRING\n"
+    s = s + "    DIM ferr AS ERROR\n"
+    s = s + "    full, ferr = filepath.Abs(dir)\n"
+    s = s + "    IF ferr = NIL THEN dir = full\n"
+    s = s + "    fp.CurrentDirectory = dir\n"
+    s = s + "    DIM c AS tea.Cmd = fp.Init()\n"
+    s = s + "    DIM c2 AS tea.Cmd\n"
+    s = s + "    fp, c2 = fp.Update(c())\n"
+    s = s + "    _ = c2\n"
+    s = s + "    RETURN fp\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdSeek — put a file picker's highlight on the entry `path`; on its first\n"
+    s = s + "' row when it lists no such entry.\n"
+    s = s + "FUNCTION _fdSeek(fp AS filepicker.Model, path AS STRING) AS filepicker.Model\n"
+    s = s + "    fp = _fdStep(fp, _fdKey(" + qt + "top" + qt + "))\n"
+    s = s + "    IF path = " + qt + qt + " THEN RETURN fp\n"
+    s = s + "    ' Down until it is reached, or the highlight stops moving (the last row).\n"
+    s = s + "    DIM prev AS STRING = " + qt + qt + "\n"
+    s = s + "    DO WHILE fp.HighlightedPath() <> path AND fp.HighlightedPath() <> prev\n"
+    s = s + "        prev = fp.HighlightedPath()\n"
+    s = s + "        fp = _fdStep(fp, _fdKey(" + qt + "down" + qt + "))\n"
+    s = s + "    LOOP\n"
+    s = s + "    IF fp.HighlightedPath() <> path THEN fp = _fdStep(fp, _fdKey(" + qt + "top" + qt + "))\n"
+    s = s + "    RETURN fp\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdReload — read a file picker's directory again, keeping the highlight on\n"
+    s = s + "' the entry it was on when that is still listed.\n"
+    s = s + "FUNCTION _fdReload(fp AS filepicker.Model) AS filepicker.Model\n"
+    s = s + "    DIM at AS STRING = fp.HighlightedPath()\n"
+    s = s + "    DIM c AS tea.Cmd = fp.Init()\n"
+    s = s + "    DIM c2 AS tea.Cmd\n"
+    s = s + "    fp, c2 = fp.Update(c())\n"
+    s = s + "    _ = c2\n"
+    s = s + "    RETURN _fdSeek(fp, at)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdHidden — turn a file picker's hidden files on / off (Alt+H).\n"
+    s = s + "FUNCTION _fdHidden(fp AS filepicker.Model) AS filepicker.Model\n"
+    s = s + "    fp.ShowHidden = NOT fp.ShowHidden\n"
+    s = s + "    RETURN _fdReload(fp)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdHint — the hint line of a file dialog: its keys beyond the obvious ones.\n"
+    s = s + "FUNCTION _fdHint(fp AS filepicker.Model, save AS BOOLEAN) AS STRING\n"
+    s = s + "    DIM h AS STRING = " + qt + "Alt+H hidden files: off" + qt + "\n"
+    s = s + "    IF fp.ShowHidden THEN h = " + qt + "Alt+H hidden files: on" + qt + "\n"
+    s = s + "    IF save THEN h = h + " + qt + " · Ctrl+N new folder" + qt + "\n"
+    s = s + "    RETURN h\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdStat — the size and date columns of one row of a file picker: `t` is the\n"
+    s = s + "' row's text as the picker draws it (its mark, a space, the name), `cur` says\n"
+    s = s + "' it is the highlighted row. Blank when the entry cannot be read.\n"
+    s = s + "FUNCTION _fdStat(fp AS filepicker.Model, t AS STRING, cur AS BOOLEAN) AS STRING\n"
+    s = s + "    DIM p AS STRING = filepath.Join(fp.CurrentDirectory, strings.Join(strings.Split(t, " + qt + qt + ")[2:], " + qt + qt + "))\n"
+    s = s + "    IF cur THEN p = fp.HighlightedPath()\n"
+    s = s + "    DIM st AS os.FileInfo\n"
+    s = s + "    DIM serr AS ERROR\n"
+    s = s + "    st, serr = os.Stat(p)\n"
+    s = s + "    ' The picker draws a link as " + qt + "name → target" + qt + ".\n"
+    s = s + "    IF serr <> NIL AND strings.Contains(p, " + qt + " → " + qt + ") THEN\n"
+    s = s + "        p = strings.SplitN(p, " + qt + " → " + qt + ", 2)[0]\n"
+    s = s + "        st, serr = os.Stat(p)\n"
+    s = s + "    END IF\n"
+    s = s + "    IF serr <> NIL THEN st, serr = os.Lstat(p)\n"
+    s = s + "    IF serr <> NIL THEN RETURN strings.Repeat(" + qt + " " + qt + ", " + strconv.Itoa(fileDlgInfoW) + ")\n"
+    s = s + "    DIM what AS STRING = " + qt + "folder" + qt + "\n"
+    s = s + "    IF NOT st.IsDir() THEN\n"
+    s = s + "        DIM n AS DOUBLE = Dbl(st.Size())\n"
+    s = s + "        what = fmt.Sprintf(" + qt + "%d B" + qt + ", st.Size())\n"
+    s = s + "        IF n >= 1024 THEN what = fmt.Sprintf(" + qt + "%.1f KB" + qt + ", n / 1024)\n"
+    s = s + "        IF n >= 1048576 THEN what = fmt.Sprintf(" + qt + "%.1f MB" + qt + ", n / 1048576)\n"
+    s = s + "        IF n >= 1073741824 THEN what = fmt.Sprintf(" + qt + "%.1f GB" + qt + ", n / 1073741824)\n"
+    s = s + "    END IF\n"
+    s = s + "    RETURN fmt.Sprintf(" + qt + "  %9s  %s" + qt + ", what, st.ModTime().Format(" + qt + "2006-01-02 15:04" + qt + "))\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdList — a file picker's rows, each with its entry's size and date in two\n"
+    s = s + "' columns on the right. The picker draws the rows (its mark and styles are\n"
+    s = s + "' kept); a name too long for its column is cut by characters and ends in " + qt + "…" + qt + ".\n"
+    s = s + "' The highlighted row is drawn on the selection colour from edge to edge.\n"
+    s = s + "FUNCTION _fdList(fp AS filepicker.Model) AS STRING\n"
+    s = s + "    DIM nameW AS INTEGER = " + strconv.Itoa(fileDlgInnerW - fileDlgInfoW) + "\n"
+    s = s + "    DIM dimCol AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(" + qt + "#8a8ca8" + qt + "))\n"
+    s = s + "    DIM ls AS []STRING = strings.Split(fp.View(), " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(ls) - 1\n"
+    s = s + "        DIM t AS STRING = ansi.Strip(ls[i])\n"
+    s = s + "        DIM chars AS []STRING = strings.Split(t, " + qt + qt + ")\n"
+    s = s + "        IF strings.TrimSpace(t) <> " + qt + qt + " AND LEN(chars) > 2 THEN\n"
+    s = s + "            DIM cur AS BOOLEAN = strings.HasPrefix(t, fp.Cursor)\n"
+    s = s + "            DIM nm AS STRING = ls[i]\n"
+    s = s + "            IF LEN(chars) > nameW THEN\n"
+    s = s + "                nm = ansi.Truncate(nm, lipgloss.Width(strings.Join(chars[:nameW - 1], " + qt + qt + ")), " + qt + qt + ") + " + qt + "…" + qt + "\n"
+    s = s + "            ELSE\n"
+    s = s + "                nm = nm + strings.Repeat(" + qt + " " + qt + ", nameW - LEN(chars))\n"
+    s = s + "            END IF\n"
+    s = s + "            IF cur THEN\n"
+    s = s + "                ls[i] = _dbtuiTintStr(nm + _fdStat(fp, t, cur), " + qt + "#e0def4" + qt + ", " + qt + "#2d4f67" + qt + ")\n"
+    s = s + "            ELSE\n"
+    s = s + "                ls[i] = nm + dimCol.Render(_fdStat(fp, t, cur))\n"
+    s = s + "            END IF\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN strings.Join(ls, " + qt + "\\n" + qt + ")\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdInfo — the row under the list: the highlighted entry's whole name when\n"
+    s = s + "' the list had to cut it (" + qt + qt + " otherwise). A name longer than the dialog keeps\n"
+    s = s + "' its end, where the extension is.\n"
+    s = s + "FUNCTION _fdInfo(fp AS filepicker.Model) AS STRING\n"
+    s = s + "    DIM chars AS []STRING = strings.Split(filepath.Base(fp.HighlightedPath()), " + qt + qt + ")\n"
+    s = s + "    IF fp.HighlightedPath() = " + qt + qt + " OR LEN(chars) + 2 <= " + strconv.Itoa(fileDlgInnerW - fileDlgInfoW) + " THEN RETURN " + qt + qt + "\n"
+    s = s + "    IF LEN(chars) > " + strconv.Itoa(fileDlgInnerW) + " THEN RETURN " + qt + "…" + qt + " + strings.Join(chars[LEN(chars) - " + strconv.Itoa(fileDlgInnerW) + " + 1:], " + qt + qt + ")\n"
+    s = s + "    RETURN strings.Join(chars, " + qt + qt + ")\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' fdRenderFile — the file dialog: the directory being listed, the picker's\n"
+    s = s + "' rows with their size and date columns (listing, from _fdList), the highlighted\n"
+    s = s + "' entry's whole name when its row cut it (info), the name field (nameRow;\n"
+    s = s + "' " + qt + qt + " = none, an Open dialog), the button row (okLabel + Cancel; activeIdx =\n"
+    s = s + "' the highlighted one, -1 = neither) and the hint line (hint, or errTxt when\n"
+    s = s + "' something went wrong). Same frame as fdRenderConfirm.\n"
+    s = s + "FUNCTION fdRenderFile(title AS STRING, dir AS STRING, listing AS STRING, rows AS INTEGER, nameRow AS STRING, okLabel AS STRING, activeIdx AS INTEGER, info AS STRING, hint AS STRING, errTxt AS STRING) AS STRING\n"
+    s = s + "    DIM innerW AS INTEGER = " + strconv.Itoa(fileDlgInnerW) + "\n"
+    s = s + "    DIM cBg     AS STRING = " + qt + "#1a1b2e" + qt + "\n"
+    s = s + "    DIM cFg     AS STRING = " + qt + "#e0def4" + qt + "\n"
+    s = s + "    DIM cAccent AS STRING = " + qt + "#7dcfff" + qt + "\n"
+    s = s + "    DIM cBorder AS STRING = " + qt + "#3b3d5e" + qt + "\n"
+    s = s + "    DIM cHl     AS STRING = " + qt + "#2d4f67" + qt + "\n"
+    s = s + "    DIM cClose  AS STRING = " + qt + "#f9e2af" + qt + "\n"
+    s = s + "    DIM cField  AS STRING = " + qt + "#11121f" + qt + "\n"
+    s = s + "    DIM cDim    AS STRING = " + qt + "#8a8ca8" + qt + "\n"
+    s = s + "    DIM cErr    AS STRING = " + qt + "#f38ba8" + qt + "\n"
+    s = s + "    DIM borderStyle AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cBorder)).Background(lipgloss.Color(cBg))\n"
+    s = s + "    DIM titleStyle  AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cAccent)).Background(lipgloss.Color(cBg)).Bold(TRUE).Italic(TRUE)\n"
+    s = s + "    DIM bodyStyle   AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cFg)).Background(lipgloss.Color(cBg)).Width(innerW)\n"
+    s = s + "    DIM dirStyle    AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cAccent)).Background(lipgloss.Color(cBg)).Width(innerW)\n"
+    s = s + "    DIM btnStyle    AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cFg)).Background(lipgloss.Color(cBg))\n"
+    s = s + "    DIM btnActive   AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cFg)).Background(lipgloss.Color(cHl)).Bold(TRUE)\n"
+    s = s + "    DIM bgFill      AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cBg))\n"
+    s = s + "    DIM closeStyle  AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cClose)).Background(lipgloss.Color(cBg)).Bold(TRUE)\n"
+    s = s + "    ' The directory row: the tail of the path when it is too long.\n"
+    s = s + "    DIM dirTxt AS STRING = dir\n"
+    s = s + "    IF LEN(dirTxt) > innerW THEN dirTxt = strings.ToValidUTF8(" + qt + "…" + qt + " + Mid(dirTxt, LEN(dirTxt) - innerW + 5, innerW - 4), " + qt + qt + ")\n"
+    s = s + "    DIM stack AS []STRING\n"
+    s = s + "    stack = APPEND(stack, dirStyle.Render(dirTxt))\n"
+    s = s + "    DIM spacer AS STRING = bodyStyle.Render(" + qt + " " + qt + ")\n"
+    s = s + "    stack = APPEND(stack, spacer)\n"
+    s = s + "    ' The picker's rows, each cut and padded to the dialog's width and put on\n"
+    s = s + "    ' the dialog's background (the picker styles only the names).\n"
+    s = s + "    DIM ls AS []STRING = strings.Split(listing, " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM li AS INTEGER\n"
+    s = s + "    FOR li = 0 TO rows - 1\n"
+    s = s + "        DIM ln AS STRING = " + qt + qt + "\n"
+    s = s + "        IF li < LEN(ls) THEN ln = ansi.Truncate(ls[li], innerW, " + qt + qt + ")\n"
+    s = s + "        IF lipgloss.Width(ln) < innerW THEN ln = ln + strings.Repeat(" + qt + " " + qt + ", innerW - lipgloss.Width(ln))\n"
+    s = s + "        stack = APPEND(stack, _dbtuiTintStr(ln, cFg, cBg))\n"
+    s = s + "    NEXT li\n"
+    s = s + "    DIM dimStyle AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cDim)).Background(lipgloss.Color(cBg)).Width(innerW)\n"
+    s = s + "    stack = APPEND(stack, dimStyle.Render(" + qt + "  " + qt + " + info))\n"
+    s = s + "    IF nameRow <> " + qt + qt + " THEN\n"
+    s = s + "        DIM nm AS STRING = ansi.Truncate(nameRow, innerW, " + qt + qt + ")\n"
+    s = s + "        IF lipgloss.Width(nm) < innerW THEN nm = nm + strings.Repeat(" + qt + " " + qt + ", innerW - lipgloss.Width(nm))\n"
+    s = s + "        stack = APPEND(stack, _dbtuiTintStr(nm, cFg, cField))\n"
+    s = s + "        stack = APPEND(stack, spacer)\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM buttons AS []STRING\n"
+    s = s + "    buttons = APPEND(buttons, okLabel)\n"
+    s = s + "    buttons = APPEND(buttons, " + qt + "Cancel" + qt + ")\n"
+    s = s + "    DIM totalW AS INTEGER = 0\n"
+    s = s + "    DIM bi AS INTEGER\n"
+    s = s + "    FOR bi = 0 TO LEN(buttons) - 1\n"
+    s = s + "        totalW = totalW + lipgloss.Width(" + qt + "[ " + qt + " + buttons[bi] + " + qt + " ]" + qt + ")\n"
+    s = s + "        IF bi < LEN(buttons) - 1 THEN totalW = totalW + 2\n"
+    s = s + "    NEXT bi\n"
+    s = s + "    DIM padBtn AS INTEGER = innerW - totalW\n"
+    s = s + "    IF padBtn < 0 THEN padBtn = 0\n"
+    s = s + "    DIM btnRow AS STRING = bgFill.Render(strings.Repeat(" + qt + " " + qt + ", padBtn))\n"
+    s = s + "    FOR bi = 0 TO LEN(buttons) - 1\n"
+    s = s + "        DIM lbl AS STRING = " + qt + "[ " + qt + " + buttons[bi] + " + qt + " ]" + qt + "\n"
+    s = s + "        IF bi = activeIdx THEN\n"
+    s = s + "            btnRow = btnRow + btnActive.Render(lbl)\n"
+    s = s + "        ELSE\n"
+    s = s + "            btnRow = btnRow + btnStyle.Render(lbl)\n"
+    s = s + "        END IF\n"
+    s = s + "        IF bi < LEN(buttons) - 1 THEN btnRow = btnRow + bgFill.Render(" + qt + "  " + qt + ")\n"
+    s = s + "    NEXT bi\n"
+    s = s + "    stack = APPEND(stack, btnRow)\n"
+    s = s + "    ' The hint line takes the row the frame's bottom padding had.\n"
+    s = s + "    IF errTxt <> " + qt + qt + " THEN\n"
+    s = s + "        IF LEN(errTxt) > innerW THEN errTxt = strings.ToValidUTF8(Mid(errTxt, 1, innerW - 1), " + qt + qt + ") + " + qt + "…" + qt + "\n"
+    s = s + "        stack = APPEND(stack, lipgloss.NewStyle().Foreground(lipgloss.Color(cErr)).Background(lipgloss.Color(cBg)).Bold(TRUE).Width(innerW).Render(errTxt))\n"
+    s = s + "    ELSE\n"
+    s = s + "        stack = APPEND(stack, dimStyle.Render(hint))\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM stacked AS STRING = strings.Join(stack, " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM frame AS lipgloss.Style = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderTop(FALSE).BorderForeground(lipgloss.Color(cBorder)).BorderBackground(lipgloss.Color(cBg)).Background(lipgloss.Color(cBg)).Padding(1, 2, 0, 2)\n"
+    s = s + "    DIM bodyStr AS STRING = frame.Render(stacked)\n"
+    s = s + "    DIM totalDW AS INTEGER = lipgloss.Width(bodyStr)\n"
+    s = s + "    DIM titleTxt AS STRING = " + qt + " " + qt + " + title + " + qt + " " + qt + "\n"
+    s = s + "    DIM titleLen AS INTEGER = lipgloss.Width(titleTxt)\n"
+    s = s + "    DIM dashLen AS INTEGER = totalDW - titleLen - 6\n"
+    s = s + "    IF dashLen < 0 THEN dashLen = 0\n"
+    s = s + "    DIM topBorder AS STRING = borderStyle.Render(" + qt + "╭─" + qt + ") + titleStyle.Render(titleTxt) + borderStyle.Render(strings.Repeat(" + qt + "─" + qt + ", dashLen) + " + qt + " " + qt + ") + closeStyle.Render(" + qt + "✕" + qt + ") + borderStyle.Render(" + qt + " ╮" + qt + ")\n"
+    s = s + "    RETURN topBorder + " + qt + "\\n" + qt + " + bodyStr\n"
+    s = s + "END FUNCTION\n"
+
+    RETURN s
+END FUNCTION
+
+' The runtime only a Save dialog needs: the new-folder prompt (emitted once).
+FUNCTION fileDlgEmitSaveRuntime(qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' _fdAsk — the field the name of a new folder is typed into (Ctrl+N).\n"
+    s = s + "FUNCTION _fdAsk(width AS INTEGER) AS textinput.Model\n"
+    s = s + "    DIM ti AS textinput.Model = textinput.New()\n"
+    s = s + "    ti.Prompt = " + qt + qt + "\n"
+    s = s + "    ti.SetWidth(width)\n"
+    s = s + "    DIM c AS tea.Cmd = ti.Focus()\n"
+    s = s + "    _ = c\n"
+    s = s + "    RETURN ti\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _fdMkdir — make the folder `name` in the directory a file picker is\n"
+    s = s + "' showing and go into it. The second result says what went wrong (" + qt + qt + " =\n"
+    s = s + "' nothing; otherwise the picker is as it was).\n"
+    s = s + "FUNCTION _fdMkdir(fp AS filepicker.Model, name AS STRING) AS (filepicker.Model, STRING)\n"
+    s = s + "    name = strings.TrimSpace(name)\n"
+    s = s + "    IF name = " + qt + qt + " THEN RETURN fp, " + qt + "Type a name for the folder" + qt + "\n"
+    s = s + "    ' One folder, here: not a path, not the directory itself or its parent.\n"
+    s = s + "    IF name = " + qt + "." + qt + " OR name = " + qt + ".." + qt + " OR strings.ContainsAny(name, " + qt + "/" + qt + " + Chr(92)) THEN RETURN fp, " + qt + "Not a folder name: " + qt + " + name\n"
+    s = s + "    DIM full AS STRING = filepath.Join(fp.CurrentDirectory, name)\n"
+    s = s + "    DIM merr AS ERROR = os.Mkdir(full, 493)\n"
+    s = s + "    IF merr <> NIL THEN\n"
+    s = s + "        IF os.IsExist(merr) THEN RETURN fp, " + qt + "Already exists: " + qt + " + name\n"
+    s = s + "        IF os.IsPermission(merr) THEN RETURN fp, " + qt + "Permission denied: " + qt + " + name\n"
+    s = s + "        ' The error reads " + qt + "mkdir <path>: <reason>" + qt + "; the reason is what fits the line.\n"
+    s = s + "        DIM why AS []STRING = strings.Split(merr.Error(), " + qt + ": " + qt + ")\n"
+    s = s + "        RETURN fp, " + qt + "Cannot create it: " + qt + " + why[LEN(why) - 1]\n"
+    s = s + "    END IF\n"
+    s = s + "    ' A hidden name would not be listed: show the hidden files with it.\n"
+    s = s + "    IF strings.HasPrefix(name, " + qt + "." + qt + ") THEN fp.ShowHidden = TRUE\n"
+    s = s + "    ' Go in the picker's own way — Enter on its row — so that going back up\n"
+    s = s + "    ' returns to that row.\n"
+    s = s + "    fp = _fdSeek(_fdReload(fp), full)\n"
+    s = s + "    IF fp.HighlightedPath() = full THEN RETURN _fdStep(fp, _fdKey(" + qt + "enter" + qt + ")), " + qt + qt + "\n"
+    s = s + "    fp.CurrentDirectory = full\n"
+    s = s + "    RETURN _fdReload(fp), " + qt + qt + "\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
     RETURN s
 END FUNCTION

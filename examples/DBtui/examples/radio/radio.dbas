@@ -6,6 +6,8 @@ IMPORT "os"
 IMPORT "strings"
 IMPORT "runtime"
 IMPORT "os/exec" AS exec
+IMPORT "os/signal" AS signal
+IMPORT "syscall"
 IMPORT "charm.land/lipgloss/v2" AS lipgloss
 IMPORT "charm.land/bubbles/v2/textinput" AS textinput
 IMPORT "charm.land/bubbles/v2/list" AS list
@@ -69,6 +71,29 @@ SUB _dbtuiWake()
         _currentProgram.Send(_wm)
     END IF
 END SUB
+' Set once Form_Close has run, so that it never runs twice.
+DIM _dbtuiClosed AS BOOLEAN
+' A termination signal, as the program's Update receives it: name is
+' "int" (SIGINT), "term" (SIGTERM; on Windows the console being closed, a
+' logoff or a shutdown) or "hup" (SIGHUP: the terminal went away).
+TYPE _dbtuiSignalMsg
+    DIM name AS STRING
+END TYPE
+' _dbtuiWatchSignals — wait for termination signals and hand each to the
+' program as a message, so that the hooks run on the UI thread like every
+' other handler. Runs as a goroutine for as long as the program does.
+SUB _dbtuiWatchSignals(prog AS POINTER TO tea.Program)
+    DIM ch AS CHAN OF os.Signal = MAKE_CHAN(os.Signal, 4)
+    signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+    DO
+        DIM got AS os.Signal = <-ch
+        DIM sm AS _dbtuiSignalMsg
+        sm.name = "term"
+        IF got = syscall.SIGINT THEN sm.name = "int"
+        IF got = syscall.SIGHUP THEN sm.name = "hup"
+        prog.Send(sm)
+    LOOP
+END SUB
 FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     _currentModel = @m
     DIM _wkMsg AS _dbtuiWakeMsg
@@ -79,6 +104,15 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         Form_Wake()
         RETURN m, NIL
     END IF
+    DIM _sgMsg AS _dbtuiSignalMsg
+    DIM _sgOk AS BOOLEAN
+    _sgMsg, _sgOk = msg.(_dbtuiSignalMsg)
+    IF _sgOk THEN
+        _ = _sgMsg
+        _dbtuiClosed = TRUE
+        Form_Close()
+        RETURN m, tea.Quit
+    END IF
     DIM sz AS tea.WindowSizeMsg
     DIM szOk AS BOOLEAN
     sz, szOk = msg.(tea.WindowSizeMsg)
@@ -86,12 +120,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         m.Width = sz.Width
         m.Height = sz.Height
         _formSize(@m)
-        DIM _lstStationsLH AS INTEGER = 15 + (m._formH - 24)
-        IF _lstStationsLH < 1 THEN _lstStationsLH = 1
-        m.lstStations_lb.SetHeight(_lstStationsLH)
-        DIM _lstStationsLW AS INTEGER = 82 + (m._formW - 87)
-        IF _lstStationsLW < 1 THEN _lstStationsLW = 1
-        m.lstStations_lb.SetWidth(_lstStationsLW)
+        _dbtuiStretch(@m)
         Terminal_Resize(m.Width, m.Height)
         RETURN m, NIL
     END IF
@@ -105,44 +134,47 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             IF mc.X >= gstart AND ggi = 0 THEN
                 m._minimized = NOT m._minimized
                 _formSize(@m)
+                _dbtuiStretch(@m)
                 RETURN m, NIL
             END IF
             IF mc.X >= gstart AND ggi = 1 THEN
                 m._maximized = NOT m._maximized
                 m._minimized = FALSE
                 _formSize(@m)
+                _dbtuiStretch(@m)
                 RETURN m, NIL
             END IF
             IF mc.X >= gstart AND ggi = 2 THEN
+                _dbtuiClosed = TRUE
                 Form_Close()
                 RETURN m, tea.Quit
             END IF
         END IF
-        IF mc.X >= 1 AND mc.X < 1 + 76 AND mc.Y >= 22 AND mc.Y < 22 + 1 THEN
+        IF mc.X >= 1 AND mc.X < 1 + 76 AND mc.Y >= (22 + (m._formH - 24)) AND mc.Y < (22 + (m._formH - 24)) + 1 THEN
             m.Focus = 9
             syncFocusComp(@m)
             _ = mc
             RETURN m, NIL
         END IF
-        IF mc.X >= 21 AND mc.X < 21 + 64 AND mc.Y >= 21 AND mc.Y < 21 + 1 THEN
+        IF mc.X >= 21 AND mc.X < 21 + 64 AND mc.Y >= (21 + (m._formH - 24)) AND mc.Y < (21 + (m._formH - 24)) + 1 THEN
             m.Focus = 8
             syncFocusComp(@m)
             _ = mc
             RETURN m, NIL
         END IF
-        IF mc.X >= 11 AND mc.X < 11 + 8 AND mc.Y >= 21 AND mc.Y < 21 + 1 THEN
+        IF mc.X >= 11 AND mc.X < 11 + 8 AND mc.Y >= (21 + (m._formH - 24)) AND mc.Y < (21 + (m._formH - 24)) + 1 THEN
             m.Focus = 7
             syncFocusComp(@m)
             dispatchClick("btnStop")
             RETURN m, NIL
         END IF
-        IF mc.X >= 2 AND mc.X < 2 + 8 AND mc.Y >= 21 AND mc.Y < 21 + 1 THEN
+        IF mc.X >= 2 AND mc.X < 2 + 8 AND mc.Y >= (21 + (m._formH - 24)) AND mc.Y < (21 + (m._formH - 24)) + 1 THEN
             m.Focus = 6
             syncFocusComp(@m)
             dispatchClick("btnPlay")
             RETURN m, NIL
         END IF
-        IF mc.X >= 2 AND mc.X < 2 + 84 AND mc.Y >= 3 AND mc.Y < 3 + 17 THEN
+        IF mc.X >= 2 AND mc.X < 2 + (84 + (m._formW - 87)) AND mc.Y >= 3 AND mc.Y < 3 + (17 + (m._formH - 24)) THEN
             m.Focus = 5
             syncFocusComp(@m)
             DIM lcRel5 AS INTEGER = mc.Y - 4
@@ -202,6 +234,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.X >= 9 AND mc.X < 9 + 34 AND mc.Y >= 1 AND mc.Y < 1 + 1 THEN
             m.Focus = 1
             syncFocusComp(@m)
+            m.txtSearch_ti = _tiClickAt(m.txtSearch_ti, mc.X - 9)
             _ = mc
             RETURN m, NIL
         END IF
@@ -217,11 +250,11 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     mm, mmOk = msg.(tea.MouseMotionMsg)
     IF mmOk THEN
         DIM mmHit AS INTEGER = 0 - 1
-        IF mmHit < 0 AND mm.X >= 1 AND mm.X < 1 + 76 AND mm.Y >= 22 AND mm.Y < 22 + 1 THEN mmHit = 9
-        IF mmHit < 0 AND mm.X >= 21 AND mm.X < 21 + 64 AND mm.Y >= 21 AND mm.Y < 21 + 1 THEN mmHit = 8
-        IF mmHit < 0 AND mm.X >= 11 AND mm.X < 11 + 8 AND mm.Y >= 21 AND mm.Y < 21 + 1 THEN mmHit = 7
-        IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + 8 AND mm.Y >= 21 AND mm.Y < 21 + 1 THEN mmHit = 6
-        IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + 84 AND mm.Y >= 3 AND mm.Y < 3 + 17 THEN mmHit = 5
+        IF mmHit < 0 AND mm.X >= 1 AND mm.X < 1 + 76 AND mm.Y >= (22 + (m._formH - 24)) AND mm.Y < (22 + (m._formH - 24)) + 1 THEN mmHit = 9
+        IF mmHit < 0 AND mm.X >= 21 AND mm.X < 21 + 64 AND mm.Y >= (21 + (m._formH - 24)) AND mm.Y < (21 + (m._formH - 24)) + 1 THEN mmHit = 8
+        IF mmHit < 0 AND mm.X >= 11 AND mm.X < 11 + 8 AND mm.Y >= (21 + (m._formH - 24)) AND mm.Y < (21 + (m._formH - 24)) + 1 THEN mmHit = 7
+        IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + 8 AND mm.Y >= (21 + (m._formH - 24)) AND mm.Y < (21 + (m._formH - 24)) + 1 THEN mmHit = 6
+        IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + (84 + (m._formW - 87)) AND mm.Y >= 3 AND mm.Y < 3 + (17 + (m._formH - 24)) THEN mmHit = 5
         IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + 72 AND mm.Y >= 2 AND mm.Y < 2 + 1 THEN mmHit = 4
         IF mmHit < 0 AND mm.X >= 57 AND mm.X < 57 + 11 AND mm.Y >= 1 AND mm.Y < 1 + 1 THEN mmHit = 3
         IF mmHit < 0 AND mm.X >= 45 AND mm.X < 45 + 10 AND mm.Y >= 1 AND mm.Y < 1 + 1 THEN mmHit = 2
@@ -247,7 +280,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM mwOk AS BOOLEAN
     mw, mwOk = msg.(tea.MouseWheelMsg)
     IF mwOk THEN
-        IF mw.X >= 2 AND mw.X < 2 + 84 AND mw.Y >= 3 AND mw.Y < 3 + 17 THEN
+        IF mw.X >= 2 AND mw.X < 2 + (84 + (m._formW - 87)) AND mw.Y >= 3 AND mw.Y < 3 + (17 + (m._formH - 24)) THEN
             DIM wwPrev5 AS INTEGER = m.lstStations_lb.Index()
             IF mw.Button = tea.MouseWheelUp THEN
                 m.lstStations_lb.CursorUp()
@@ -266,6 +299,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     IF kOk THEN
         DIM key AS STRING = k.String()
         IF key = "ctrl+c" OR key = "esc" THEN
+            _dbtuiClosed = TRUE
             Form_Close()
             RETURN m, tea.Quit
         END IF
@@ -381,41 +415,11 @@ FUNCTION _frame(inner AS []STRING, innerW AS INTEGER, gh AS STRING, gv AS STRING
     RETURN out
 END FUNCTION
 
-FUNCTION _vgutter(row AS INTEGER, vis AS INTEGER, top AS INTEGER, total AS INTEGER) AS STRING
-    IF row = 0 THEN RETURN "▲"
-    IF row = vis - 1 THEN RETURN "▼"
-    DIM track AS INTEGER = vis - 2
-    IF track < 1 OR total <= vis THEN RETURN "░"
-    DIM maxTop AS INTEGER = total - vis
-    IF maxTop < 1 THEN maxTop = 1
-    DIM thumb AS INTEGER = (top * (track - 1)) / maxTop
-    IF thumb < 0 THEN thumb = 0
-    IF thumb > track - 1 THEN thumb = track - 1
-    IF (row - 1) = thumb THEN RETURN "█"
-    RETURN "░"
-END FUNCTION
-
-FUNCTION _hbar(width AS INTEGER, thumb AS INTEGER) AS STRING
-    IF width < 3 THEN RETURN strings.Repeat("─", width)
-    DIM track AS INTEGER = width - 2
-    DIM out AS STRING = "◀"
-    DIM i AS INTEGER
-    FOR i = 0 TO track - 1
-        IF i = thumb THEN
-            out = out + "█"
-        ELSE
-            out = out + "░"
-        END IF
-    NEXT i
-    out = out + "▶"
-    RETURN out
-END FUNCTION
-
 SUB _formSize(m AS POINTER TO Model)
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     IF m._maximized THEN
         m._formW = w
         m._formH = h
@@ -427,6 +431,8 @@ SUB _formSize(m AS POINTER TO Model)
     IF m._formW > w THEN m._formW = w
     IF m._formH < 2 THEN m._formH = 2
     IF m._formH > h THEN m._formH = h
+    IF m._formW < 7 THEN m._formW = 7
+    IF m._formH < 10 THEN m._formH = 10
     IF m._minimized THEN m._formH = 1
 END SUB
 
@@ -451,8 +457,8 @@ END FUNCTION
 FUNCTION (m AS Model) View() AS tea.View
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     DIM fullView AS STRING = _blankCanvas(w, h)
     DIM body0 AS STRING
     body0 = "Name:"
@@ -530,21 +536,87 @@ FUNCTION (m AS Model) View() AS tea.View
     RETURN vw
 END FUNCTION
 
+' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only
+' on Windows, outside a Terminal session (WT_SESSION), not already
+' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our
+' own path found. Pure: everything it looks at is passed in.
+FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN
+    RETURN goos = "windows" AND wtSession = "" AND guard = "" AND wt <> "" AND exe <> ""
+END FUNCTION
+
+' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,
+' this program (exe) and its own arguments (args is os.Args: args[0] is
+' skipped). A ";" would end the command for wt, so it is escaped. Pure.
+FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING
+    DIM full AS []STRING
+    full = APPEND(full, wt)
+    full = APPEND(full, "--size")
+    full = APPEND(full, size)
+    full = APPEND(full, "--title")
+    full = APPEND(full, title)
+    full = APPEND(full, "-d")
+    full = APPEND(full, cwd)
+    full = APPEND(full, exe)
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(args) - 1
+        full = APPEND(full, args[i])
+    NEXT i
+    FOR i = 1 TO LEN(full) - 1
+        full[i] = strings.ReplaceAll(full[i], ";", Chr(92) + ";")
+    NEXT i
+    RETURN full
+END FUNCTION
+
 ' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside
 ' Windows Terminal (wt.exe) at the form size, then exit. No-op when
 ' already inside Terminal, when wt.exe is missing, or off Windows.
+' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the
+' command line (one quoted argument per line) and exits instead; then
+' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the
+' path of wt.exe (set but empty: not found).
 SUB _dbtuiRelaunchInTerminal()
-    IF runtime.GOOS <> "windows" THEN RETURN
-    IF os.Getenv("WT_SESSION") <> "" THEN RETURN
-    IF os.Getenv("DBTUI_IN_TERMINAL") <> "" THEN RETURN
-    DIM _wt AS STRING
+    DIM _dry AS BOOLEAN = (os.Getenv("DBTUI_RELAUNCH_DRYRUN") = "1")
+    DIM _goos AS STRING = runtime.GOOS
+    IF _dry AND os.Getenv("DBTUI_RELAUNCH_GOOS") <> "" THEN _goos = os.Getenv("DBTUI_RELAUNCH_GOOS")
+    DIM _ws AS STRING = os.Getenv("WT_SESSION")
+    DIM _guard AS STRING = os.Getenv("DBTUI_IN_TERMINAL")
+    DIM _wt AS STRING = "?"
+    DIM _self AS STRING = "?"
     DIM _e AS ERROR
-    _wt, _e = exec.LookPath("wt.exe")
-    IF _e <> NIL THEN RETURN
-    DIM _self AS STRING
-    _self, _e = os.Executable()
-    IF _e <> NIL THEN RETURN
-    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt, "--size", "87,24", "--title", "DBtui Radio", _self)
+    ' Look wt.exe and ourselves up only if the answer can still be yes.
+    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        _wt, _e = exec.LookPath("wt.exe")
+        IF _e <> NIL THEN _wt = ""
+        _self, _e = os.Executable()
+        IF _e <> NIL THEN _self = ""
+        IF _dry THEN
+            DIM _ov AS STRING
+            DIM _has AS BOOLEAN
+            _ov, _has = os.LookupEnv("DBTUI_RELAUNCH_WT")
+            IF _has THEN _wt = _ov
+        END IF
+    END IF
+    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        IF _dry THEN
+            PRINT "relaunch: no"
+            os.Exit(0)
+        END IF
+        RETURN
+    END IF
+    DIM _cwd AS STRING
+    _cwd, _e = os.Getwd()
+    IF _e <> NIL THEN _cwd = "."
+    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, "87,24", "DBtui Radio", _cwd, _self, os.Args)
+    IF _dry THEN
+        PRINT "relaunch: yes"
+        DIM _ai AS INTEGER
+        FOR _ai = 0 TO LEN(_full) - 1
+            PRINT fmt.Sprintf("%q", _full[_ai])
+        NEXT _ai
+        os.Exit(0)
+    END IF
+    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)
+    _c.Args = _full
     _c.Env = APPEND(os.Environ(), "DBTUI_IN_TERMINAL=1")
     _e = _c.Start()
     IF _e <> NIL THEN RETURN
@@ -589,12 +661,16 @@ SUB Main()
     syncFocusComp(@m)
     _formSize(@m)
     Form_Load()
-    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m)
+    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m, tea.WithoutSignalHandler())
     _currentProgram = prog
+    SPAWN _dbtuiWatchSignals(prog)
     DIM final AS tea.Model
     DIM rerr AS ERROR
     final, rerr = prog.Run()
-    IF rerr <> NIL THEN os.Exit(1)
+    IF rerr <> NIL THEN
+        IF NOT _dbtuiClosed THEN Form_Close()
+        os.Exit(1)
+    END IF
     _ = final
 END SUB
 
@@ -630,6 +706,19 @@ SUB dispatchChange(id AS STRING)
     IF id = "tabsView" THEN tabsView_Change()
     IF id = "lstStations" THEN lstStations_Change()
 END SUB
+
+' _rtMin1 — a size that is never less than one cell.
+FUNCTION _rtMin1(n AS INTEGER) AS INTEGER
+    IF n < 1 THEN RETURN 1
+    RETURN n
+END FUNCTION
+
+' _dbtuiStretch — give every stretched widget its size for the form as it
+' is now (the terminal was resized, the form maximised or restored).
+SUB _dbtuiStretch(m AS POINTER TO Model)
+    m.lstStations_lb.SetHeight(_rtMin1(15 + (m._formH - 24)))
+    m.lstStations_lb.SetWidth(_rtMin1(82 + (m._formW - 87)))
+END SUB
 ' lstStations_SetItems — replace the live list contents from a []STRING.
 SUB lstStations_SetItems(_items AS []STRING)
     IF _currentModel = NIL THEN RETURN
@@ -657,6 +746,35 @@ FUNCTION lstStations_SelectedText() AS STRING
     _lit, _ok = _si.(_LItem)
     IF NOT _ok THEN RETURN ""
     RETURN _lit.cap
+END FUNCTION
+
+' _tiCurX — on-screen column of a focused TextInput's cursor, relative to
+' the start of its text (-1 when the field is not focused).
+FUNCTION _tiCurX(ti AS textinput.Model) AS INTEGER
+    ti.SetVirtualCursor(FALSE)
+    DIM c AS POINTER TO tea.Cursor = ti.Cursor()
+    IF c = NIL THEN RETURN 0 - 1
+    RETURN c.X - lipgloss.Width(ti.Prompt)
+END FUNCTION
+' _tiClickAt — move a focused TextInput's cursor to the clicked column
+' (col is relative to the field's left edge; past the text = its end).
+FUNCTION _tiClickAt(ti AS textinput.Model, col AS INTEGER) AS textinput.Model
+    DIM cx AS INTEGER = _tiCurX(ti)
+    IF cx < 0 THEN RETURN ti
+    IF col < 0 THEN col = 0
+    DO WHILE cx > col AND ti.Position() > 0
+        ti.SetCursor(ti.Position() - 1)
+        cx = _tiCurX(ti)
+    LOOP
+    DO WHILE cx < col
+        DIM nxt AS textinput.Model = ti
+        nxt.SetCursor(ti.Position() + 1)
+        DIM nx AS INTEGER = _tiCurX(nxt)
+        IF nx <= cx OR nx > col THEN EXIT DO
+        ti = nxt
+        cx = nx
+    LOOP
+    RETURN ti
 END FUNCTION
 
 ' txtSearch_Text — the field's current text (empty before the UI is live).

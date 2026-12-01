@@ -1,0 +1,1089 @@
+' =========================================================================
+' dynamic.dbas — codegen for widgets a program creates while it runs.
+'
+' A designed widget is plain generated code: a Model field, a hit box in
+' Update, a layer in View. A run-time one cannot be, so the program gets a
+' small interpreter beside that code instead — a slice of widget records
+' (_dynW) plus the functions that draw, hit-test and feed keys to whatever
+' is in it:
+'
+'   AddButton / AddLabel / AddTextInput / AddCheckbox / AddListBox
+'   RemoveWidget(name), Widget_<Helper>(name, ...)
+'   Widget_SetParent(name, parent, page), Widget_SetAnchors(name, edges)
+'   SUB Form_DynamicEvent(name, ev)   every event of every such widget
+'
+' The records sit after the designed widgets in the focus order (index
+' n + i), so Tab, _dbtuiSetFocus and the hover highlight treat both alike.
+' Buttons, Labels and Checkboxes are lipgloss text like their designed
+' twins; a TextInput is a bubbles textinput and a ListBox a bubbles list.
+'
+' A record may name a designed Panel or TabStrip as its Parent and carry
+' anchors. Where it then is depends on the form as it stands — the
+' container's box, scroll and page, the form's size — so it is worked out
+' whenever it is needed (_dynLayout) from the one function that knows the
+' designed containers (_dynContainer, generated from liveBox like every
+' other hit box). The numbers a record keeps are design cells, exactly what
+' a designed widget's X, Y, W, H are, so both are laid out by one rule.
+'
+' All of it is emitted ONLY when the user section calls one of the Add...
+' functions (dynUsed), so a form that never does generates exactly the code
+' it always did. The few places form.dbas / live.dbas call into are the
+' dynEmit...Hook functions below.
+' =========================================================================
+
+' dynAdders — the functions whose use switches the machinery on.
+FUNCTION dynAdders() AS []STRING
+    RETURN strings.Split("AddButton,AddLabel,AddTextInput,AddCheckbox,AddListBox", ",")
+END FUNCTION
+
+' dynUsed — does the form being generated (liveUser, set by
+' generateFormPrelude) create widgets at run time? In a project with several
+' forms the functions carry the form's prefix (genNS), and another form's
+' code may call them too. A program that declares a function of one of these
+' names itself keeps its own: nothing is generated.
+FUNCTION dynUsed() AS BOOLEAN
+    DIM names AS []STRING = dynAdders()
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(names) - 1
+        IF declDefined(liveUser, names[i]) THEN RETURN FALSE
+    NEXT i
+    FOR i = 0 TO LEN(names) - 1
+        IF callUsed(liveUser, names[i]) THEN RETURN TRUE
+        IF genNS <> "" THEN
+            IF callUsed(liveUser, genNS + names[i]) OR callUsed(liveOthers, genNS + names[i]) THEN RETURN TRUE
+        END IF
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' dynHasContainers — does the form create widgets at run time and have a
+' Panel or TabStrip they could be put in?
+FUNCTION dynHasContainers(f AS DesignForm) AS BOOLEAN
+    IF NOT dynUsed() THEN RETURN FALSE
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF liveContainerKind(f.Widgets[i].Kind) AND widgetLive(f, i) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' --- Hooks: the lines generateFormPrelude / liveEmitRuntime splice in -----
+' Each returns "" for a form that creates no widgets at run time.
+
+' dynEmitClickHook — Update, left click: run-time widgets are on top, so
+' they are tried before the designed ones.
+FUNCTION dynEmitClickHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "        IF _dynClick(@m, mc.X, mc.Y) THEN RETURN m, NIL\n"
+END FUNCTION
+
+' dynEmitHoverHook — Update, mouse motion: right after mmHit is declared.
+FUNCTION dynEmitHoverHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "        mmHit = _dynHover(mm.X, mm.Y)\n"
+END FUNCTION
+
+' dynEmitWheelHook — Update, mouse wheel.
+FUNCTION dynEmitWheelHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "        IF _dynWheel(mw.X, mw.Y, mw.Button = tea.MouseWheelUp) THEN RETURN m, NIL\n"
+END FUNCTION
+
+' dynEmitKeyHook — Update, a key: after Form_Key / KeyDown, before the
+' form's own keys.
+FUNCTION dynEmitKeyHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    DIM s AS STRING = ""
+    s = s + "        DIM _dynKH AS BOOLEAN\n"
+    s = s + "        DIM _dynKC AS tea.Cmd\n"
+    s = s + "        _dynKH, _dynKC = _dynKey(@m, k)\n"
+    s = s + "        IF _dynKH THEN RETURN m, _dynKC\n"
+    RETURN s
+END FUNCTION
+
+' dynEmitViewHook — View: over the designed widgets, under open menus,
+' popups and dialogs.
+FUNCTION dynEmitViewHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "    fullView = _dynRender(@m, fullView)\n"
+END FUNCTION
+
+' dynEmitInitHook — where the Model is built: a form (re)opened starts
+' with its designed widgets only.
+FUNCTION dynEmitInitHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "    _dynReset()\n"
+END FUNCTION
+
+' dynFocusCount — how many focus indexes there are: n designed widgets,
+' plus the run-time ones when the form has any.
+FUNCTION dynFocusCount(nStr AS STRING) AS STRING
+    IF NOT dynUsed() THEN RETURN nStr
+    RETURN "(" + nStr + " + LEN(_dynW))"
+END FUNCTION
+
+' dynEmitCanFocusHook — _dbtuiCanFocus: an index past the designed widgets
+' is a run-time one.
+FUNCTION dynEmitCanFocusHook(nStr AS STRING) AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "    IF i >= " + nStr + " THEN RETURN _dynCanFocus(i - " + nStr + ")\n"
+END FUNCTION
+
+' dynEmitSetFocusHook — _dbtuiSetFocus, once the focus has moved.
+FUNCTION dynEmitSetFocusHook() AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    RETURN "    _dynFocusMoved(old, idx)\n"
+END FUNCTION
+
+' --- The runtime -------------------------------------------------------------
+
+' dynEmitRuntime — everything above the hooks: the record type, the Add... /
+' RemoveWidget / Widget_... API and the _dyn* functions the hooks call. `f`
+' is the form (its widget count is where the run-time focus indexes start).
+FUNCTION dynEmitRuntime(f AS DesignForm, qt AS STRING) AS STRING
+    IF NOT dynUsed() THEN RETURN ""
+    DIM n AS INTEGER = LEN(f.Widgets)
+    DIM nStr AS STRING = strconv.Itoa(n)
+    ' The program's handler is optional, like the other form-level hooks.
+    DIM hasEvt AS BOOLEAN = subDefined(liveUser, "Form_DynamicEvent")
+    DIM s AS STRING = ""
+    s = s + "\n"
+    s = s + "' --- Widgets created at run time ---------------------------------------\n"
+    s = s + "' AddButton / AddLabel / AddTextInput / AddCheckbox / AddListBox put a new\n"
+    s = s + "' widget on the form while the program runs; RemoveWidget takes one away.\n"
+    s = s + "' They live in _dynW, after the designed widgets: in the Tab order, on top\n"
+    s = s + "' when drawn and hit first by the mouse. The focus index of the i-th one is\n"
+    s = s + "' " + nStr + " + i. Their events all arrive in Form_DynamicEvent(name, ev).\n"
+    s = s + "IMPORT " + qt + "charm.land/bubbles/v2/textinput" + qt + " AS textinput\n"
+    s = s + "IMPORT " + qt + "charm.land/bubbles/v2/list" + qt + " AS list\n"
+    s = s + "IMPORT " + qt + "github.com/charmbracelet/x/ansi" + qt + " AS ansi\n"
+    s = s + "IMPORT " + qt + "time" + qt + "\n"
+    s = s + "\n"
+    s = s + "TYPE _dynItem\n"
+    s = s + "    DIM cap AS STRING\n"
+    s = s + "END TYPE\n"
+    s = s + "FUNCTION (i AS _dynItem) Title() AS STRING\n"
+    s = s + "    RETURN i.cap\n"
+    s = s + "END FUNCTION\n"
+    s = s + "FUNCTION (i AS _dynItem) Description() AS STRING\n"
+    s = s + "    RETURN " + qt + qt + "\n"
+    s = s + "END FUNCTION\n"
+    s = s + "FUNCTION (i AS _dynItem) FilterValue() AS STRING\n"
+    s = s + "    RETURN i.cap\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' One widget created at run time. Cap is its caption (Button, Label,\n"
+    s = s + "' Checkbox), Chk a Checkbox's state; a TextInput keeps its text in a bubbles\n"
+    s = s + "' textinput (ti) and a ListBox its rows in a bubbles list (lb).\n"
+    s = s + "TYPE _dynWidget\n"
+    s = s + "    DIM Name AS STRING\n"
+    s = s + "    DIM Kind AS STRING\n"
+    s = s + "    DIM X AS INTEGER\n"
+    s = s + "    DIM Y AS INTEGER\n"
+    s = s + "    DIM W AS INTEGER\n"
+    s = s + "    DIM H AS INTEGER\n"
+    s = s + "    DIM Cap AS STRING\n"
+    s = s + "    DIM Chk AS BOOLEAN\n"
+    s = s + "    DIM Hidden AS BOOLEAN\n"
+    s = s + "    DIM Disabled AS BOOLEAN\n"
+    s = s + "    DIM ti AS textinput.Model\n"
+    s = s + "    DIM lb AS list.Model\n"
+    s = s + "    ' The Panel / TabStrip it is in (" + qt + qt + ": the form itself), the tab whose page\n"
+    s = s + "    ' it is on, and the edges of that container it is anchored to.\n"
+    s = s + "    DIM Parent AS STRING\n"
+    s = s + "    DIM Page AS INTEGER\n"
+    s = s + "    DIM Anchors AS STRING\n"
+    s = s + "    ' Where it is on the screen now (_dynLayout): its box, the part of the\n"
+    s = s + "    ' screen it may show on (its containers' interiors: columns CX..CR-1, rows\n"
+    s = s + "    ' CY..CB-1), its row in its container's content, and whether a container\n"
+    s = s + "    ' hides it (Gone) or disables it (Faint).\n"
+    s = s + "    DIM LX AS INTEGER\n"
+    s = s + "    DIM LY AS INTEGER\n"
+    s = s + "    DIM LW AS INTEGER\n"
+    s = s + "    DIM LH AS INTEGER\n"
+    s = s + "    DIM CX AS INTEGER\n"
+    s = s + "    DIM CY AS INTEGER\n"
+    s = s + "    DIM CR AS INTEGER\n"
+    s = s + "    DIM CB AS INTEGER\n"
+    s = s + "    DIM Row AS INTEGER\n"
+    s = s + "    DIM Gone AS BOOLEAN\n"
+    s = s + "    DIM Faint AS BOOLEAN\n"
+    s = s + "END TYPE\n"
+    s = s + "' A container as a widget inside it sees it: how far its content has moved\n"
+    s = s + "' from where it was designed (dx, dy: the container's own move, less its\n"
+    s = s + "' scroll), how much it has grown (gw, gh), its interior on the screen (cx..cr-1,\n"
+    s = s + "' cy..cb-1, inside every container around it), the form row its content\n"
+    s = s + "' starts on as designed (oy), and whether it is hidden or disabled.\n"
+    s = s + "TYPE _dynBox\n"
+    s = s + "    DIM ok AS BOOLEAN\n"
+    s = s + "    DIM dx AS INTEGER\n"
+    s = s + "    DIM dy AS INTEGER\n"
+    s = s + "    DIM gw AS INTEGER\n"
+    s = s + "    DIM gh AS INTEGER\n"
+    s = s + "    DIM cx AS INTEGER\n"
+    s = s + "    DIM cy AS INTEGER\n"
+    s = s + "    DIM cr AS INTEGER\n"
+    s = s + "    DIM cb AS INTEGER\n"
+    s = s + "    DIM oy AS INTEGER\n"
+    s = s + "    DIM gone AS BOOLEAN\n"
+    s = s + "    DIM dis AS BOOLEAN\n"
+    s = s + "END TYPE\n"
+    s = s + "DIM _dynW AS []_dynWidget\n"
+    s = s + "' The last ListBox row clicked, to time a double-click.\n"
+    s = s + "DIM _dynClkName AS STRING\n"
+    s = s + "DIM _dynClkRow AS INTEGER\n"
+    s = s + "DIM _dynClkMs AS LONG\n"
+    s = s + "\n"
+    s = s + "' _dynReset — a form starts with no run-time widgets.\n"
+    s = s + "SUB _dynReset()\n"
+    s = s + "    DIM none AS []_dynWidget\n"
+    s = s + "    _dynW = none\n"
+    s = s + "    _dynClkName = " + qt + qt + "\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynIdx — position of the run-time widget called name in _dynW, or -1.\n"
+    s = s + "FUNCTION _dynIdx(name AS STRING) AS INTEGER\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        IF _dynW[i].Name = name THEN RETURN i\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN 0 - 1\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynFire — report an event of a run-time widget to the program. The\n"
+    s = s + "' handler may add or remove widgets, so callers look a widget up again by\n"
+    s = s + "' name after every call.\n"
+    s = s + "SUB _dynFire(name AS STRING, ev AS STRING)\n"
+    IF hasEvt THEN
+        s = s + "    Form_DynamicEvent(name, ev)\n"
+    ELSE
+        s = s + "    _ = name\n"
+        s = s + "    _ = ev\n"
+    END IF
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynCanFocus — is the i-th run-time widget a Tab stop: a control (not a\n"
+    s = s + "' Label) that is shown and enabled?\n"
+    s = s + "FUNCTION _dynCanFocus(i AS INTEGER) AS BOOLEAN\n"
+    s = s + "    IF i < 0 OR i >= LEN(_dynW) THEN RETURN FALSE\n"
+    s = s + "    IF _dynW[i].Kind = " + qt + "Label" + qt + " THEN RETURN FALSE\n"
+    s = s + "    IF _dynW[i].Hidden OR _dynW[i].Disabled THEN RETURN FALSE\n"
+    s = s + "    ' Nor one whose container is hidden, disabled or showing another page.\n"
+    s = s + "    _dynLayoutNow()\n"
+    s = s + "    IF _dynW[i].Gone OR _dynW[i].Faint THEN RETURN FALSE\n"
+    s = s + "    RETURN TRUE\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynSyncTo — only the TextInput that has the focus (focus index idx)\n"
+    s = s + "' shows a cursor.\n"
+    s = s + "SUB _dynSyncTo(idx AS INTEGER)\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        IF _dynW[i].Kind = " + qt + "TextInput" + qt + " THEN\n"
+    s = s + "            IF idx = " + nStr + " + i THEN\n"
+    s = s + "                DIM fc AS tea.Cmd = _dynW[i].ti.Focus()\n"
+    s = s + "                _ = fc\n"
+    s = s + "            ELSE\n"
+    s = s + "                _dynW[i].ti.Blur()\n"
+    s = s + "            END IF\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynSync — the same, for the focus as it stands.\n"
+    s = s + "SUB _dynSync()\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    _dynSyncTo(_currentModel.Focus)\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynFocusMoved — called by _dbtuiSetFocus: the focus went from index old\n"
+    s = s + "' to idx; either may be a run-time widget.\n"
+    s = s + "SUB _dynFocusMoved(old AS INTEGER, idx AS INTEGER)\n"
+    s = s + "    _dynSyncTo(idx)\n"
+    s = s + "    ' A widget in a scrolled container is scrolled into view.\n"
+    s = s + "    IF idx >= " + nStr + " AND idx - " + nStr + " < LEN(_dynW) AND _currentModel <> NIL THEN\n"
+    s = s + "        _dynLayout(_currentModel)\n"
+    s = s + "        _dynScrollInto(_currentModel, _dynW[idx - " + nStr + "].Parent, _dynW[idx - " + nStr + "].Row, _dynW[idx - " + nStr + "].LH)\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM oldName AS STRING = " + qt + qt + "\n"
+    s = s + "    DIM newName AS STRING = " + qt + qt + "\n"
+    s = s + "    IF old >= " + nStr + " AND old - " + nStr + " < LEN(_dynW) THEN oldName = _dynW[old - " + nStr + "].Name\n"
+    s = s + "    IF idx >= " + nStr + " AND idx - " + nStr + " < LEN(_dynW) THEN newName = _dynW[idx - " + nStr + "].Name\n"
+    s = s + "    IF oldName <> " + qt + qt + " THEN _dynFire(oldName, " + qt + "LostFocus" + qt + ")\n"
+    s = s + "    IF newName <> " + qt + qt + " THEN _dynFire(newName, " + qt + "GotFocus" + qt + ")\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynAdd — append a widget (replacing one of the same name) and return\n"
+    s = s + "' its name, the handle every other call takes. " + qt + qt + " when name is empty.\n"
+    s = s + "FUNCTION _dynAdd(d AS _dynWidget) AS STRING\n"
+    s = s + "    IF d.Name = " + qt + qt + " THEN RETURN " + qt + qt + "\n"
+    s = s + "    IF _dynIdx(d.Name) >= 0 THEN RemoveWidget(d.Name)\n"
+    s = s + "    IF d.W < 1 THEN d.W = 1\n"
+    s = s + "    IF d.H < 1 THEN d.H = 1\n"
+    s = s + "    _dynW = APPEND(_dynW, d)\n"
+    s = s + "    _dynSync()\n"
+    s = s + "    RETURN d.Name\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' AddButton — a Button at cell (x, y), w cells wide (0 = as wide as its\n"
+    s = s + "' caption needs). Enter, Space or a click fires " + qt + "Click" + qt + ".\n"
+    s = s + "FUNCTION AddButton(name AS STRING, x AS INTEGER, y AS INTEGER, w AS INTEGER, text AS STRING) AS STRING\n"
+    s = s + "    DIM d AS _dynWidget\n"
+    s = s + "    d.Name = name\n"
+    s = s + "    d.Kind = " + qt + "Button" + qt + "\n"
+    s = s + "    d.X = x\n"
+    s = s + "    d.Y = y\n"
+    s = s + "    d.W = w\n"
+    s = s + "    IF w < 1 THEN d.W = LEN(text) + 4\n"
+    s = s + "    d.H = 1\n"
+    s = s + "    d.Cap = text\n"
+    s = s + "    RETURN _dynAdd(d)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' AddLabel — a Label (0 = as wide as its text). A click fires " + qt + "Click" + qt + "; it\n"
+    s = s + "' is not a Tab stop.\n"
+    s = s + "FUNCTION AddLabel(name AS STRING, x AS INTEGER, y AS INTEGER, w AS INTEGER, text AS STRING) AS STRING\n"
+    s = s + "    DIM d AS _dynWidget\n"
+    s = s + "    d.Name = name\n"
+    s = s + "    d.Kind = " + qt + "Label" + qt + "\n"
+    s = s + "    d.X = x\n"
+    s = s + "    d.Y = y\n"
+    s = s + "    d.W = w\n"
+    s = s + "    IF w < 1 THEN d.W = LEN(text)\n"
+    s = s + "    d.H = 1\n"
+    s = s + "    d.Cap = text\n"
+    s = s + "    RETURN _dynAdd(d)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' AddTextInput — a one-line text field (a bubbles textinput) holding text.\n"
+    s = s + "' Typing fires " + qt + "Change" + qt + ", Enter fires " + qt + "Enter" + qt + ".\n"
+    s = s + "FUNCTION AddTextInput(name AS STRING, x AS INTEGER, y AS INTEGER, w AS INTEGER, text AS STRING) AS STRING\n"
+    s = s + "    DIM d AS _dynWidget\n"
+    s = s + "    d.Name = name\n"
+    s = s + "    d.Kind = " + qt + "TextInput" + qt + "\n"
+    s = s + "    d.X = x\n"
+    s = s + "    d.Y = y\n"
+    s = s + "    d.W = w\n"
+    s = s + "    IF w < 2 THEN d.W = 16\n"
+    s = s + "    d.H = 1\n"
+    s = s + "    d.ti = textinput.New()\n"
+    s = s + "    d.ti.Prompt = " + qt + qt + "\n"
+    s = s + "    d.ti.SetWidth(d.W - 1)\n"
+    s = s + "    d.ti.SetValue(text)\n"
+    s = s + "    RETURN _dynAdd(d)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' AddCheckbox — a Checkbox (0 = as wide as its caption needs). Enter,\n"
+    s = s + "' Space or a click toggles it and fires " + qt + "Change" + qt + ".\n"
+    s = s + "FUNCTION AddCheckbox(name AS STRING, x AS INTEGER, y AS INTEGER, w AS INTEGER, text AS STRING, flag AS BOOLEAN) AS STRING\n"
+    s = s + "    DIM d AS _dynWidget\n"
+    s = s + "    d.Name = name\n"
+    s = s + "    d.Kind = " + qt + "Checkbox" + qt + "\n"
+    s = s + "    d.X = x\n"
+    s = s + "    d.Y = y\n"
+    s = s + "    d.W = w\n"
+    s = s + "    IF w < 1 THEN d.W = LEN(text) + 4\n"
+    s = s + "    d.H = 1\n"
+    s = s + "    d.Cap = text\n"
+    s = s + "    d.Chk = flag\n"
+    s = s + "    RETURN _dynAdd(d)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynItems — a []STRING as bubbles list items.\n"
+    s = s + "FUNCTION _dynItems(items AS []STRING) AS []list.Item\n"
+    s = s + "    DIM lis AS []list.Item\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(items) - 1\n"
+    s = s + "        DIM it AS _dynItem\n"
+    s = s + "        it.cap = items[i]\n"
+    s = s + "        lis = APPEND(lis, it)\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN lis\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' AddListBox — a ListBox (a bubbles list) of w x h cells showing items.\n"
+    s = s + "' Moving the selection fires " + qt + "Change" + qt + "; Enter or a double-click on a row\n"
+    s = s + "' fires " + qt + "DblClick" + qt + ".\n"
+    s = s + "FUNCTION AddListBox(name AS STRING, x AS INTEGER, y AS INTEGER, w AS INTEGER, h AS INTEGER, items AS []STRING) AS STRING\n"
+    s = s + "    DIM d AS _dynWidget\n"
+    s = s + "    d.Name = name\n"
+    s = s + "    d.Kind = " + qt + "ListBox" + qt + "\n"
+    s = s + "    d.X = x\n"
+    s = s + "    d.Y = y\n"
+    s = s + "    d.W = w\n"
+    s = s + "    IF w < 4 THEN d.W = 18\n"
+    s = s + "    d.H = h\n"
+    s = s + "    IF h < 1 THEN d.H = 5\n"
+    s = s + "    DIM dg AS list.DefaultDelegate = list.NewDefaultDelegate()\n"
+    s = s + "    dg.ShowDescription = FALSE\n"
+    s = s + "    dg.SetSpacing(0)\n"
+    s = s + "    dg.SetHeight(1)\n"
+    s = s + "    d.lb = list.New(_dynItems(items), dg, d.W, d.H)\n"
+    s = s + "    d.lb.SetShowHelp(FALSE)\n"
+    s = s + "    d.lb.SetShowStatusBar(FALSE)\n"
+    s = s + "    d.lb.SetShowTitle(FALSE)\n"
+    s = s + "    d.lb.SetFilteringEnabled(FALSE)\n"
+    s = s + "    ' Every row shows an item: no page dots (the list scrolls with its cursor).\n"
+    s = s + "    d.lb.SetShowPagination(FALSE)\n"
+    s = s + "    RETURN _dynAdd(d)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' RemoveWidget — take a run-time widget off the form. If it had the focus,\n"
+    s = s + "' the focus moves on to the next widget that can take it.\n"
+    s = s + "SUB RemoveWidget(name AS STRING)\n"
+    s = s + "    DIM r AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF r < 0 THEN RETURN\n"
+    s = s + "    DIM rest AS []_dynWidget\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        IF i <> r THEN rest = APPEND(rest, _dynW[i])\n"
+    s = s + "    NEXT i\n"
+    s = s + "    _dynW = rest\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    DIM m AS POINTER TO Model = _currentModel\n"
+    s = s + "    ' Nothing is hovered until the mouse moves again.\n"
+    s = s + "    IF m.Hover >= " + nStr + " THEN m.Hover = 0 - 1\n"
+    s = s + "    IF m.Focus > " + nStr + " + r THEN m.Focus = m.Focus - 1\n"
+    s = s + "    IF m.Focus = " + nStr + " + r THEN\n"
+    s = s + "        ' The widgets after it moved up one: look from the one before it.\n"
+    s = s + "        m.Focus = 0 - 1\n"
+    s = s + "        _dbtuiSetFocus(m, _dbtuiNextFocus(m, " + nStr + " + r - 1, 1))\n"
+    s = s + "        IF m.Focus < 0 THEN m.Focus = 0\n"
+    s = s + "    END IF\n"
+    s = s + "    _dynSync()\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' Widget_Exists — is there a run-time widget of this name?\n"
+    s = s + "FUNCTION Widget_Exists(name AS STRING) AS BOOLEAN\n"
+    s = s + "    RETURN _dynIdx(name) >= 0\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' Widget_SetText / Widget_Text — the caption of a Button, Label or\n"
+    s = s + "' Checkbox, the text of a TextInput (for a ListBox: the selected row).\n"
+    s = s + "SUB Widget_SetText(name AS STRING, text AS STRING)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    IF _dynW[i].Kind = " + qt + "TextInput" + qt + " THEN\n"
+    s = s + "        _dynW[i].ti.SetValue(text)\n"
+    s = s + "    ELSE\n"
+    s = s + "        _dynW[i].Cap = text\n"
+    s = s + "    END IF\n"
+    s = s + "END SUB\n"
+    s = s + "FUNCTION Widget_Text(name AS STRING) AS STRING\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN " + qt + qt + "\n"
+    s = s + "    IF _dynW[i].Kind = " + qt + "TextInput" + qt + " THEN RETURN _dynW[i].ti.Value()\n"
+    s = s + "    IF _dynW[i].Kind = " + qt + "ListBox" + qt + " THEN RETURN Widget_SelectedText(name)\n"
+    s = s + "    RETURN _dynW[i].Cap\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' Widget_SetChecked / Widget_Checked — a Checkbox's state.\n"
+    s = s + "SUB Widget_SetChecked(name AS STRING, flag AS BOOLEAN)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i >= 0 THEN _dynW[i].Chk = flag\n"
+    s = s + "END SUB\n"
+    s = s + "FUNCTION Widget_Checked(name AS STRING) AS BOOLEAN\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN FALSE\n"
+    s = s + "    RETURN _dynW[i].Chk\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' Widget_SetItems / _SelectedIndex / _SelectedText / _SetSelectedIndex —\n"
+    s = s + "' a ListBox's rows and its selection (-1 / " + qt + qt + " when there is none).\n"
+    s = s + "SUB Widget_SetItems(name AS STRING, items AS []STRING)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    IF _dynW[i].Kind <> " + qt + "ListBox" + qt + " THEN RETURN\n"
+    s = s + "    _ = _dynW[i].lb.SetItems(_dynItems(items))\n"
+    s = s + "END SUB\n"
+    s = s + "FUNCTION Widget_SelectedIndex(name AS STRING) AS INTEGER\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN 0 - 1\n"
+    s = s + "    IF _dynW[i].Kind <> " + qt + "ListBox" + qt + " THEN RETURN 0 - 1\n"
+    s = s + "    IF LEN(_dynW[i].lb.Items()) = 0 THEN RETURN 0 - 1\n"
+    s = s + "    RETURN _dynW[i].lb.Index()\n"
+    s = s + "END FUNCTION\n"
+    s = s + "FUNCTION Widget_SelectedText(name AS STRING) AS STRING\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN " + qt + qt + "\n"
+    s = s + "    IF _dynW[i].Kind <> " + qt + "ListBox" + qt + " THEN RETURN " + qt + qt + "\n"
+    s = s + "    DIM si AS list.Item = _dynW[i].lb.SelectedItem()\n"
+    s = s + "    IF si = NIL THEN RETURN " + qt + qt + "\n"
+    s = s + "    RETURN si.FilterValue()\n"
+    s = s + "END FUNCTION\n"
+    s = s + "SUB Widget_SetSelectedIndex(name AS STRING, sel AS INTEGER)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    IF _dynW[i].Kind <> " + qt + "ListBox" + qt + " THEN RETURN\n"
+    s = s + "    IF sel < 0 OR sel >= LEN(_dynW[i].lb.Items()) THEN RETURN\n"
+    s = s + "    _dynW[i].lb.Select(sel)\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynDropFocus — the i-th widget can no longer hold the focus (hidden or\n"
+    s = s + "' disabled): if it has it, the focus moves on.\n"
+    s = s + "SUB _dynDropFocus(i AS INTEGER)\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    IF _currentModel.Focus <> " + nStr + " + i THEN RETURN\n"
+    s = s + "    _dbtuiSetFocus(_currentModel, _dbtuiNextFocus(_currentModel, " + nStr + " + i, 1))\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' Widget_SetVisible / Widget_Visible — a hidden widget is not drawn, is not\n"
+    s = s + "' a Tab stop and cannot be clicked.\n"
+    s = s + "SUB Widget_SetVisible(name AS STRING, flag AS BOOLEAN)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    _dynW[i].Hidden = NOT flag\n"
+    s = s + "    IF NOT flag THEN _dynDropFocus(i)\n"
+    s = s + "END SUB\n"
+    s = s + "FUNCTION Widget_Visible(name AS STRING) AS BOOLEAN\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN FALSE\n"
+    s = s + "    RETURN NOT _dynW[i].Hidden\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' Widget_SetEnabled / Widget_Enabled — a disabled widget is drawn faint and\n"
+    s = s + "' takes no input.\n"
+    s = s + "SUB Widget_SetEnabled(name AS STRING, flag AS BOOLEAN)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    _dynW[i].Disabled = NOT flag\n"
+    s = s + "    IF NOT flag THEN _dynDropFocus(i)\n"
+    s = s + "END SUB\n"
+    s = s + "FUNCTION Widget_Enabled(name AS STRING) AS BOOLEAN\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN FALSE\n"
+    s = s + "    RETURN NOT _dynW[i].Disabled\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' Widget_SetFocus — move the keyboard focus to a run-time widget (if it is\n"
+    s = s + "' a Tab stop).\n"
+    s = s + "SUB Widget_SetFocus(name AS STRING)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    IF NOT _dynCanFocus(i) THEN RETURN\n"
+    s = s + "    _dbtuiSetFocus(_currentModel, " + nStr + " + i)\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' Widget_Move — put a run-time widget at another cell.\n"
+    s = s + "SUB Widget_Move(name AS STRING, x AS INTEGER, y AS INTEGER)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    _dynW[i].X = x\n"
+    s = s + "    _dynW[i].Y = y\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' Widget_SetParent — put a run-time widget inside a designed Panel, or on\n"
+    s = s + "' page `page` (0-based) of a designed TabStrip; " + qt + qt + " puts it back on the form.\n"
+    s = s + "' It is then clipped to, scrolled with, hidden and disabled with that\n"
+    s = s + "' container, like a designed widget whose Parent names it. Its x, y stay form\n"
+    s = s + "' cells as in the designer. A name that is not a Panel or TabStrip of the\n"
+    s = s + "' form changes nothing.\n"
+    s = s + "SUB Widget_SetParent(name AS STRING, parent AS STRING, page AS INTEGER)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN\n"
+    s = s + "    IF _currentModel = NIL THEN RETURN\n"
+    s = s + "    IF NOT _dynContainer(_currentModel, parent, page).ok THEN RETURN\n"
+    s = s + "    _dynW[i].Parent = parent\n"
+    s = s + "    _dynW[i].Page = page\n"
+    s = s + "    ' On a page that is not showing it can no longer hold the focus.\n"
+    s = s + "    IF NOT _dynCanFocus(i) THEN _dynDropFocus(i)\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' Widget_SetAnchors — the edges of its container (the form, or its Parent)\n"
+    s = s + "' a run-time widget is pinned to, as in the designer: any of T, B, L, R, such\n"
+    s = s + "' as " + qt + "T,L,R" + qt + ". Pinned to the right or bottom edge only it follows that\n"
+    s = s + "' edge; pinned to both edges of an axis it stretches along it. Its x, y, w, h\n"
+    s = s + "' are then where it is at the form's designed size, as a designed widget's\n"
+    s = s + "' are.\n"
+    s = s + "SUB Widget_SetAnchors(name AS STRING, edges AS STRING)\n"
+    s = s + "    DIM i AS INTEGER = _dynIdx(name)\n"
+    s = s + "    IF i >= 0 THEN _dynW[i].Anchors = edges\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + dynEmitContainers(f, qt)
+    s = s + "' _dynLayout — where every run-time widget is on the form as it stands: a\n"
+    s = s + "' designed widget's rule (its design cells, moved with its container and by\n"
+    s = s + "' its anchors), with its components sized to match.\n"
+    s = s + "SUB _dynLayout(m AS POINTER TO Model)\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    DIM b AS _dynBox\n"
+    s = s + "    DIM a AS STRING\n"
+    s = s + "    DIM x AS INTEGER\n"
+    s = s + "    DIM y AS INTEGER\n"
+    s = s + "    DIM w AS INTEGER\n"
+    s = s + "    DIM h AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        b = _dynContainer(m, _dynW[i].Parent, _dynW[i].Page)\n"
+    s = s + "        a = strings.ToUpper(_dynW[i].Anchors)\n"
+    s = s + "        x = _dynW[i].X\n"
+    s = s + "        y = _dynW[i].Y\n"
+    s = s + "        w = _dynW[i].W\n"
+    s = s + "        h = _dynW[i].H\n"
+    s = s + "        IF strings.Contains(a, " + qt + "R" + qt + ") THEN\n"
+    s = s + "            IF strings.Contains(a, " + qt + "L" + qt + ") THEN\n"
+    s = s + "                w = w + b.gw\n"
+    s = s + "            ELSE\n"
+    s = s + "                x = x + b.gw\n"
+    s = s + "            END IF\n"
+    s = s + "        END IF\n"
+    s = s + "        IF strings.Contains(a, " + qt + "B" + qt + ") THEN\n"
+    s = s + "            IF strings.Contains(a, " + qt + "T" + qt + ") THEN\n"
+    s = s + "                h = h + b.gh\n"
+    s = s + "            ELSE\n"
+    s = s + "                y = y + b.gh\n"
+    s = s + "            END IF\n"
+    s = s + "        END IF\n"
+    s = s + "        IF w < 1 THEN w = 1\n"
+    s = s + "        IF h < 1 THEN h = 1\n"
+    s = s + "        IF w <> _dynW[i].LW OR h <> _dynW[i].LH THEN\n"
+    s = s + "            IF _dynW[i].Kind = " + qt + "TextInput" + qt + " THEN _dynW[i].ti.SetWidth(w - 1)\n"
+    s = s + "            IF _dynW[i].Kind = " + qt + "ListBox" + qt + " THEN _dynW[i].lb.SetSize(w, h)\n"
+    s = s + "        END IF\n"
+    s = s + "        _dynW[i].Row = y - b.oy\n"
+    s = s + "        _dynW[i].LX = x + b.dx\n"
+    s = s + "        _dynW[i].LY = y + b.dy\n"
+    s = s + "        _dynW[i].LW = w\n"
+    s = s + "        _dynW[i].LH = h\n"
+    s = s + "        _dynW[i].CX = b.cx\n"
+    s = s + "        _dynW[i].CY = b.cy\n"
+    s = s + "        _dynW[i].CR = b.cr\n"
+    s = s + "        _dynW[i].CB = b.cb\n"
+    s = s + "        _dynW[i].Gone = b.gone OR NOT b.ok\n"
+    s = s + "        _dynW[i].Faint = b.dis\n"
+    s = s + "    NEXT i\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynLayoutNow — the same, from a helper or an event (which has no Model in\n"
+    s = s + "' hand).\n"
+    s = s + "SUB _dynLayoutNow()\n"
+    s = s + "    IF _currentModel <> NIL THEN _dynLayout(_currentModel)\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynRows — rows of content in the container `name` (on page `page` of a\n"
+    s = s + "' TabStrip; -1 for a Panel) once its run-time widgets are counted: `rows` is\n"
+    s = s + "' what its designed widgets need, oy the form row its content starts on, and\n"
+    s = s + "' grow how much taller than designed it is (a widget that follows its bottom\n"
+    s = s + "' edge is that much lower).\n"
+    s = s + "FUNCTION _dynRows(name AS STRING, page AS INTEGER, rows AS INTEGER, oy AS INTEGER, grow AS INTEGER) AS INTEGER\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    DIM b AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        IF _dynW[i].Parent = name AND (page < 0 OR _dynW[i].Page = page) AND NOT _dynW[i].Hidden THEN\n"
+    s = s + "            b = _dynW[i].Y + _dynW[i].H - oy\n"
+    s = s + "            IF strings.Contains(strings.ToUpper(_dynW[i].Anchors), " + qt + "B" + qt + ") THEN b = b + grow\n"
+    s = s + "            IF b > rows THEN rows = b\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN rows\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynHit — the run-time widget drawn at cell (x, y), or -1. The one\n"
+    s = s + "' created last is on top. A widget in a container is only there where the\n"
+    s = s + "' container shows it.\n"
+    s = s + "FUNCTION _dynHit(x AS INTEGER, y AS INTEGER) AS INTEGER\n"
+    s = s + "    _dynLayoutNow()\n"
+    s = s + "    DIM i AS INTEGER = LEN(_dynW) - 1\n"
+    s = s + "    DO WHILE i >= 0\n"
+    s = s + "        IF NOT _dynW[i].Hidden AND NOT _dynW[i].Gone AND x >= _dynW[i].LX AND x < _dynW[i].LX + _dynW[i].LW AND y >= _dynW[i].LY AND y < _dynW[i].LY + _dynW[i].LH AND x >= _dynW[i].CX AND x < _dynW[i].CR AND y >= _dynW[i].CY AND y < _dynW[i].CB THEN RETURN i\n"
+    s = s + "        i = i - 1\n"
+    s = s + "    LOOP\n"
+    s = s + "    RETURN 0 - 1\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynHover — the focus index of the run-time widget under the mouse, or -1.\n"
+    s = s + "FUNCTION _dynHover(x AS INTEGER, y AS INTEGER) AS INTEGER\n"
+    s = s + "    DIM i AS INTEGER = _dynHit(x, y)\n"
+    s = s + "    IF i < 0 THEN RETURN 0 - 1\n"
+    s = s + "    RETURN " + nStr + " + i\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynTiCurX / _dynTiClickAt — put a focused TextInput's cursor on the\n"
+    s = s + "' clicked column (col counts from the field's left edge).\n"
+    s = s + "FUNCTION _dynTiCurX(ti AS textinput.Model) AS INTEGER\n"
+    s = s + "    ti.SetVirtualCursor(FALSE)\n"
+    s = s + "    DIM c AS POINTER TO tea.Cursor = ti.Cursor()\n"
+    s = s + "    IF c = NIL THEN RETURN 0 - 1\n"
+    s = s + "    RETURN c.X - lipgloss.Width(ti.Prompt)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "FUNCTION _dynTiClickAt(ti AS textinput.Model, col AS INTEGER) AS textinput.Model\n"
+    s = s + "    DIM cx AS INTEGER = _dynTiCurX(ti)\n"
+    s = s + "    IF cx < 0 THEN RETURN ti\n"
+    s = s + "    IF col < 0 THEN col = 0\n"
+    s = s + "    DO WHILE cx > col AND ti.Position() > 0\n"
+    s = s + "        ti.SetCursor(ti.Position() - 1)\n"
+    s = s + "        cx = _dynTiCurX(ti)\n"
+    s = s + "    LOOP\n"
+    s = s + "    DO WHILE cx < col\n"
+    s = s + "        DIM nxt AS textinput.Model = ti\n"
+    s = s + "        nxt.SetCursor(ti.Position() + 1)\n"
+    s = s + "        DIM nx AS INTEGER = _dynTiCurX(nxt)\n"
+    s = s + "        IF nx <= cx OR nx > col THEN EXIT DO\n"
+    s = s + "        ti = nxt\n"
+    s = s + "        cx = nx\n"
+    s = s + "    LOOP\n"
+    s = s + "    RETURN ti\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynClick — a left click at (x, y). FALSE when no run-time widget is\n"
+    s = s + "' there (the designed widgets are tried next).\n"
+    s = s + "FUNCTION _dynClick(m AS POINTER TO Model, x AS INTEGER, y AS INTEGER) AS BOOLEAN\n"
+    s = s + "    DIM i AS INTEGER = _dynHit(x, y)\n"
+    s = s + "    IF i < 0 THEN RETURN FALSE\n"
+    s = s + "    ' A disabled widget still covers its cells: the click stops here.\n"
+    s = s + "    IF _dynW[i].Disabled OR _dynW[i].Faint THEN RETURN TRUE\n"
+    s = s + "    DIM name AS STRING = _dynW[i].Name\n"
+    s = s + "    DIM kind AS STRING = _dynW[i].Kind\n"
+    s = s + "    IF _dynCanFocus(i) THEN _dbtuiSetFocus(m, " + nStr + " + i)\n"
+    s = s + "    i = _dynIdx(name)\n"
+    s = s + "    IF i < 0 THEN RETURN TRUE\n"
+    s = s + "    IF kind = " + qt + "Checkbox" + qt + " THEN\n"
+    s = s + "        _dynW[i].Chk = NOT _dynW[i].Chk\n"
+    s = s + "        _dynFire(name, " + qt + "Change" + qt + ")\n"
+    s = s + "    END IF\n"
+    s = s + "    IF kind = " + qt + "TextInput" + qt + " THEN _dynW[i].ti = _dynTiClickAt(_dynW[i].ti, x - _dynW[i].LX)\n"
+    s = s + "    IF kind = " + qt + "ListBox" + qt + " THEN\n"
+    s = s + "        ' The row under the cursor becomes the selection; a second click on\n"
+    s = s + "        ' it within half a second is a double-click.\n"
+    s = s + "        DIM rel AS INTEGER = y - _dynW[i].LY\n"
+    s = s + "        DIM pp AS INTEGER = _dynW[i].lb.Paginator.PerPage\n"
+    s = s + "        DIM tgt AS INTEGER = _dynW[i].lb.Paginator.Page * pp + rel\n"
+    s = s + "        IF pp > 0 AND rel >= 0 AND rel < pp AND tgt < LEN(_dynW[i].lb.VisibleItems()) THEN\n"
+    s = s + "            DIM prev AS INTEGER = _dynW[i].lb.Index()\n"
+    s = s + "            _dynW[i].lb.Select(tgt)\n"
+    s = s + "            DIM ms AS LONG = time.Now().UnixMilli()\n"
+    s = s + "            DIM dbl AS BOOLEAN = (name = _dynClkName AND tgt = _dynClkRow AND ms - _dynClkMs < 500)\n"
+    s = s + "            _dynClkName = name\n"
+    s = s + "            _dynClkRow = tgt\n"
+    s = s + "            _dynClkMs = ms\n"
+    s = s + "            IF dbl THEN _dynClkMs = 0\n"
+    s = s + "            IF tgt <> prev THEN _dynFire(name, " + qt + "Change" + qt + ")\n"
+    s = s + "            IF dbl AND _dynIdx(name) >= 0 THEN _dynFire(name, " + qt + "DblClick" + qt + ")\n"
+    s = s + "        END IF\n"
+    s = s + "    END IF\n"
+    s = s + "    IF _dynIdx(name) >= 0 THEN _dynFire(name, " + qt + "Click" + qt + ")\n"
+    s = s + "    RETURN TRUE\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynWheel — the wheel over a run-time ListBox moves its selection. FALSE\n"
+    s = s + "' when no run-time widget is under the mouse, and over one in a container\n"
+    s = s + "' that does not scroll itself or is at its end: the wheel is then the\n"
+    s = s + "' container's.\n"
+    s = s + "FUNCTION _dynWheel(x AS INTEGER, y AS INTEGER, up AS BOOLEAN) AS BOOLEAN\n"
+    s = s + "    DIM i AS INTEGER = _dynHit(x, y)\n"
+    s = s + "    IF i < 0 THEN RETURN FALSE\n"
+    s = s + "    IF _dynW[i].Disabled OR _dynW[i].Faint THEN RETURN TRUE\n"
+    s = s + "    IF _dynW[i].Kind <> " + qt + "ListBox" + qt + " THEN RETURN _dynW[i].Parent = " + qt + qt + "\n"
+    s = s + "    DIM prev AS INTEGER = _dynW[i].lb.Index()\n"
+    s = s + "    IF up THEN\n"
+    s = s + "        _dynW[i].lb.CursorUp()\n"
+    s = s + "    ELSE\n"
+    s = s + "        _dynW[i].lb.CursorDown()\n"
+    s = s + "    END IF\n"
+    s = s + "    IF _dynW[i].lb.Index() <> prev THEN\n"
+    s = s + "        _dynFire(_dynW[i].Name, " + qt + "Change" + qt + ")\n"
+    s = s + "        RETURN TRUE\n"
+    s = s + "    END IF\n"
+    s = s + "    ' At its end already: in a container, the turn is the container's.\n"
+    s = s + "    RETURN _dynW[i].Parent = " + qt + qt + "\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynKey — a key for the run-time widget that has the focus. FALSE when a\n"
+    s = s + "' designed widget has it, and for the keys the form itself handles (Tab,\n"
+    s = s + "' Shift+Tab, Esc, Ctrl+C).\n"
+    s = s + "FUNCTION _dynKey(m AS POINTER TO Model, k AS tea.KeyPressMsg) AS (BOOLEAN, tea.Cmd)\n"
+    s = s + "    DIM key AS STRING = k.String()\n"
+    IF n = 0 THEN
+        s = s + "    ' No designed widgets: the form has no Tab handling of its own.\n"
+        s = s + "    IF key = " + qt + "tab" + qt + " THEN\n"
+        s = s + "        _dbtuiSetFocus(m, _dbtuiNextFocus(m, m.Focus, 1))\n"
+        s = s + "        RETURN TRUE, NIL\n"
+        s = s + "    END IF\n"
+        s = s + "    IF key = " + qt + "shift+tab" + qt + " THEN\n"
+        s = s + "        _dbtuiSetFocus(m, _dbtuiNextFocus(m, m.Focus, 0 - 1))\n"
+        s = s + "        RETURN TRUE, NIL\n"
+        s = s + "    END IF\n"
+    END IF
+    s = s + "    DIM i AS INTEGER = m.Focus - " + nStr + "\n"
+    s = s + "    IF i < 0 OR i >= LEN(_dynW) THEN RETURN FALSE, NIL\n"
+    s = s + "    IF key = " + qt + "tab" + qt + " OR key = " + qt + "shift+tab" + qt + " OR key = " + qt + "esc" + qt + " OR key = " + qt + "ctrl+c" + qt + " THEN RETURN FALSE, NIL\n"
+    s = s + "    IF NOT _dynCanFocus(i) THEN RETURN TRUE, NIL\n"
+    s = s + "    DIM name AS STRING = _dynW[i].Name\n"
+    s = s + "    DIM kind AS STRING = _dynW[i].Kind\n"
+    s = s + "    DIM c AS tea.Cmd\n"
+    s = s + "    IF kind = " + qt + "Button" + qt + " THEN\n"
+    s = s + "        IF key = " + qt + "enter" + qt + " OR key = " + qt + "space" + qt + " THEN _dynFire(name, " + qt + "Click" + qt + ")\n"
+    s = s + "    END IF\n"
+    s = s + "    IF kind = " + qt + "Checkbox" + qt + " THEN\n"
+    s = s + "        IF key = " + qt + "enter" + qt + " OR key = " + qt + "space" + qt + " THEN\n"
+    s = s + "            _dynW[i].Chk = NOT _dynW[i].Chk\n"
+    s = s + "            _dynFire(name, " + qt + "Change" + qt + ")\n"
+    s = s + "        END IF\n"
+    s = s + "    END IF\n"
+    s = s + "    IF kind = " + qt + "TextInput" + qt + " THEN\n"
+    s = s + "        IF key = " + qt + "enter" + qt + " THEN\n"
+    s = s + "            _dynFire(name, " + qt + "Enter" + qt + ")\n"
+    s = s + "            RETURN TRUE, NIL\n"
+    s = s + "        END IF\n"
+    s = s + "        DIM before AS STRING = _dynW[i].ti.Value()\n"
+    s = s + "        DIM ti AS textinput.Model\n"
+    s = s + "        ti, c = _dynW[i].ti.Update(k)\n"
+    s = s + "        _dynW[i].ti = ti\n"
+    s = s + "        IF ti.Value() <> before THEN _dynFire(name, " + qt + "Change" + qt + ")\n"
+    s = s + "    END IF\n"
+    s = s + "    IF kind = " + qt + "ListBox" + qt + " THEN\n"
+    s = s + "        IF key = " + qt + "enter" + qt + " THEN\n"
+    s = s + "            _dynFire(name, " + qt + "DblClick" + qt + ")\n"
+    s = s + "            RETURN TRUE, NIL\n"
+    s = s + "        END IF\n"
+    s = s + "        DIM prev AS INTEGER = _dynW[i].lb.Index()\n"
+    s = s + "        DIM lb AS list.Model\n"
+    s = s + "        lb, c = _dynW[i].lb.Update(k)\n"
+    s = s + "        _dynW[i].lb = lb\n"
+    s = s + "        IF lb.Index() <> prev THEN _dynFire(name, " + qt + "Change" + qt + ")\n"
+    s = s + "    END IF\n"
+    s = s + "    RETURN TRUE, c\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynFit — s cut or padded to exactly w characters.\n"
+    s = s + "FUNCTION _dynFit(s AS STRING, w AS INTEGER) AS STRING\n"
+    s = s + "    IF w < 0 THEN w = 0\n"
+    s = s + "    IF LEN(s) > w THEN s = Mid(s, 1, w)\n"
+    s = s + "    IF LEN(s) < w THEN s = s + strings.Repeat(" + qt + " " + qt + ", w - LEN(s))\n"
+    s = s + "    RETURN s\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynCrop — the rows and columns of a widget's view v, drawn at (x, y),\n"
+    s = s + "' that fall inside columns cx..cr-1 and rows cy..cb-1, and where that part\n"
+    s = s + "' starts. ok is FALSE when none of it does.\n"
+    s = s + "FUNCTION _dynCrop(v AS STRING, x AS INTEGER, y AS INTEGER, cx AS INTEGER, cy AS INTEGER, cr AS INTEGER, cb AS INTEGER) AS (STRING, INTEGER, INTEGER, BOOLEAN)\n"
+    s = s + "    DIM src AS []STRING = strings.Split(v, Chr(10))\n"
+    s = s + "    DIM out AS []STRING\n"
+    s = s + "    DIM r AS INTEGER\n"
+    s = s + "    DIM c0 AS INTEGER = 0\n"
+    s = s + "    IF cx > x THEN c0 = cx - x\n"
+    s = s + "    DIM c1 AS INTEGER\n"
+    s = s + "    DIM some AS BOOLEAN = FALSE\n"
+    s = s + "    FOR r = 0 TO LEN(src) - 1\n"
+    s = s + "        IF y + r >= cy AND y + r < cb THEN\n"
+    s = s + "            c1 = lipgloss.Width(src[r])\n"
+    s = s + "            IF x + c1 > cr THEN c1 = cr - x\n"
+    s = s + "            IF c1 > c0 THEN\n"
+    s = s + "                out = APPEND(out, ansi.Cut(src[r], c0, c1))\n"
+    s = s + "                some = TRUE\n"
+    s = s + "            ELSE\n"
+    s = s + "                out = APPEND(out, " + qt + qt + ")\n"
+    s = s + "            END IF\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT r\n"
+    s = s + "    IF y < cy THEN y = cy\n"
+    s = s + "    RETURN strings.Join(out, Chr(10)), x + c0, y, some\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynBtn — a Button's face w cells wide: the caption centred between its\n"
+    s = s + "' brackets, cut by characters when it does not fit.\n"
+    s = s + "FUNCTION _dynBtn(cap AS STRING, w AS INTEGER) AS STRING\n"
+    s = s + "    DIM room AS INTEGER = w - 4\n"
+    s = s + "    IF room < 0 THEN room = 0\n"
+    s = s + "    IF LEN(cap) > room THEN cap = Mid(cap, 1, room)\n"
+    s = s + "    DIM pad AS INTEGER = room - LEN(cap)\n"
+    s = s + "    RETURN _dynFit(" + qt + "[ " + qt + " + strings.Repeat(" + qt + " " + qt + ", pad / 2) + cap + strings.Repeat(" + qt + " " + qt + ", pad - pad / 2) + " + qt + " ]" + qt + ", w)\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynRender — the frame with the run-time widgets composited over it, each\n"
+    s = s + "' a lipgloss layer at its cell, cut to what its container shows of it.\n"
+    s = s + "FUNCTION _dynRender(m AS POINTER TO Model, frame AS STRING) AS STRING\n"
+    s = s + "    IF LEN(_dynW) = 0 THEN RETURN frame\n"
+    s = s + "    _dynLayout(m)\n"
+    s = s + "    DIM cmp AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(lipgloss.NewLayer(frame))\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    DIM px AS INTEGER\n"
+    s = s + "    DIM py AS INTEGER\n"
+    s = s + "    DIM shown AS BOOLEAN\n"
+    s = s + "    FOR i = 0 TO LEN(_dynW) - 1\n"
+    s = s + "        DIM d AS _dynWidget = _dynW[i]\n"
+    s = s + "        IF NOT d.Hidden AND NOT d.Gone THEN\n"
+    s = s + "            DIM v AS STRING = " + qt + qt + "\n"
+    s = s + "            DIM foc AS BOOLEAN = (m.Focus = " + nStr + " + i)\n"
+    s = s + "            DIM hov AS BOOLEAN = (m.Hover = " + nStr + " + i)\n"
+    s = s + "            IF d.Kind = " + qt + "Button" + qt + " THEN v = compFocusView(_dynBtn(d.Cap, d.LW), foc, hov)\n"
+    s = s + "            IF d.Kind = " + qt + "Label" + qt + " THEN v = compFocusView(_dynFit(d.Cap, d.LW), FALSE, hov)\n"
+    s = s + "            IF d.Kind = " + qt + "Checkbox" + qt + " THEN\n"
+    s = s + "                DIM mark AS STRING = " + qt + "[ ] " + qt + "\n"
+    s = s + "                IF d.Chk THEN mark = " + qt + "[x] " + qt + "\n"
+    s = s + "                v = compFocusView(_dynFit(mark + d.Cap, d.LW), foc, hov)\n"
+    s = s + "            END IF\n"
+    s = s + "            IF d.Kind = " + qt + "TextInput" + qt + " THEN v = d.ti.View()\n"
+    s = s + "            IF d.Kind = " + qt + "ListBox" + qt + " THEN v = d.lb.View()\n"
+    s = s + "            ' Disabled (itself, or its container): its own styling dropped, drawn faint.\n"
+    s = s + "            IF d.Disabled OR d.Faint THEN v = lipgloss.NewStyle().Faint(TRUE).Render(ansi.Strip(v))\n"
+    s = s + "            v, px, py, shown = _dynCrop(v, d.LX, d.LY, d.CX, d.CY, d.CR, d.CB)\n"
+    s = s + "            IF shown THEN cmp.AddLayers(lipgloss.NewLayer(v).X(px).Y(py).Z(10 + i))\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN cmp.Render()\n"
+    s = s + "END FUNCTION\n"
+    RETURN s
+END FUNCTION
+
+' dynEmitContainers — _dynContainer and _dynScrollInto: the two generated
+' functions that know the form's designed Panels and TabStrips. Their boxes
+' are the ones every hit-test uses (liveBox, in Update's terms).
+FUNCTION dynEmitContainers(f AS DesignForm, qt AS STRING) AS STRING
+    DIM n AS INTEGER = LEN(f.Widgets)
+    DIM s AS STRING = ""
+    DIM decls AS STRING = liveEmitHitDecls(f)
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = anchorHitFormVars(f)
+    s = s + "' _dynClipTo — keep a container's interior inside one around it.\n"
+    s = s + "SUB _dynClipTo(b AS POINTER TO _dynBox, l AS INTEGER, t AS INTEGER, r AS INTEGER, bt AS INTEGER)\n"
+    s = s + "    IF l > b.cx THEN b.cx = l\n"
+    s = s + "    IF t > b.cy THEN b.cy = t\n"
+    s = s + "    IF r < b.cr THEN b.cr = r\n"
+    s = s + "    IF bt < b.cb THEN b.cb = bt\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    s = s + "' _dynContainer — the container called name (" + qt + qt + ": the form) as the form\n"
+    s = s + "' stands; page is the TabStrip page asked about. ok is FALSE for a name that\n"
+    s = s + "' is not a Panel or TabStrip of the form.\n"
+    s = s + "FUNCTION _dynContainer(m AS POINTER TO Model, name AS STRING, page AS INTEGER) AS _dynBox\n"
+    s = s + "    DIM b AS _dynBox\n"
+    s = s + "    b.cr = 1000000\n"
+    s = s + "    b.cb = 1000000\n"
+    ' The form's size: the variables the hit boxes use, declared here when no
+    ' designed widget needs them.
+    IF NOT formChromed(f) THEN
+        IF NOT strings.Contains(decls, "_hitW") THEN
+            decls = decls + "    DIM _hitW AS INTEGER = m.Width\n"
+            decls = decls + "    IF _hitW < 1 THEN _hitW = 80\n"
+            decls = decls + floorLines(f, "    ", "_hitW", "")
+        END IF
+        IF NOT strings.Contains(decls, "_hitH") THEN
+            decls = decls + "    DIM _hitH AS INTEGER = m.Height\n"
+            decls = decls + "    IF _hitH < 1 THEN _hitH = 24\n"
+            decls = decls + floorLines(f, "    ", "", "_hitH")
+        END IF
+    END IF
+    s = s + decls
+    s = s + "    _ = page\n"
+    s = s + "    IF name = " + qt + qt + " THEN\n"
+    s = s + "        b.ok = TRUE\n"
+    s = s + "        b.gw = " + fw + " - " + strconv.Itoa(formRefW(f)) + "\n"
+    s = s + "        b.gh = " + fh + " - " + strconv.Itoa(formRefH(f)) + "\n"
+    s = s + "        RETURN b\n"
+    s = s + "    END IF\n"
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        DIM w AS DesignWidget = f.Widgets[i]
+        IF liveContainerKind(w.Kind) AND widgetLive(f, i) THEN
+            DIM p AS STRING = strconv.Itoa(i)
+            DIM xs AS STRING
+            DIM ys AS STRING
+            DIM ws AS STRING
+            DIM hs AS STRING
+            xs, ys, ws, hs = liveBox(f, i, FALSE)
+            DIM il AS INTEGER
+            DIM it AS INTEGER
+            DIM ir AS INTEGER
+            DIM ib AS INTEGER
+            il, it, ir, ib = liveInsets(w)
+            s = s + "    IF name = " + qt + w.Name + qt + " THEN\n"
+            s = s + "        DIM bx" + p + " AS INTEGER = " + xs + "\n"
+            s = s + "        DIM by" + p + " AS INTEGER = " + ys + "\n"
+            s = s + "        DIM bw" + p + " AS INTEGER = " + ws + "\n"
+            s = s + "        DIM bh" + p + " AS INTEGER = " + hs + "\n"
+            s = s + "        b.ok = TRUE\n"
+            s = s + "        b.dx = bx" + p + " - " + litInt(w.X) + "\n"
+            s = s + "        b.dy = by" + p + " - " + litInt(w.Y) + " - m." + w.Name + "_Scroll\n"
+            s = s + "        b.gw = bw" + p + " - " + litInt(w.W) + "\n"
+            s = s + "        b.gh = bh" + p + " - " + litInt(w.H) + "\n"
+            s = s + "        b.oy = " + litInt(w.Y + it) + "\n"
+            s = s + "        b.cx = bx" + p + " + " + strconv.Itoa(il) + "\n"
+            s = s + "        b.cy = by" + p + " + " + strconv.Itoa(it) + "\n"
+            s = s + "        b.cr = bx" + p + " + bw" + p + " - " + strconv.Itoa(ir) + "\n"
+            s = s + "        b.cb = by" + p + " + bh" + p + " - " + strconv.Itoa(ib) + "\n"
+            ' Its scrollbar, when it has one, keeps the last column.
+            DIM smax AS STRING = panelScrollMax(f, w, hs)
+            IF smax <> "0" THEN s = s + "        IF " + smax + " > 0 THEN b.cr = b.cr - 1\n"
+            ' Inside every container around it.
+            DIM anc AS []INTEGER
+            DIM ok AS BOOLEAN
+            anc, ok = liveAncestors(f, i)
+            DIM a AS INTEGER
+            FOR a = 0 TO LEN(anc) - 1
+                DIM axs AS STRING
+                DIM ays AS STRING
+                DIM aws AS STRING
+                DIM ahs AS STRING
+                axs, ays, aws, ahs = liveBox(f, anc[a], FALSE)
+                DIM al AS INTEGER
+                DIM at AS INTEGER
+                DIM ar AS INTEGER
+                DIM ab AS INTEGER
+                al, at, ar, ab = liveInsets(f.Widgets[anc[a]])
+                s = s + "        _dynClipTo(@b, " + axs + " + " + strconv.Itoa(al) + ", " + ays + " + " + strconv.Itoa(at) + ", " + axs + " + " + aws + " - " + strconv.Itoa(ar) + ", " + ays + " + " + ahs + " - " + strconv.Itoa(ab) + ")\n"
+            NEXT a
+            DIM hid AS STRING = liveStateExpr(f, i, "Hidden")
+            IF w.Kind = "TabStrip" THEN
+                IF hid <> "" THEN hid = hid + " OR "
+                hid = hid + "page <> m." + w.Name + "_Val"
+            END IF
+            IF hid <> "" THEN s = s + "        b.gone = (" + hid + ")\n"
+            DIM dis AS STRING = liveStateExpr(f, i, "Disabled")
+            IF dis <> "" THEN s = s + "        b.dis = (" + dis + ")\n"
+            s = s + "        RETURN b\n"
+            s = s + "    END IF\n"
+        END IF
+    NEXT i
+    s = s + "    _ = m\n"
+    s = s + "    RETURN b\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _dynScrollInto — scroll the container called name (and those around it)\n"
+    s = s + "' so that rows top .. top+rows-1 of its content are in view: the focus moved\n"
+    s = s + "' to a run-time widget there.\n"
+    s = s + "SUB _dynScrollInto(m AS POINTER TO Model, name AS STRING, top AS INTEGER, rows AS INTEGER)\n"
+    s = s + liveEmitHitDecls(f)
+    DIM d2 AS STRING = liveEmitHitDecls(f)
+    IF strings.Contains(d2, "_hitW") THEN s = s + "    _ = _hitW\n"
+    IF strings.Contains(d2, "_hitH") THEN s = s + "    _ = _hitH\n"
+    FOR i = 0 TO n - 1
+        DIM cw AS DesignWidget = f.Widgets[i]
+        IF liveContainerKind(cw.Kind) AND widgetLive(f, i) THEN
+            DIM cxs AS STRING
+            DIM cys AS STRING
+            DIM cws AS STRING
+            DIM chs AS STRING
+            cxs, cys, cws, chs = liveBox(f, i, FALSE)
+            _ = cxs
+            _ = cys
+            _ = cws
+            DIM cl AS INTEGER
+            DIM ct AS INTEGER
+            DIM cr AS INTEGER
+            DIM cb AS INTEGER
+            cl, ct, cr, cb = liveInsets(cw)
+            _ = cl
+            _ = cr
+            DIM cmax AS STRING = panelScrollMax(f, cw, chs)
+            s = s + "    IF name = " + qt + cw.Name + qt + " THEN\n"
+            IF cmax <> "0" THEN
+                s = s + "        m." + cw.Name + "_Scroll = _pnReveal(m." + cw.Name + "_Scroll, top, rows, " + chs + " - " + strconv.Itoa(ct + cb) + ", " + cmax + ")\n"
+            END IF
+            ' ...and its own rows inside the container around it.
+            DIM canc AS []INTEGER
+            DIM cok AS BOOLEAN
+            canc, cok = liveAncestors(f, i)
+            IF cok AND LEN(canc) > 0 THEN
+                s = s + "        _dynScrollInto(m, " + qt + f.Widgets[canc[0]].Name + qt + ", " + liveRelTop(f, i, canc, 0) + " + " + strconv.Itoa(ct) + " + top - m." + cw.Name + "_Scroll, rows)\n"
+            END IF
+            s = s + "    END IF\n"
+        END IF
+    NEXT i
+    s = s + "    _ = m\n"
+    s = s + "    _ = top\n"
+    s = s + "    _ = rows\n"
+    s = s + "END SUB\n"
+    s = s + "\n"
+    RETURN s
+END FUNCTION

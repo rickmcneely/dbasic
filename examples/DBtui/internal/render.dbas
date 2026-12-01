@@ -113,22 +113,6 @@ FUNCTION colorSwatchAt(mx AS INTEGER, my AS INTEGER) AS INTEGER
     RETURN rel * 16 + col
 END FUNCTION
 
-' makeBgSpacer — build a `w`x`h` rectangle of spaces, every row
-' painted with `style`'s background. Used to fill the gaps between
-' modal buttons (and the left/right strips of the button row) with
-' the modal's own bg, so no untreated terminal-default cells leak
-' through the multi-row layout.
-FUNCTION makeBgSpacer(style AS lipgloss.Style, w AS INTEGER, h AS INTEGER) AS STRING
-    IF w <= 0 OR h <= 0 THEN RETURN ""
-    DIM row AS STRING = style.Render(strings.Repeat(" ", w))
-    DIM lines AS []STRING
-    DIM i AS INTEGER
-    FOR i = 0 TO h - 1
-        lines = APPEND(lines, row)
-    NEXT i
-    RETURN strings.Join(lines, "\n")
-END FUNCTION
-
 ' renderModalButtonRow — flat right-justified [ Label ] [ Label ] row
 ' matching the FileDialog button style. Single row, focused button
 ' gets the #2d4f67 highlight.
@@ -749,25 +733,33 @@ END FUNCTION
 
 ' renderStatusBar — bottom row. Layout: status message on the left,
 ' optional cursor-position chip in the middle, key-hint strip on
-' the right. The status text truncates with an ellipsis when it
-' would overflow into the position/hints segments so those remain
-' readable at any width.
-FUNCTION renderStatusBar(width AS INTEGER, text AS STRING, pos AS STRING) AS STRING
+' the right. The message comes first: key hints are dropped from the
+' right to make room for it, and only when it still does not fit beside
+' the first hint is it cut off with an ellipsis. During a replace walk (`replacing`) the strip
+' shows the walk's own keys instead of the global ones.
+FUNCTION renderStatusBar(width AS INTEGER, text AS STRING, pos AS STRING, replacing AS BOOLEAN) AS STRING
     DIM barBg AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cMenuBg))
     DIM msgStyle AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cMenuBg)).Foreground(lipgloss.Color(cStatusFg)).Italic(TRUE)
     DIM posStyle AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cMenuBg)).Foreground(lipgloss.Color(cAccent)).Bold(TRUE)
 
-    ' Build the hint strip. Each cell is two spaces apart.
-    DIM hints AS STRING = ""
-    hints = hints + hintCell("F5", "Run")    + barBg.Render("  ")
-    hints = hints + hintCell("F8", "Check")  + barBg.Render("  ")
-    hints = hints + hintCell("F10", "Menu")  + barBg.Render("  ")
-    hints = hints + hintCell("F12", "Out")   + barBg.Render("  ")
-    hints = hints + hintCell("^S", "Save")   + barBg.Render("  ")
-    hints = hints + hintCell("^F", "Find")   + barBg.Render("  ")
-    hints = hints + hintCell("^O", "Open")   + barBg.Render("  ")
-    hints = hints + hintCell("^W", "Close")
-    DIM hintsW AS INTEGER = lipgloss.Width(hints)
+    ' The hint cells, most useful first: the message has the first call on
+    ' the row, and hints are dropped from the right until it fits.
+    DIM cells AS []STRING
+    IF replacing THEN
+        cells = APPEND(cells, hintCell("Enter", "Replace"))
+        cells = APPEND(cells, hintCell("N", "Skip"))
+        cells = APPEND(cells, hintCell("A", "All the rest"))
+        cells = APPEND(cells, hintCell("Esc", "Stop"))
+    ELSE
+        cells = APPEND(cells, hintCell("F5", "Run"))
+        cells = APPEND(cells, hintCell("F8", "Check"))
+        cells = APPEND(cells, hintCell("F10", "Menu"))
+        cells = APPEND(cells, hintCell("F12", "Out"))
+        cells = APPEND(cells, hintCell("^S", "Save"))
+        cells = APPEND(cells, hintCell("^F", "Find"))
+        cells = APPEND(cells, hintCell("^O", "Open"))
+        cells = APPEND(cells, hintCell("^W", "Close"))
+    END IF
 
     ' Position chip — rendered when caller passes a non-empty `pos`.
     DIM posCell AS STRING = ""
@@ -775,6 +767,21 @@ FUNCTION renderStatusBar(width AS INTEGER, text AS STRING, pos AS STRING) AS STR
         posCell = posStyle.Render(" " + pos + " ") + barBg.Render("  ")
     END IF
     DIM posW AS INTEGER = lipgloss.Width(posCell)
+
+    ' Each cell is two spaces from the next. Keep as many as leave room for
+    ' the whole message (the first one always stays).
+    DIM msgNeed AS INTEGER = lipgloss.Width(text) + 2
+    DIM hints AS STRING = ""
+    DIM hintsW AS INTEGER = 0
+    DIM hc AS INTEGER
+    FOR hc = 0 TO LEN(cells) - 1
+        DIM cell AS STRING = cells[hc]
+        IF hc > 0 THEN cell = barBg.Render("  ") + cell
+        IF hc > 0 AND width - (hintsW + lipgloss.Width(cell)) - posW - 1 < msgNeed THEN EXIT FOR
+        hints = hints + cell
+        hintsW = hintsW + lipgloss.Width(cell)
+    NEXT hc
+    ' Hints sit at the right edge: the message cell takes up the slack.
 
     ' Status message, truncated to the remaining width.
     DIM msgRaw AS STRING = " " + text + " "
@@ -873,8 +880,15 @@ FUNCTION renderTreeBody(m AS Model, innerW AS INTEGER, innerH AS INTEGER) AS STR
     FOR i = startI TO endI - 1
         DIM n AS TreeNode = m.TreeNodes[i]
         DIM indent AS STRING = strings.Repeat("  ", n.Depth)
+        ' A name too long for the pane is cut (with an ellipsis): a wrapped
+        ' row would make the pane taller than the window and push the status
+        ' bar off the screen. <project>_<form>.dbas names get long.
+        DIM shown AS STRING = n.Name
+        DIM room AS INTEGER = innerW - (3 + 2 * n.Depth)
+        IF room < 1 THEN room = 1
+        IF LEN(shown) > room THEN shown = strings.ToValidUTF8(Mid(shown, 1, room - 1), "") + "…"
         ' One-cell left inset so the tree text doesn't hug the border │.
-        DIM line   AS STRING = " " + indent + nodeGlyph(m, n) + " " + n.Name
+        DIM line   AS STRING = " " + indent + nodeGlyph(m, n) + " " + shown
         IF i = m.TreeSelected THEN
             lines = APPEND(lines, cursorStyle.Render(line))
         ELSEIF i = hoverRow THEN
@@ -911,7 +925,20 @@ FUNCTION tabLabel(m AS Model, i AS INTEGER) AS STRING
     IF i < 0 OR i >= LEN(m.Tabs) THEN RETURN ""
     DIM marker AS STRING = ""
     IF m.Tabs[i].Dirty THEN marker = "*"
-    RETURN marker + baseName(m.Tabs[i].Path)
+    RETURN marker + tabFileLabel(m, i)
+END FUNCTION
+
+' tabFileLabel — what tab `i` shows: its file's basename; for a form of a
+' project that has several forms open, the form's name after it, so the tabs
+' of one .dbproj can be told apart.
+FUNCTION tabFileLabel(m AS Model, i AS INTEGER) AS STRING
+    DIM name AS STRING = baseName(m.Tabs[i].Path)
+    IF m.Tabs[i].Kind <> "form" OR m.Tabs[i].Path = "" OR m.Tabs[i].FormName = "" THEN RETURN name
+    DIM j AS INTEGER
+    FOR j = 0 TO LEN(m.Tabs) - 1
+        IF j <> i AND m.Tabs[j].Kind = "form" AND m.Tabs[j].Path = m.Tabs[i].Path THEN RETURN name + ":" + m.Tabs[i].FormName
+    NEXT j
+    RETURN name
 END FUNCTION
 
 ' tabCellWidth — total visible cells one tab occupies on the caption
@@ -1059,6 +1086,23 @@ FUNCTION clipPropLine(s AS STRING, w AS INTEGER) AS STRING
     RETURN Mid(oneLine, 1, w - 1) + "…"
 END FUNCTION
 
+' toolItems — the Tools tab's rows, top to bottom: a label and the action a
+' click runs (through invokeAction, like a menu pick). One list feeds both
+' the render and the click hit-test so they cannot drift apart.
+FUNCTION toolItems() AS []CmdPaletteItem
+    DIM labels AS []STRING = strings.Split("New Form|Menu Editor|Check  F8|Run  F5|Find in Files|Go to Line|Command Palette|Quick Open|Keybindings|About", "|")
+    DIM actions AS []STRING = strings.Split("file.newform|tools.menueditor|run.check|run.run|edit.findinfiles|edit.goto|tools.cmdpalette|tools.quickopen|help.keys|help.about", "|")
+    DIM out AS []CmdPaletteItem
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(labels) - 1
+        DIM it AS CmdPaletteItem
+        it.Label = labels[i]
+        it.Action = actions[i]
+        out = APPEND(out, it)
+    NEXT i
+    RETURN out
+END FUNCTION
+
 FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigin AS INTEGER) AS STRING
     DIM dashStyle AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cBg)).Foreground(lipgloss.Color(cBorder))
     DIM tabStyle  AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cBg)).Foreground(lipgloss.Color(cAccent)).Bold(TRUE)
@@ -1108,17 +1152,17 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
     DIM listLines AS []STRING
     DIM li AS INTEGER
     IF m.RightTab = "tools" THEN
-        ' Tools panel — placeholder list of reusable design helpers.
-        ' For v1 just the FileDialog drop-in lives here; the real
-        ' tool palette grows once we wire codegen-side runtime tools.
-        DIM toolNames AS []STRING
-        toolNames = APPEND(toolNames, " ◆ FileDialog")
-        toolNames = APPEND(toolNames, "")
-        toolNames = APPEND(toolNames, "  (more tools coming)")
+        ' Tools panel — one clickable row per tool (toolItems); the click
+        ' is handled in Update (2.6). Hovered row highlights like the palette.
+        DIM tools AS []CmdPaletteItem = toolItems()
         FOR li = 0 TO listVisible - 1
             DIM toolTxt AS STRING = ""
-            IF li < LEN(toolNames) THEN toolTxt = toolNames[li]
-            listLines = APPEND(listLines, listRowStyle.Render(toolTxt))
+            IF li < LEN(tools) THEN toolTxt = " ◆ " + tools[li].Label
+            IF m.HoverY = listFirstY + li AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND li < LEN(tools) THEN
+                listLines = APPEND(listLines, listHoverStyle.Render(toolTxt))
+            ELSE
+                listLines = APPEND(listLines, listRowStyle.Render(toolTxt))
+            END IF
         NEXT li
     ELSEIF m.ViewMode = "form" THEN
         ' Widgets palette: the alphabetical kind list, scrolled by
@@ -1142,19 +1186,16 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
             END IF
         NEXT li
     ELSE
-        ' Outline: SUB / FUNCTION / TYPE from active buffer.
+        ' Outline: the buffer's top-level declarations, and the names of
+        ' the block the cursor is in (scope.dbas).
         DIM outline AS []OutlineEntry
         IF hasActiveTab(m) THEN
-            outline = scanOutline(m.Tabs[m.TabIdx].Editor.Lines)
+            outline = scopeOutline(m.Tabs[m.TabIdx].Editor.Lines, m.Tabs[m.TabIdx].Editor.Row)
         END IF
         FOR li = 0 TO listVisible - 1
             DIM txt AS STRING = ""
             IF li < LEN(outline) THEN
-                DIM mark AS STRING = "?"
-                IF outline[li].Kind = "SUB"      THEN mark = "S"
-                IF outline[li].Kind = "FUNCTION" THEN mark = "F"
-                IF outline[li].Kind = "TYPE"     THEN mark = "T"
-                txt = " " + mark + "  " + outline[li].Name
+                txt = outlineRowText(outline[li])
             END IF
             DIM rowY AS INTEGER = listFirstY + li
             IF m.HoverY = rowY AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND li < LEN(outline) THEN
@@ -1260,7 +1301,7 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
             END IF
             IF sw.Kind = "Dialog" THEN
                 DIM dlgK AS STRING = sw.DialogKind
-                IF dlgK = "" THEN dlgK = "confirm"
+                IF dlgK <> "input" AND dlgK <> "file" THEN dlgK = "confirm"
                 propRows = APPEND(propRows, "DlgKind " + dlgK)
                 IF dlgK = "confirm" THEN
                     propRows = APPEND(propRows, "Message " + sw.DialogMsg)
@@ -1269,14 +1310,26 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
                     propRows = APPEND(propRows, "Prompt  " + sw.DialogMsg)
                     propRows = APPEND(propRows, "Default " + sw.DialogDef)
                 ELSEIF dlgK = "file" THEN
-                    DIM fm AS STRING = sw.DialogMode
-                    IF fm = "" THEN fm = "open"
-                    propRows = APPEND(propRows, "Mode    " + fm)
-                    propRows = APPEND(propRows, "Mask    " + sw.DialogMask)
+                    DIM dlgMd AS STRING = "open"
+                    IF dialogIsSave(sw) THEN dlgMd = "save"
+                    propRows = APPEND(propRows, "Mode    " + dlgMd)
+                    DIM dlgDirL AS STRING = sw.DialogDir
+                    IF dlgDirL = "" THEN dlgDirL = "(current)"
+                    propRows = APPEND(propRows, "StartDir " + dlgDirL)
+                    DIM dlgMaskL AS STRING = sw.DialogMask
+                    IF dlgMaskL = "" THEN dlgMaskL = "(all files)"
+                    propRows = APPEND(propRows, "Filter  " + dlgMaskL)
+                    propRows = APPEND(propRows, "Hidden  " + yesNo(sw.DialogHidden))
+                    IF dlgMd = "save" THEN propRows = APPEND(propRows, "DefName " + sw.DialogDef)
                 END IF
             END IF
-            IF sw.Kind <> "Panel" THEN
-                propRows = APPEND(propRows, "Parent " + sw.Parent)
+            propRows = APPEND(propRows, "Parent " + sw.Parent)
+            ' On a TabStrip: the page (tab) the widget is on.
+            DIM pgHost AS INTEGER = tabHostIdx(m.Tabs[m.TabIdx].Form, sw.Parent)
+            IF pgHost >= 0 THEN
+                DIM pgLbl AS STRING = strconv.Itoa(sw.Page)
+                IF sw.Page >= 0 AND sw.Page < LEN(m.Tabs[m.TabIdx].Form.Widgets[pgHost].Items) THEN pgLbl = pgLbl + " (" + m.Tabs[m.TabIdx].Form.Widgets[pgHost].Items[sw.Page] + ")"
+                propRows = APPEND(propRows, "Page   " + pgLbl)
             END IF
             ' Universal anchor row (mirror propRowEditContext). Shows the
             ' nearest preset name for the widget's edge set.
@@ -1323,6 +1376,9 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
             DIM fwtLbl AS STRING = "(caption)"
             IF m.Tabs[m.TabIdx].Form.WinTitle <> "" THEN fwtLbl = m.Tabs[m.TabIdx].Form.WinTitle
             propRows = APPEND(propRows, "WinTtl " + fwtLbl)
+            ' Row 12: one form of several is shown over the form below (yes) or
+            ' in its place (no). Order MUST match formClickPropAt.
+            propRows = APPEND(propRows, "Overlay " + yesNo(m.Tabs[m.TabIdx].Form.Overlay))
             propRows = APPEND(propRows, "(click a widget to edit)")
         END IF
     ELSEIF hasActiveTab(m) THEN
@@ -1338,17 +1394,9 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
         DIM dirty AS STRING = "clean"
         IF m.Tabs[m.TabIdx].Dirty THEN dirty = "modified"
         propRows = APPEND(propRows, "State  " + dirty)
-        ' Enclosing SUB / FUNCTION / TYPE — walk the outline
-        ' backwards for the nearest decl at or above cursor row.
-        DIM outlineP AS []OutlineEntry = scanOutline(edLines)
-        DIM enclosing AS STRING = "(top-level)"
-        DIM oi AS INTEGER
-        FOR oi = LEN(outlineP) - 1 TO 0 STEP 0 - 1
-            IF outlineP[oi].Row <= edRow THEN
-                enclosing = outlineP[oi].Kind + " " + outlineP[oi].Name
-                EXIT FOR
-            END IF
-        NEXT oi
+        ' Enclosing SUB / FUNCTION / TYPE, by its span: past its END
+        ' line the cursor is at top level again.
+        DIM enclosing AS STRING = scopeEnclosing(edLines, edRow)
         ' Trim long names so they fit the pane.
         IF LEN(enclosing) > 22 THEN enclosing = Mid(enclosing, 1, 21) + "…"
         propRows = APPEND(propRows, "In     " + enclosing)

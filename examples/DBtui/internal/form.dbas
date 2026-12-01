@@ -1,15 +1,21 @@
 ' =========================================================================
-' Form designer — visual canvas + palette + hit-test + drag.
+' form.dbas — the form designer and the code generator.
 '
-' v1 scope:
-'   - Single in-memory Form on Model.
-'   - Four widget kinds: Button / Label / TextInput / Checkbox.
-'   - Click palette item → append widget at canvas (2, 1).
-'   - Click widget on canvas → select.
-'   - Drag selected widget → move (DragMode = "formMove").
-'   - Selected widget highlighted; properties shown in right pane.
+' Designer (first part of the file): the palette of 19 widget kinds
+' (formKindByIdx), adding / selecting / deleting widgets, the design canvas
+' render (renderFormCanvas, via each kind's widgetVisibleLines), project
+' load / save (.dbproj, one or more forms), and the Properties panel's edit
+' rows (propRowEditContext).
 '
-' Persistence + codegen come in a follow-up.
+' Generator (generateFormPrelude onward): turns a DesignForm into the
+' generated half of its .dbas — a bubbletea Model / Update / View / Main with
+' every widget composed as a lipgloss layer. mergeFormDbas joins it to the
+' user's half (below the DBTUI:USER marker), which generateUserStubs extends
+' with a stub for each handler the form needs. The per-kind emitters live in
+' internal/widgets/*.dbas; the opt-in events, helpers and the geometry of
+' widgets inside a Panel / on a TabStrip page in internal/live.dbas. A
+' project with several forms is joined into one program by
+' internal/multiform.dbas, which runs this generator once per form.
 ' =========================================================================
 
 CONST formPaletteKinds AS INTEGER = 19  ' Button, Canvas, Label, TextInput,
@@ -132,10 +138,130 @@ SUB formAddWidget(m AS POINTER TO Model, kind AS STRING)
     w.X = 2
     w.Y = 1 + LEN(m.Tabs[m.TabIdx].Form.Widgets)
     IF w.Y < 1 THEN w.Y = 1
+    m.Status = "added " + w.Name
+    ' Dropped on a TabStrip: with a TabStrip selected (or a widget already on
+    ' one of its pages) the new widget joins the page that TabStrip is showing.
+    DIM host AS INTEGER = m.Tabs[m.TabIdx].SelWidget
+    IF LEN(formSelected(m)) = 1 AND host >= 0 AND host < LEN(m.Tabs[m.TabIdx].Form.Widgets) AND kind <> "Dialog" THEN
+        IF m.Tabs[m.TabIdx].Form.Widgets[host].Kind <> "TabStrip" THEN host = tabHostIdx(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].Form.Widgets[host].Parent)
+        IF host >= 0 THEN
+            DIM hw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[host]
+            DIM hl AS INTEGER
+            DIM ht AS INTEGER
+            DIM hr AS INTEGER
+            DIM hb AS INTEGER
+            hl, ht, hr, hb = liveInsets(hw)
+            _ = hr
+            w.Parent = hw.Name
+            w.Page = designTabSel(hw)
+            w.X = hw.X + hl + 1
+            ' The first row of the page no widget of that page is on yet.
+            w.Y = hw.Y + ht
+            DIM hrow AS INTEGER
+            FOR hrow = hw.Y + hw.H - hb - 1 TO hw.Y + ht STEP 0 - 1
+                DIM taken AS BOOLEAN = FALSE
+                DIM hc AS INTEGER
+                FOR hc = 0 TO LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1
+                    DIM pc AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[hc]
+                    IF pc.Parent = hw.Name AND livePage(m.Tabs[m.TabIdx].Form, hc, host) = w.Page AND hrow >= pc.Y AND hrow < pc.Y + pc.H THEN taken = TRUE
+                NEXT hc
+                IF NOT taken THEN w.Y = hrow
+            NEXT hrow
+            m.Status = "added " + w.Name + " to " + hw.Name + " page " + strconv.Itoa(w.Page)
+        END IF
+    END IF
     m.Tabs[m.TabIdx].Form.Widgets = APPEND(m.Tabs[m.TabIdx].Form.Widgets, w)
     m.Tabs[m.TabIdx].SelWidget = LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1
-    m.Status = "added " + w.Name
+    m.Tabs[m.TabIdx].SelSet = NIL
 END SUB
+
+' --- TabStrip pages in the designer ------------------------------------
+
+' tabHostIdx — index of the TabStrip called `name`, or -1.
+FUNCTION tabHostIdx(f AS DesignForm, name AS STRING) AS INTEGER
+    IF name = "" THEN RETURN 0 - 1
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Kind = "TabStrip" AND f.Widgets[i].Name = name THEN RETURN i
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
+' designTabSel — the page a TabStrip shows in the designer: its Active tab,
+' kept inside the tabs it really has.
+FUNCTION designTabSel(w AS DesignWidget) AS INTEGER
+    DIM sel AS INTEGER = w.Selected
+    IF sel > LEN(w.Items) - 1 THEN sel = LEN(w.Items) - 1
+    IF sel < 0 THEN sel = 0
+    RETURN sel
+END FUNCTION
+
+' designHidden — is widget i out of sight in the designer: on a TabStrip page
+' other than the one that TabStrip is showing, or inside a container that is?
+FUNCTION designHidden(f AS DesignForm, i AS INTEGER) AS BOOLEAN
+    DIM cur AS INTEGER = i
+    DIM hops AS INTEGER = 0
+    DO WHILE f.Widgets[cur].Parent <> "" AND hops < 8
+        DIM pi AS INTEGER = liveParentIdx(f, cur)
+        IF pi < 0 THEN RETURN FALSE
+        IF f.Widgets[pi].Kind = "TabStrip" THEN
+            IF livePage(f, cur, pi) <> designTabSel(f.Widgets[pi]) THEN RETURN TRUE
+        END IF
+        cur = pi
+        hops = hops + 1
+    LOOP
+    RETURN FALSE
+END FUNCTION
+
+' designDrawOrder — widget indices back-to-front for the design canvas: a
+' container before its children (they draw inside it, as at run time), then
+' any widget whose Parent names nothing (still shown, so it can be fixed).
+FUNCTION designDrawOrder(f AS DesignForm) AS []INTEGER
+    DIM front AS []INTEGER = liveHitOrder(f)
+    DIM order AS []INTEGER
+    DIM seen AS []BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        seen = APPEND(seen, FALSE)
+    NEXT i
+    FOR i = LEN(front) - 1 TO 0 STEP 0 - 1
+        order = APPEND(order, front[i])
+        seen[front[i]] = TRUE
+    NEXT i
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF NOT seen[i] THEN order = APPEND(order, i)
+    NEXT i
+    RETURN order
+END FUNCTION
+
+' formWithDescendants — `sel` plus every widget inside a selected container
+' (to any depth), so moving a Panel or TabStrip carries its contents — the
+' hidden pages' too.
+FUNCTION formWithDescendants(f AS DesignForm, sel AS []INTEGER) AS []INTEGER
+    DIM out AS []INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(sel) - 1
+        out = APPEND(out, sel[i])
+    NEXT i
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM anc AS []INTEGER
+        DIM ok AS BOOLEAN
+        anc, ok = liveAncestors(f, i)
+        _ = ok
+        DIM inside AS BOOLEAN = FALSE
+        DIM listed AS BOOLEAN = FALSE
+        DIM a AS INTEGER
+        DIM q AS INTEGER
+        FOR q = 0 TO LEN(sel) - 1
+            IF sel[q] = i THEN listed = TRUE
+            FOR a = 0 TO LEN(anc) - 1
+                IF anc[a] = sel[q] THEN inside = TRUE
+            NEXT a
+        NEXT q
+        IF inside AND NOT listed THEN out = APPEND(out, i)
+    NEXT i
+    RETURN out
+END FUNCTION
 
 ' formDeleteSelected — drop the currently-selected widget.
 ' --- Selection helpers (single + multi) --------------------------------
@@ -253,73 +379,10 @@ FUNCTION treeLabel(item AS STRING) AS STRING
     RETURN Mid(item, d + 1, LEN(item) - d)
 END FUNCTION
 
-' statusBarText joins StatusBar segments with │ for display.
-' menubarTitles renders a Menubar's depth-0 entries as a " title "
-' strip (design-time, no active highlight). Both shared by the canvas.
+' statusBarText joins StatusBar segments with │ for display (shared by the
+' design canvas and the codegen).
 FUNCTION statusBarText(items AS []STRING) AS STRING
     RETURN strings.Join(items, " │ ")
-END FUNCTION
-
-FUNCTION menubarTitles(items AS []STRING) AS STRING
-    DIM bar AS STRING = ""
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(items) - 1
-        IF treeDepth(items[i]) = 0 THEN bar = bar + " " + treeLabel(items[i]) + " "
-    NEXT i
-    RETURN bar
-END FUNCTION
-
-' Menubar Items decode (codegen-side). A depth-0 entry is a menu
-' title; the depth-1 entries after it are its items.
-FUNCTION menubarMenuCount(items AS []STRING) AS INTEGER
-    DIM c AS INTEGER = 0
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(items) - 1
-        IF treeDepth(items[i]) = 0 THEN c = c + 1
-    NEXT i
-    RETURN c
-END FUNCTION
-
-FUNCTION menubarTitleAt(items AS []STRING, k AS INTEGER) AS STRING
-    DIM c AS INTEGER = 0
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(items) - 1
-        IF treeDepth(items[i]) = 0 THEN
-            IF c = k THEN RETURN treeLabel(items[i])
-            c = c + 1
-        END IF
-    NEXT i
-    RETURN ""
-END FUNCTION
-
-FUNCTION menubarItemsAt(items AS []STRING, k AS INTEGER) AS []STRING
-    DIM out AS []STRING
-    DIM c AS INTEGER = 0 - 1
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(items) - 1
-        IF treeDepth(items[i]) = 0 THEN
-            c = c + 1
-        ELSEIF c = k THEN
-            out = APPEND(out, treeLabel(items[i]))
-        END IF
-    NEXT i
-    RETURN out
-END FUNCTION
-
-' menubarColAt — column offset of the k-th title within the title bar,
-' where each title occupies width(label)+2 cells.
-FUNCTION menubarColAt(items AS []STRING, k AS INTEGER) AS INTEGER
-    DIM col AS INTEGER = 0
-    DIM c AS INTEGER = 0
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(items) - 1
-        IF treeDepth(items[i]) = 0 THEN
-            IF c = k THEN RETURN col
-            col = col + lipgloss.Width(treeLabel(items[i])) + 2
-            c = c + 1
-        END IF
-    NEXT i
-    RETURN col
 END FUNCTION
 
 ' =========================================================================
@@ -353,50 +416,11 @@ FUNCTION menuTopTitles(nodes AS []MenuNode) AS STRING
     RETURN bar
 END FUNCTION
 
-' menuChildIdxs — indices of the DIRECT children of the node at parentIdx.
-' Pass parentIdx < 0 to get the top-level (Depth = 0) node indices. Direct
-' children are nodes exactly one level deeper in the run that follows,
-' stopping at the first node at parentIdx's depth or shallower.
-FUNCTION menuChildIdxs(nodes AS []MenuNode, parentIdx AS INTEGER) AS []INTEGER
-    DIM out AS []INTEGER
-    IF parentIdx < 0 THEN
-        DIM t AS INTEGER
-        FOR t = 0 TO LEN(nodes) - 1
-            IF nodes[t].Depth = 0 THEN out = APPEND(out, t)
-        NEXT t
-        RETURN out
-    END IF
-    IF parentIdx >= LEN(nodes) THEN RETURN out
-    DIM pd AS INTEGER = nodes[parentIdx].Depth
-    DIM i AS INTEGER
-    FOR i = parentIdx + 1 TO LEN(nodes) - 1
-        IF nodes[i].Depth <= pd THEN RETURN out
-        IF nodes[i].Depth = pd + 1 THEN out = APPEND(out, i)
-    NEXT i
-    RETURN out
-END FUNCTION
-
 ' menuIsSubmenu — TRUE if the node at idx has children (the next node is
 ' deeper), i.e. it opens a submenu rather than firing a handler.
 FUNCTION menuIsSubmenu(nodes AS []MenuNode, idx AS INTEGER) AS BOOLEAN
     IF idx < 0 OR idx + 1 >= LEN(nodes) THEN RETURN FALSE
     RETURN nodes[idx + 1].Depth > nodes[idx].Depth
-END FUNCTION
-
-' menuColAt — column offset of the k-th top-level title within the bar,
-' where each title occupies width(caption)+2 cells (matches menuTopTitles).
-FUNCTION menuColAt(nodes AS []MenuNode, k AS INTEGER) AS INTEGER
-    DIM col AS INTEGER = 0
-    DIM c AS INTEGER = 0
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(nodes) - 1
-        IF nodes[i].Depth = 0 AND NOT nodes[i].IsSep THEN
-            IF c = k THEN RETURN col
-            col = col + lipgloss.Width(nodes[i].Caption) + 2
-            c = c + 1
-        END IF
-    NEXT i
-    RETURN col
 END FUNCTION
 
 ' menuSanitizeIdent — keep only [A-Za-z0-9] from s, title-casing each word
@@ -479,6 +503,34 @@ FUNCTION menuFromDashItems(items AS []STRING) AS []MenuNode
         out = APPEND(out, nd)
     NEXT i
     RETURN out
+END FUNCTION
+
+' parentProblem — why widget i of form f cannot have `name` as its Parent,
+' or "" when it can. A widget whose Parent is not a Panel or TabStrip (or
+' that is its own ancestor) is left out of the generated program entirely,
+' so the designer refuses to store one.
+FUNCTION parentProblem(f AS DesignForm, i AS INTEGER, name AS STRING) AS STRING
+    IF name = "" THEN RETURN ""
+    IF name = f.Widgets[i].Name THEN RETURN "a widget cannot be its own Parent"
+    DIM p AS INTEGER = 0 - 1
+    DIM j AS INTEGER
+    FOR j = 0 TO LEN(f.Widgets) - 1
+        IF liveContainerKind(f.Widgets[j].Kind) AND f.Widgets[j].Name = name THEN p = j
+    NEXT j
+    IF p < 0 THEN RETURN "no Panel or TabStrip named '" + name + "' on this form"
+    ' Walk up from the proposed Panel: it must not lead back to widget i.
+    DIM hops AS INTEGER = 0
+    DO WHILE f.Widgets[p].Parent <> "" AND hops < 16
+        IF f.Widgets[p].Parent = f.Widgets[i].Name THEN RETURN "'" + name + "' is already inside " + f.Widgets[i].Name
+        DIM up AS INTEGER = 0 - 1
+        FOR j = 0 TO LEN(f.Widgets) - 1
+            IF liveContainerKind(f.Widgets[j].Kind) AND f.Widgets[j].Name = f.Widgets[p].Parent THEN up = j
+        NEXT j
+        IF up < 0 THEN EXIT DO
+        p = up
+        hops = hops + 1
+    LOOP
+    RETURN ""
 END FUNCTION
 
 ' panelContentBottom — the lowest (Y + H) among a Panel's children, in
@@ -564,28 +616,7 @@ FUNCTION widgetVisibleLines(w AS DesignWidget) AS []STRING
     ELSEIF w.Kind = "TextArea" THEN
         lines = textAreaVisibleLines(w)
     ELSEIF w.Kind = "PropGrid" THEN
-        ' One row per key/value pair: ▶ cursor marker + key padded to a
-        ' half-width column + │ separator + value. Capped at H.
-        DIM gh AS INTEGER = w.H
-        IF gh < 1 THEN gh = 1
-        DIM keyW AS INTEGER = (w.W - 4) / 2
-        IF keyW < 1 THEN keyW = 1
-        DIM gri AS INTEGER
-        FOR gri = 0 TO gh - 1
-            DIM gline AS STRING = ""
-            IF gri < LEN(w.Items) THEN
-                DIM gk AS STRING = propKey(w.Items[gri])
-                DIM gv AS STRING = propVal(w.Items[gri])
-                IF lipgloss.Width(gk) > keyW THEN gk = Mid(gk, 1, keyW)
-                IF lipgloss.Width(gk) < keyW THEN gk = gk + strings.Repeat(" ", keyW - lipgloss.Width(gk))
-                DIM gmark AS STRING = "  "
-                IF gri = w.Selected THEN gmark = "▶ "
-                gline = gmark + gk + "│ " + gv
-            END IF
-            IF lipgloss.Width(gline) > w.W THEN gline = Mid(gline, 1, w.W)
-            IF lipgloss.Width(gline) < w.W THEN gline = gline + strings.Repeat(" ", w.W - lipgloss.Width(gline))
-            lines = APPEND(lines, gline)
-        NEXT gri
+        lines = propGridVisibleLines(w)
     ELSEIF w.Kind = "Panel" THEN
         lines = panelVisibleLines(w)
     ELSEIF w.Kind = "Canvas" THEN
@@ -643,15 +674,19 @@ END FUNCTION
 ' later (drawn-on-top) widgets win.
 FUNCTION formWidgetAt(m AS Model, cx AS INTEGER, cy AS INTEGER) AS INTEGER
     IF NOT hasActiveTab(m) THEN RETURN 0 - 1
-    DIM i AS INTEGER
-    FOR i = LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1 TO 0 STEP 0 - 1
+    ' Front-to-back in the order the canvas paints them; a widget on a
+    ' TabStrip page that is not showing is not there to be clicked.
+    DIM order AS []INTEGER = designDrawOrder(m.Tabs[m.TabIdx].Form)
+    DIM q AS INTEGER
+    FOR q = LEN(order) - 1 TO 0 STEP 0 - 1
+        DIM i AS INTEGER = order[q]
         DIM x0 AS INTEGER
         DIM y0 AS INTEGER
         DIM x1 AS INTEGER
         DIM y1 AS INTEGER
         x0, y0, x1, y1 = widgetBox(m.Tabs[m.TabIdx].Form.Widgets[i])
-        IF cx >= x0 AND cx < x1 AND cy >= y0 AND cy < y1 THEN RETURN i
-    NEXT i
+        IF cx >= x0 AND cx < x1 AND cy >= y0 AND cy < y1 AND NOT designHidden(m.Tabs[m.TabIdx].Form, i) THEN RETURN i
+    NEXT q
     RETURN 0 - 1
 END FUNCTION
 
@@ -666,6 +701,18 @@ END FUNCTION
 
 ' renderFormCanvas — middle-pane body when ViewMode = "form".
 ' Renders the title row then paints each widget at its (X, Y).
+' designColorStyle — `base` recoloured the way the generated program draws
+' the cells of widget `owner` (-1 = bare form): the widget's FgColor /
+' BgColor, else the form's, else the designer's own.
+FUNCTION designColorStyle(f AS DesignForm, owner AS INTEGER, base AS lipgloss.Style) AS lipgloss.Style
+    DIM fg AS STRING = f.FgColor
+    DIM bg AS STRING = f.BgColor
+    IF owner >= 0 AND owner < LEN(f.Widgets) THEN fg, bg = widgetColors(f, f.Widgets[owner])
+    IF fg <> "" THEN base = base.Foreground(lipgloss.Color(fg))
+    IF bg <> "" THEN base = base.Background(lipgloss.Color(bg))
+    RETURN base
+END FUNCTION
+
 FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS STRING
     ' No active tab → return a blank canvas instead of crashing.
     IF NOT hasActiveTab(m) THEN
@@ -700,6 +747,16 @@ FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS ST
         NEXT c
         selGrid = APPEND(selGrid, srow)
     NEXT r
+    ' Per-cell owner: the widget drawn there (-1 = bare form), so each cell
+    ' can be shown in that widget's designed colours.
+    DIM ownGrid AS [][]INTEGER
+    FOR r = 0 TO gridH - 1
+        DIM orow AS []INTEGER
+        FOR c = 0 TO width - 1
+            orow = APPEND(orow, 0 - 1)
+        NEXT c
+        ownGrid = APPEND(ownGrid, orow)
+    NEXT r
     ' Paint widgets. Multi-row widgets (ListBox, vertical ScrollBar)
     ' return one string per row via widgetVisibleLines.
     '
@@ -708,10 +765,16 @@ FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS ST
     ' splitting on bytes would store half-glyphs in adjacent grid
     ' slots and visually shorten the rendered row, letting the
     ' terminal-default bg leak through at the right edge.
-    DIM wi AS INTEGER
-    FOR wi = 0 TO LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1
+    ' Painted back-to-front with a container before its children, and without
+    ' the widgets on TabStrip pages that are not showing.
+    DIM drawOrder AS []INTEGER = designDrawOrder(m.Tabs[m.TabIdx].Form)
+    DIM wq AS INTEGER
+    FOR wq = 0 TO LEN(drawOrder) - 1
+        DIM wi AS INTEGER = drawOrder[wq]
         DIM w AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[wi]
         DIM rows AS []STRING = widgetVisibleLines(w)
+        IF liveTabDesigned(m.Tabs[m.TabIdx].Form, wi) THEN rows = tabStripDesignLines(w, TRUE)
+        IF designHidden(m.Tabs[m.TabIdx].Form, wi) THEN rows = NIL
         DIM isSel AS BOOLEAN = formIsSelected(@m, wi)
         DIM rj AS INTEGER
         FOR rj = 0 TO LEN(rows) - 1
@@ -737,20 +800,22 @@ FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS ST
                 DIM pRow AS INTEGER = w.Y + rj
                 IF pRow >= 0 AND pRow < gridH AND pCol >= 0 AND pCol < width THEN
                     grid[pRow][pCol] = cell
+                    ownGrid[pRow][pCol] = wi
                     IF isSel THEN selGrid[pRow][pCol] = TRUE
                 END IF
                 bx = bx + nb
                 cellCol = cellCol + 1
             LOOP
         NEXT rj
-    NEXT wi
+    NEXT wq
     ' Resize handle — a ◢ glyph at the selected widget's bottom-right cell.
     ' Dragging it (DragMode "formResize") changes the widget's W/H.
     IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
         DIM hsw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
         DIM hRow AS INTEGER = hsw.Y + hsw.H - 1
         DIM hCol AS INTEGER = hsw.X + hsw.W - 1
-        IF hRow >= 0 AND hRow < gridH AND hCol >= 0 AND hCol < width THEN
+        ' (Not for a widget on a TabStrip page that is not showing.)
+        IF hRow >= 0 AND hRow < gridH AND hCol >= 0 AND hCol < width AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) THEN
             grid[hRow][hCol] = "◢"
             selGrid[hRow][hCol] = TRUE
         END IF
@@ -790,25 +855,28 @@ FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS ST
         DIM out AS STRING = ""
         DIM runBuf AS STRING = ""
         DIM runIsSel AS BOOLEAN = FALSE
+        DIM runOwner AS INTEGER = 0 - 1
         FOR c = 0 TO width - 1
             DIM ch AS STRING = grid[r][c]
             DIM cellSel AS BOOLEAN = selGrid[r][c]
-            IF cellSel <> runIsSel AND runBuf <> "" THEN
+            ' A run ends where the selection or the owning widget changes.
+            IF (cellSel <> runIsSel OR ownGrid[r][c] <> runOwner) AND runBuf <> "" THEN
                 IF runIsSel THEN
                     out = out + selStyle.Render(runBuf)
                 ELSE
-                    out = out + widStyle.Render(runBuf)
+                    out = out + designColorStyle(m.Tabs[m.TabIdx].Form, runOwner, widStyle).Render(runBuf)
                 END IF
                 runBuf = ""
             END IF
             runIsSel = cellSel
+            runOwner = ownGrid[r][c]
             runBuf = runBuf + ch
         NEXT c
         IF runBuf <> "" THEN
             IF runIsSel THEN
                 out = out + selStyle.Render(runBuf)
             ELSE
-                out = out + widStyle.Render(runBuf)
+                out = out + designColorStyle(m.Tabs[m.TabIdx].Form, runOwner, widStyle).Render(runBuf)
             END IF
         END IF
         _ = cellBg
@@ -955,16 +1023,37 @@ SUB writeProjectToDisk(path AS STRING, proj AS Project, status AS POINTER TO STR
     ^status = fmt.Sprintf("saved project %s (%d bytes, %d forms)", path, LEN(data), LEN(proj.Forms))
 END SUB
 
-' addFormToActiveProject — append a fresh DesignForm to the project
-' owned by the active tab, save the project to disk, and open the
-' new form in its own tab. Auto-names the new form frmN where N is
-' the next free index. When the active tab isn't a saved form,
-' falls back to newUntitledForm.
+' addFormToActiveProject — New Form on a saved project. With a second form
+' the project changes shape: one file per form, every generated name
+' prefixed with its form's name, and a program file that joins them
+' (multiform.dbas). Adding a form therefore asks first, saying what will
+' change — no silent surprise — and addFormConfirmed does the work. When the active tab isn't a saved form,
+' falls back to newUntitledForm (a new single-form project).
 SUB addFormToActiveProject(m AS POINTER TO Model)
     IF NOT hasActiveTab(^m) OR m.Tabs[m.TabIdx].Kind <> "form" OR m.Tabs[m.TabIdx].Path = "" THEN
         newUntitledForm(m)
         RETURN
     END IF
+    DIM msg AS STRING = ""
+    msg = msg + "A project with several forms is still one\n"
+    msg = msg + "program. Each form gets its own file,\n"
+    msg = msg + "<project>_<form>.dbas, and its names start with\n"
+    msg = msg + "the form's name: frmStart_btnGo_Click,\n"
+    msg = msg + "frmStart_Form_Load. Show<Form>() opens a form\n"
+    msg = msg + "on top of the current one, Close<Form>() closes\n"
+    msg = msg + "it again.\n"
+    msg = msg + "\n"
+    msg = msg + "The first form's code moves with it: its .dbas\n"
+    msg = msg + "is copied to the new per-form file name, and\n"
+    msg = msg + "the next F5 renames its handlers."
+    showModal(m, "Add Form", msg, "Add Form,Cancel", "addform")
+END SUB
+
+' addFormConfirmed — append a fresh DesignForm to the project owned by the
+' active tab, save the project to disk, and open the new form in its own
+' tab. Auto-names the new form frmN where N is the next free index.
+SUB addFormConfirmed(m AS POINTER TO Model)
+    IF NOT hasActiveTab(^m) OR m.Tabs[m.TabIdx].Kind <> "form" OR m.Tabs[m.TabIdx].Path = "" THEN RETURN
     DIM path AS STRING = m.Tabs[m.TabIdx].Path
     DIM proj AS Project
     DIM pok  AS BOOLEAN
@@ -990,9 +1079,25 @@ SUB addFormToActiveProject(m AS POINTER TO Model)
     DIM nf AS DesignForm
     nf.Name  = cand
     nf.Title = cand
+    ' Going from one form to two renames the first form's partner file
+    ' (<stem>.dbas -> <stem>_<form>.dbas). Carry its handlers over, or the
+    ' next F5 would start that form from empty stubs. Copied, never moved.
+    DIM carried AS STRING = ""
+    IF LEN(proj.Forms) = 1 THEN
+        DIM oldDbas AS STRING = formOutputPath(path, proj.Forms[0].Name, 1)
+        DIM newDbas AS STRING = formOutputPath(path, proj.Forms[0].Name, 2)
+        IF fileIsRegular(oldDbas) AND NOT fileIsRegular(newDbas) THEN
+            DIM cdata AS BYTES
+            DIM cerr AS ERROR
+            cdata, cerr = os.ReadFile(oldDbas)
+            IF cerr = NIL THEN cerr = os.WriteFile(newDbas, cdata, 0644)
+            IF cerr = NIL THEN carried = " — " + baseName(oldDbas) + " copied to " + baseName(newDbas)
+        END IF
+    END IF
     proj.Forms = APPEND(proj.Forms, nf)
     writeProjectToDisk(path, proj, @m.Status)
     openFormTab(m, path, proj, cand)
+    m.Status = "added form " + cand + " (its file: " + baseName(formOutputPath(path, cand, 2)) + ")" + carried
 END SUB
 
 ' loadFormFromDisk — read the .dbproj at `path`, pick the start form
@@ -1030,8 +1135,33 @@ SUB loadFormFromDisk(m AS POINTER TO Model, path AS STRING)
     END IF
     DIM startName AS STRING = proj.StartForm
     IF startName = "" THEN startName = proj.Forms[0].Name
+    ' A project with several forms opens with a tab for each of them, the
+    ' start form in front (opening one that is already open only goes to it).
+    IF LEN(proj.Forms) > 1 THEN
+        DIM ofi AS INTEGER
+        FOR ofi = 0 TO LEN(proj.Forms) - 1
+            IF proj.Forms[ofi].Name <> startName THEN openFormTab(m, path, proj, proj.Forms[ofi].Name)
+        NEXT ofi
+    END IF
     openFormTab(m, path, proj, startName)
 END SUB
+
+' formNameForDbas — the form of the project at projPath whose partner file
+' is dbasPath; "" when it is no form's file (the program file of a multi-form
+' project, say).
+FUNCTION formNameForDbas(projPath AS STRING, dbasPath AS STRING) AS STRING
+    DIM proj AS Project
+    DIM pok AS BOOLEAN
+    DIM why AS STRING
+    proj, pok, why = readProjectFromDisk(projPath)
+    _ = why
+    IF NOT pok THEN RETURN ""
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(proj.Forms) - 1
+        IF formOutputPath(projPath, proj.Forms[i].Name, LEN(proj.Forms)) = dbasPath THEN RETURN proj.Forms[i].Name
+    NEXT i
+    RETURN ""
+END FUNCTION
 
 ' openFormTab — shared by loadFormFromDisk and (future) tree-click /
 ' New Form. If a tab is already editing (path, formName), focus it
@@ -1133,9 +1263,23 @@ FUNCTION toggleFormCode(m AS POINTER TO Model) AS tea.Cmd
                 RETURN openFile(m, partner)
             END IF
         ELSE
-            DIM projPath AS STRING = siblingProjForDbas(m, m.Tabs[m.TabIdx].Path)
+            DIM tfcPath AS STRING = m.Tabs[m.TabIdx].Path
+            DIM projPath AS STRING = siblingProjForDbas(m, tfcPath)
+            ' A form file of a multi-form project (<stem>_<form>.dbas) pairs
+            ' with <stem>.dbproj even when no form tab is open yet.
+            IF projPath = "" AND programPathFor(tfcPath) <> tfcPath THEN projPath = strings.TrimSuffix(programPathFor(tfcPath), ".dbas") + ".dbproj"
             IF projPath <> "" THEN
                 loadFormFromDisk(m, projPath)
+                ' ...and with its own form, not the project's start form.
+                DIM tfcForm AS STRING = formNameForDbas(projPath, tfcPath)
+                IF tfcForm <> "" THEN
+                    DIM tfcProj AS Project
+                    DIM tfcOk AS BOOLEAN
+                    DIM tfcWhy AS STRING
+                    tfcProj, tfcOk, tfcWhy = readProjectFromDisk(projPath)
+                    _ = tfcWhy
+                    IF tfcOk THEN openFormTab(m, projPath, tfcProj, tfcForm)
+                END IF
                 invalidateEditorCache(m)
                 RETURN NIL
             END IF
@@ -1226,19 +1370,7 @@ END SUB
 ' Row order MUST match the renderer in renderRightPane. Standard
 ' rows 0-4 are the same for every kind; rows 5+ are kind-specific
 ' and walked by a cursor so each kind gets a tight, dense layout.
-' formHasColors — TRUE when the form or any of its widgets sets a color,
-' so codegen knows whether to emit the overlayFocusC helper and the
-' colored render path. All-empty forms keep the plain output.
-FUNCTION formHasColors(f AS DesignForm) AS BOOLEAN
-    IF f.FgColor <> "" OR f.BgColor <> "" THEN RETURN TRUE
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(f.Widgets) - 1
-        IF f.Widgets[i].FgColor <> "" OR f.Widgets[i].BgColor <> "" THEN RETURN TRUE
-    NEXT i
-    RETURN FALSE
-END FUNCTION
-
-FUNCTION propRowEditContext(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING, STRING, STRING)
+FUNCTION propRowEditContext(f AS DesignForm, w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING, STRING, STRING)
     IF rowIdx = 1 THEN RETURN "Edit Name", "Name:", w.Name, "wprop:name"
     IF rowIdx = 2 THEN RETURN "Edit Text", "Text:", w.Text, "wprop:text"
     IF rowIdx = 3 THEN RETURN "Edit Position", "X, Y:", fmt.Sprintf("%d, %d", w.X, w.Y), "wprop:pos"
@@ -1340,8 +1472,10 @@ FUNCTION propRowEditContext(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, ST
         cursor = cursor + 1
     END IF
     IF w.Kind = "Dialog" THEN
+        ' Three kinds exist; anything else in an old project runs (and so is
+        ' shown) as a confirm dialog.
         DIM dlgK AS STRING = w.DialogKind
-        IF dlgK = "" THEN dlgK = "confirm"
+        IF dlgK <> "input" AND dlgK <> "file" THEN dlgK = "confirm"
         IF rowIdx = cursor THEN RETURN "Edit Dialog Kind", "confirm | input | file:", dlgK, "wprop:dialogkind"
         cursor = cursor + 1
         IF dlgK = "confirm" THEN
@@ -1353,17 +1487,32 @@ FUNCTION propRowEditContext(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, ST
             cursor = cursor + 1
             IF rowIdx = cursor THEN RETURN "Edit Default", "Default value:", w.DialogDef, "wprop:dialogdef"
         ELSEIF dlgK = "file" THEN
-            DIM fm2 AS STRING = w.DialogMode
-            IF fm2 = "" THEN fm2 = "open"
-            IF rowIdx = cursor THEN RETURN "Edit Mode", "open | save:", fm2, "wprop:dialogmode"
+            ' A file picker: Open or Save, where it starts, what it offers.
+            DIM dlgMd AS STRING = "open"
+            IF dialogIsSave(w) THEN dlgMd = "save"
+            IF rowIdx = cursor THEN RETURN "Edit Mode", "open | save:", dlgMd, "wprop:dialogmode"
             cursor = cursor + 1
-            IF rowIdx = cursor THEN RETURN "Edit Mask", "Glob, e.g. *.dbas:", w.DialogMask, "wprop:dialogmask"
+            IF rowIdx = cursor THEN RETURN "Edit Start Dir", "directory (blank = current):", w.DialogDir, "wprop:dialogdir"
+            cursor = cursor + 1
+            IF rowIdx = cursor THEN RETURN "Edit Filter", "extensions, e.g. .txt, .md (blank = all):", w.DialogMask, "wprop:dialogmask"
+            cursor = cursor + 1
+            IF rowIdx = cursor THEN RETURN "Edit Hidden Files", "listed from the start, no | yes:", yesNo(w.DialogHidden), "wprop:dialoghidden"
+            IF dlgMd = "save" THEN
+                cursor = cursor + 1
+                IF rowIdx = cursor THEN RETURN "Edit Default Name", "file name first shown:", w.DialogDef, "wprop:dialogdef"
+            END IF
         END IF
+        ' (Each branch leaves the cursor on its last row.)
+        cursor = cursor + 1
     END IF
-    ' Universal trailing row: container membership. A Panel can't be a
-    ' child (no nesting in v1).
-    IF w.Kind <> "Panel" THEN
-        IF rowIdx = cursor THEN RETURN "Edit Parent", "container Panel name (blank = none):", w.Parent, "wprop:parent"
+    ' Universal trailing row: container membership (a container may sit
+    ' inside another; parentProblem rejects a name that is not a Panel or
+    ' TabStrip, and a cycle).
+    IF rowIdx = cursor THEN RETURN "Edit Parent", "Panel or TabStrip name (blank = none):", w.Parent, "wprop:parent"
+    cursor = cursor + 1
+    ' On a TabStrip: which tab's page the widget is on.
+    IF tabHostIdx(f, w.Parent) >= 0 THEN
+        IF rowIdx = cursor THEN RETURN "Edit Page", "tab index (0-based) or tab name:", strconv.Itoa(w.Page), "wprop:page"
         cursor = cursor + 1
     END IF
     ' Universal anchor row: which form edges the widget is pinned to as the
@@ -1386,12 +1535,12 @@ END FUNCTION
 ' editor kind: "bool" | "enum" | "color" | "text" | "" (not editable).
 ' For "enum" the second return is a comma-separated option list. Derived
 ' from propRowEditContext's field key so the row layout lives in one place.
-FUNCTION propRowKind(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING)
+FUNCTION propRowKind(f AS DesignForm, w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING)
     DIM t AS STRING
     DIM p AS STRING
     DIM d AS STRING
     DIM k AS STRING
-    t, p, d, k = propRowEditContext(w, rowIdx)
+    t, p, d, k = propRowEditContext(f, w, rowIdx)
     _ = t
     _ = p
     _ = d
@@ -1400,6 +1549,7 @@ FUNCTION propRowKind(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING)
     IF k = "wprop:orient" THEN RETURN "enum", "h,v"
     IF k = "wprop:dialogkind" THEN RETURN "enum", "confirm,input,file"
     IF k = "wprop:dialogmode" THEN RETURN "enum", "open,save"
+    IF k = "wprop:dialoghidden" THEN RETURN "enum", "no,yes"
     IF k = "wprop:borderstyle" THEN RETURN "enum", "none,normal,thick,double"
     IF k = "wprop:cornerstyle" THEN RETURN "enum", "square,rounded"
     IF k = "wprop:captionjust" THEN RETURN "enum", "left,center,right"
@@ -1417,7 +1567,7 @@ SUB formTogglePropBool(m AS POINTER TO Model, rowIdx AS INTEGER)
     IF sel < 0 OR sel >= LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN RETURN
     DIM kind AS STRING
     DIM opts AS STRING
-    kind, opts = propRowKind(m.Tabs[m.TabIdx].Form.Widgets[sel], rowIdx)
+    kind, opts = propRowKind(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].Form.Widgets[sel], rowIdx)
     _ = opts
     IF kind <> "bool" THEN RETURN
     m.Tabs[m.TabIdx].Form.Widgets[sel].Checked = NOT m.Tabs[m.TabIdx].Form.Widgets[sel].Checked
@@ -1437,12 +1587,13 @@ END FUNCTION
 
 SUB formClickPropAt(m AS POINTER TO Model, rowIdx AS INTEGER)
     ' No widget selected → form-level properties (chrome + colors). Rows:
-    ' 0 Form name (read-only), 1 Caption, 2 Width, 3 Height, 4 Border,
-    ' 5 Corners, 6 Min, 7 Max, 8 Close, 9 Fg, 10 Bg, 11 WinTtl. Border/Corners
+    ' 0 Form name (renames the form), 1 Caption, 2 Width, 3 Height, 4 Border,
+    ' 5 Corners, 6 Min, 7 Max, 8 Close, 9 Fg, 10 Bg, 11 WinTtl, 12 Overlay. Border/Corners
     ' cycle on click; Min/Max/Close toggle; Caption/Width/Height/WinTtl open the
     ' input modal; Fg/Bg open the color picker. Order matches renderRightPane.
     IF m.Tabs[m.TabIdx].SelWidget < 0 OR m.Tabs[m.TabIdx].SelWidget >= LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
         m.PropSel = rowIdx
+        IF rowIdx = 0 THEN renameFormAsk(m)
         IF rowIdx = 1 THEN showInputModal(m, "Form Caption", "Title text:", m.Tabs[m.TabIdx].Form.Title, "fprop:title")
         IF rowIdx = 2 THEN showInputModal(m, "Form Width", "expr over MAX_WIDTH (blank = fill):", m.Tabs[m.TabIdx].Form.WExpr, "fprop:wexpr")
         IF rowIdx = 3 THEN showInputModal(m, "Form Height", "expr over MAX_HEIGHT (blank = fill):", m.Tabs[m.TabIdx].Form.HExpr, "fprop:hexpr")
@@ -1478,6 +1629,17 @@ SUB formClickPropAt(m AS POINTER TO Model, rowIdx AS INTEGER)
         IF rowIdx = 9 THEN showColorPicker(m, "formfg")
         IF rowIdx = 10 THEN showColorPicker(m, "formbg")
         IF rowIdx = 11 THEN showInputModal(m, "Window Title", "terminal window title (blank = use Caption):", m.Tabs[m.TabIdx].Form.WinTitle, "fprop:wintitle")
+        ' Overlay: shown over the form below it instead of in its place
+        ' (a project with several forms — multiform.dbas).
+        IF rowIdx = 12 THEN
+            m.Tabs[m.TabIdx].Form.Overlay = NOT m.Tabs[m.TabIdx].Form.Overlay
+            m.Tabs[m.TabIdx].Dirty = TRUE
+            IF m.Tabs[m.TabIdx].Form.Overlay THEN
+                m.Status = "overlay: shown over the form below (several forms)"
+            ELSE
+                m.Status = "shown full screen"
+            END IF
+        END IF
         RETURN
     END IF
     DIM w AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
@@ -1485,14 +1647,14 @@ SUB formClickPropAt(m AS POINTER TO Model, rowIdx AS INTEGER)
     DIM ctxPrompt AS STRING
     DIM ctxDef AS STRING
     DIM ctxKey AS STRING
-    ctxTitle, ctxPrompt, ctxDef, ctxKey = propRowEditContext(w, rowIdx)
+    ctxTitle, ctxPrompt, ctxDef, ctxKey = propRowEditContext(m.Tabs[m.TabIdx].Form, w, rowIdx)
     ' ctxDef (the row's current value) is unused here: the inline editor and
     ' the escalation dialog both seed from the live field / inline buffer.
     _ = ctxDef
     IF ctxKey = "" THEN RETURN
     DIM kind AS STRING
     DIM opts AS STRING
-    kind, opts = propRowKind(w, rowIdx)
+    kind, opts = propRowKind(m.Tabs[m.TabIdx].Form, w, rowIdx)
     _ = opts
     DIM wasSel AS BOOLEAN = (m.PropSel = rowIdx)
     m.PropSel = rowIdx
@@ -1556,9 +1718,6 @@ END FUNCTION
 
 ' -------------------------------------------------------------------------
 ' Form codegen — emit a runnable .dbas program from a DesignForm.
-' v1 generates a static bubbletea Model that paints each widget at
-' its (X, Y); q/Esc/Ctrl+C exits. Future versions will add input
-' handlers per widget kind, named identifiers in the Model, etc.
 ' -------------------------------------------------------------------------
 
 ' renameIdentRefs — rename whole-identifier references to a widget in source
@@ -1624,13 +1783,38 @@ SUB renameWidgetRefs(m AS POINTER TO Model, oldN AS STRING, newN AS STRING)
         DIM nForms AS INTEGER = 1
         IF pok THEN nForms = LEN(proj.Forms)
         partner = formOutputPath(m.Tabs[m.TabIdx].Path, m.Tabs[m.TabIdx].FormName, nForms)
+        ' One form of several: in code the widget carries its form's name
+        ' in front (frmEdit_btnGo_Click, frmEdit_ShowdlgAsk).
+        IF nForms > 1 THEN
+            DIM nsP AS STRING = m.Tabs[m.TabIdx].FormName + "_"
+            renameWidgetRefsIn(m, partner, nsP + oldN, nsP + newN, nsP + "Show" + oldN + "(", nsP + "Show" + newN + "(")
+            ' The other forms' files and the program's shared code may use
+            ' this form's helpers (frmEdit_lblX_SetText): those that are not
+            ' open in a tab (the tabs are done) are rewritten on disk.
+            DIM rwFiles AS []STRING = projectFiles(m.Tabs[m.TabIdx].Path, proj)
+            DIM rwI AS INTEGER
+            FOR rwI = 0 TO LEN(rwFiles) - 1
+                IF rwFiles[rwI] <> partner AND findTabIdx(^m, rwFiles[rwI]) < 0 THEN
+                    IF renameRefsOnDisk(rwFiles[rwI], nsP + oldN, nsP + newN, nsP + "Show" + oldN + "(", nsP + "Show" + newN + "(") THEN m.Status = "renamed in " + baseName(rwFiles[rwI])
+                END IF
+            NEXT rwI
+            RETURN
+        END IF
     END IF
+    renameWidgetRefsIn(m, partner, oldN, newN, "", "")
+END SUB
+
+' renameWidgetRefsIn — the renaming itself: oldN -> newN in every open code
+' tab and in `partner` on disk; `oldCall` -> `newCall` too when given (a
+' call that renameIdentRefs' own Show<Name> rule does not reach).
+SUB renameWidgetRefsIn(m AS POINTER TO Model, partner AS STRING, oldN AS STRING, newN AS STRING, oldCall AS STRING, newCall AS STRING)
     DIM partnerOpen AS BOOLEAN = FALSE
     DIM ti AS INTEGER
     FOR ti = 0 TO LEN(m.Tabs) - 1
         IF m.Tabs[ti].Kind = "code" THEN
             DIM v AS STRING = m.Tabs[ti].Editor.Value()
             DIM nv AS STRING = renameIdentRefs(v, oldN, newN)
+            IF oldCall <> "" THEN nv = strings.ReplaceAll(nv, oldCall, newCall)
             IF nv <> v THEN
                 m.Tabs[ti].Editor.SetValue(nv)
                 m.Tabs[ti].Dirty = TRUE
@@ -1645,6 +1829,7 @@ SUB renameWidgetRefs(m AS POINTER TO Model, oldN AS STRING, newN AS STRING)
         data, rerr = os.ReadFile(partner)
         IF rerr = NIL THEN
             DIM nv2 AS STRING = renameIdentRefs(string(data), oldN, newN)
+            IF oldCall <> "" THEN nv2 = strings.ReplaceAll(nv2, oldCall, newCall)
             IF nv2 <> string(data) THEN
                 DIM werr AS ERROR = os.WriteFile(partner, Encode(nv2), 0644)
                 _ = werr
@@ -1686,26 +1871,6 @@ END FUNCTION
 ' -------------------------------------------------------------------------
 CONST formUserMarker AS STRING = "' ===== DBTUI:USER ===== DO NOT EDIT OR DELETE THIS LINE ====="
 
-' widgetPorted — TRUE for widget kinds migrated to the Charm-component +
-' lipgloss-layer rendering path. A ported kind renders via a component layer
-' (composited over the rows[] base) instead of overlay-painting into rows[];
-' its Update forwards messages to the component. Un-ported kinds keep the
-' legacy rows[] path until migrated. See [[dbtui_charm_first]].
-FUNCTION widgetPorted(kind AS STRING) AS BOOLEAN
-    IF widgetComponent(kind) THEN RETURN TRUE
-    IF kind = "Label" THEN RETURN TRUE
-    IF kind = "Button" THEN RETURN TRUE
-    IF kind = "Checkbox" THEN RETURN TRUE
-    IF kind = "RadioButton" THEN RETURN TRUE
-    IF kind = "TabStrip" THEN RETURN TRUE
-    IF kind = "Tree" THEN RETURN TRUE
-    IF kind = "ScrollBar" THEN RETURN TRUE
-    IF kind = "StatusBar" THEN RETURN TRUE
-    IF kind = "Panel" THEN RETURN TRUE
-    IF kind = "Menubar" THEN RETURN TRUE
-    RETURN FALSE
-END FUNCTION
-
 ' widgetComponent — TRUE for kinds backed by a real bubbles component held as
 ' a Model field (constructed in Main, rendered via .View(), driven by .Update).
 FUNCTION widgetComponent(kind AS STRING) AS BOOLEAN
@@ -1725,6 +1890,8 @@ END FUNCTION
 ' composed kinds keep their inline key/mouse state logic.
 FUNCTION widgetForwards(kind AS STRING) AS BOOLEAN
     IF kind = "ProgressBar" THEN RETURN FALSE
+    ' ComboBox: only its open popup takes keys, via the priority block.
+    IF kind = "ComboBox" THEN RETURN FALSE
     RETURN widgetComponent(kind)
 END FUNCTION
 
@@ -2008,8 +2175,12 @@ FUNCTION formRefW(f AS DesignForm) AS INTEGER
     DIM mx AS INTEGER = 1
     DIM i AS INTEGER
     FOR i = 0 TO LEN(f.Widgets) - 1
-        DIM rt AS INTEGER = f.Widgets[i].X + f.Widgets[i].W
-        IF rt > mx THEN mx = rt
+        ' Top-level widgets only: what a container scrolls or clips is not
+        ' the form's edge.
+        IF f.Widgets[i].Parent = "" THEN
+            DIM rt AS INTEGER = f.Widgets[i].X + f.Widgets[i].W
+            IF rt > mx THEN mx = rt
+        END IF
     NEXT i
     RETURN mx + 1
 END FUNCTION
@@ -2019,8 +2190,10 @@ FUNCTION formRefH(f AS DesignForm) AS INTEGER
     DIM mx AS INTEGER = 1
     DIM i AS INTEGER
     FOR i = 0 TO LEN(f.Widgets) - 1
-        DIM bt AS INTEGER = f.Widgets[i].Y + f.Widgets[i].H
-        IF bt > mx THEN mx = bt
+        IF f.Widgets[i].Parent = "" THEN
+            DIM bt AS INTEGER = f.Widgets[i].Y + f.Widgets[i].H
+            IF bt > mx THEN mx = bt
+        END IF
     NEXT i
     RETURN mx + 1
 END FUNCTION
@@ -2084,41 +2257,305 @@ FUNCTION anchorPresetName(a AS STRING) AS STRING
     RETURN "top-left"
 END FUNCTION
 
+' panelByName — index of the Panel widget called `name`, or -1.
+FUNCTION panelByName(f AS DesignForm, name AS STRING) AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Kind = "Panel" AND f.Widgets[i].Name = name THEN RETURN i
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
+' containerGrow / widgetGrow — run-time growth as source expressions, "" for
+' an axis that never grows. A widget is anchored against its CONTAINER: the
+' form for a top-level widget, its Panel for a Panel child. The form grows by
+' (live size - design reference) on both axes; a Panel grows only along an
+' axis it is itself stretched on (both edges anchored), by what its own
+' container grows. widgetGrow is that for wv's own box; containerGrow for the
+' box wv is laid out in. fw / fh name the live form width / height in the
+' caller's context; `depth` stops a Parent cycle.
+FUNCTION containerGrow(wv AS DesignWidget, f AS DesignForm, fw AS STRING, fh AS STRING, depth AS INTEGER) AS (STRING, STRING)
+    IF wv.Parent = "" THEN RETURN "(" + fw + " - " + strconv.Itoa(formRefW(f)) + ")", "(" + fh + " - " + strconv.Itoa(formRefH(f)) + ")"
+    DIM pi AS INTEGER = 0 - 1
+    DIM ci AS INTEGER
+    FOR ci = 0 TO LEN(f.Widgets) - 1
+        IF liveContainerKind(f.Widgets[ci].Kind) AND f.Widgets[ci].Name = wv.Parent THEN pi = ci
+    NEXT ci
+    IF pi < 0 OR depth > 8 THEN RETURN "", ""
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(f.Widgets[pi], f, fw, fh, depth + 1)
+    RETURN gw, gh
+END FUNCTION
+
+FUNCTION widgetGrow(wv AS DesignWidget, f AS DesignForm, fw AS STRING, fh AS STRING, depth AS INTEGER) AS (STRING, STRING)
+    DIM t AS BOOLEAN
+    DIM b AS BOOLEAN
+    DIM l AS BOOLEAN
+    DIM r AS BOOLEAN
+    t, b, l, r = anchorEdges(wv.Anchors)
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = containerGrow(wv, f, fw, fh, depth)
+    IF NOT (l AND r) THEN gw = ""
+    IF NOT (t AND b) THEN gh = ""
+    RETURN gw, gh
+END FUNCTION
+
+' --- The smallest form ------------------------------------------------------
+' A form that is anchored shrinks with the terminal, but only so far: a
+' widget stretched along an axis cannot be drawn narrower / shorter than its
+' kind allows, and one that follows the right / bottom edge cannot pass its
+' container's left / top one. layoutFloor is the smallest form size at which
+' every widget still has that room; a terminal smaller than it shows the
+' top-left part of the form laid out at the floor (what does not fit is
+' clipped, as on a terminal smaller than an unanchored form).
+
+' kindMinSize — the least width and height a stretched widget is drawn at.
+FUNCTION kindMinSize(w AS DesignWidget) AS (INTEGER, INTEGER)
+    DIM k AS STRING = w.Kind
+    IF k = "Panel" OR k = "TabStrip" THEN
+        DIM il AS INTEGER
+        DIM it AS INTEGER
+        DIM ir AS INTEGER
+        DIM ib AS INTEGER
+        il, it, ir, ib = liveInsets(w)
+        ' The interior keeps a column for a child and one for the scrollbar.
+        RETURN il + ir + 2, it + ib + 1
+    END IF
+    IF k = "ScrollPanel" OR k = "TextArea" THEN
+        DIM mw AS INTEGER = 2
+        DIM mh AS INTEGER = 1
+        ' A TextArea's prompt and line numbers come before its text.
+        IF k = "TextArea" THEN mw = 8
+        IF widgetFramed(w) THEN
+            ' The frame, and a scrollbar's two arrows.
+            mw = mw + 2
+            mh = 4
+            IF widgetReserveVGutter(w) THEN mw = mw + 1
+            IF widgetReserveHGutter(w) THEN mh = mh + 1
+            IF widgetReserveHGutter(w) AND mw < 6 THEN mw = 6
+        END IF
+        RETURN mw, mh
+    END IF
+    IF k = "ListBox" THEN
+        IF widgetFramed(w) THEN RETURN 4, 3
+        RETURN 2, 1
+    END IF
+    IF k = "ScrollBar" THEN
+        IF strings.ToLower(w.Orient) = "v" THEN RETURN 1, 3
+        RETURN 4, 1
+    END IF
+    IF k = "Button" OR k = "Checkbox" OR k = "RadioButton" THEN RETURN 5, 1
+    IF k = "TextInput" OR k = "Tree" THEN RETURN 3, 1
+    IF k = "ComboBox" THEN RETURN 6, 1
+    IF k = "ProgressBar" THEN RETURN 8, 1
+    IF k = "PropGrid" THEN RETURN 10, 2
+    RETURN 1, 1
+END FUNCTION
+
+' layoutFloor — the smallest form (width, height) the widgets can be laid
+' out on; 0 for an axis along which nothing follows the form.
+FUNCTION layoutFloor(f AS DesignForm) AS (INTEGER, INTEGER)
+    DIM slackW AS INTEGER = 0 - 1
+    DIM slackH AS INTEGER = 0 - 1
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        DIM wv AS DesignWidget = f.Widgets[i]
+        IF wv.Kind <> "Dialog" AND widgetLive(f, i) THEN
+            ' Does this widget's container grow and shrink with the form?
+            DIM cgw AS STRING
+            DIM cgh AS STRING
+            cgw, cgh = containerGrow(wv, f, "w", "h", 0)
+            DIM t AS BOOLEAN
+            DIM b AS BOOLEAN
+            DIM l AS BOOLEAN
+            DIM r AS BOOLEAN
+            t, b, l, r = anchorEdges(wv.Anchors)
+            DIM minW AS INTEGER
+            DIM minH AS INTEGER
+            minW, minH = kindMinSize(wv)
+            ' Its container's left / top edge (the form's is 0).
+            DIM px AS INTEGER = 0
+            DIM py AS INTEGER = 0
+            DIM pi AS INTEGER = liveParentIdx(f, i)
+            IF pi >= 0 THEN
+                px = f.Widgets[pi].X
+                py = f.Widgets[pi].Y
+            END IF
+            DIM sw AS INTEGER = 0 - 1
+            DIM sh AS INTEGER = 0 - 1
+            IF cgw <> "" AND l AND r THEN sw = wv.W - minW
+            IF cgw <> "" AND r AND NOT l THEN sw = wv.X - px
+            IF cgh <> "" AND t AND b THEN sh = wv.H - minH
+            IF cgh <> "" AND b AND NOT t THEN sh = wv.Y - py
+            ' (A widget designed under its least size, or left of its
+            ' container: the form does not shrink along that axis at all.)
+            IF (cgw <> "" AND r) AND sw < 0 THEN sw = 0
+            IF (cgh <> "" AND b) AND sh < 0 THEN sh = 0
+            IF sw >= 0 AND (slackW < 0 OR sw < slackW) THEN slackW = sw
+            IF sh >= 0 AND (slackH < 0 OR sh < slackH) THEN slackH = sh
+        END IF
+    NEXT i
+    DIM fw AS INTEGER = 0
+    DIM fh AS INTEGER = 0
+    IF slackW >= 0 THEN fw = formRefW(f) - slackW
+    IF slackH >= 0 THEN fh = formRefH(f) - slackH
+    RETURN fw, fh
+END FUNCTION
+
+' floorLines — the statements that keep the form-size variables wv / hv at
+' or above the layout floor, at indentation `ind`; "" when there is none.
+FUNCTION floorLines(f AS DesignForm, ind AS STRING, wv AS STRING, hv AS STRING) AS STRING
+    DIM fw AS INTEGER
+    DIM fh AS INTEGER
+    fw, fh = layoutFloor(f)
+    DIM s AS STRING = ""
+    IF wv <> "" AND fw > 1 THEN s = s + ind + "IF " + wv + " < " + strconv.Itoa(fw) + " THEN " + wv + " = " + strconv.Itoa(fw) + "\n"
+    IF hv <> "" AND fh > 1 THEN s = s + ind + "IF " + hv + " < " + strconv.Itoa(fh) + " THEN " + hv + " = " + strconv.Itoa(fh) + "\n"
+    RETURN s
+END FUNCTION
+
+' viewFormVars — the live form width / height as named inside the View.
+FUNCTION viewFormVars(f AS DesignForm) AS (STRING, STRING)
+    IF formChromed(f) THEN RETURN "m._formW", "m._formH"
+    RETURN "w", "h"
+END FUNCTION
+
 ' anchorWDelta / anchorHDelta — the Go-source suffix that turns a constant
 ' width/height into a runtime one for a horizontally / vertically stretched
 ' widget (both edges of that axis anchored). Returns " + (fw - refW)" /
 ' " + (fh - refH)", or "" when that axis isn't stretched (so non-stretched
-' widgets emit byte-identical constant dimensions). Use only in View-context
-' emitters, where `w`/`h` (non-chromed) or m._formW/_formH (chromed) are live.
+' widgets emit byte-identical constant dimensions). A Panel child stretches
+' with its Panel (widgetGrow). Use only in View-context emitters, where
+' `w`/`h` (non-chromed) or m._formW/_formH (chromed) are live.
 FUNCTION anchorWDelta(wv AS DesignWidget, f AS DesignForm) AS STRING
-    DIM t AS BOOLEAN
-    DIM b AS BOOLEAN
-    DIM l AS BOOLEAN
-    DIM r AS BOOLEAN
-    t, b, l, r = anchorEdges(wv.Anchors)
-    _ = t
-    _ = b
-    IF l AND r THEN
-        DIM fw AS STRING = "w"
-        IF formChromed(f) THEN fw = "m._formW"
-        RETURN " + (" + fw + " - " + strconv.Itoa(formRefW(f)) + ")"
-    END IF
-    RETURN ""
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = viewFormVars(f)
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(wv, f, fw, fh, 0)
+    _ = gh
+    IF gw = "" THEN RETURN ""
+    RETURN " + " + gw
 END FUNCTION
 FUNCTION anchorHDelta(wv AS DesignWidget, f AS DesignForm) AS STRING
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = viewFormVars(f)
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(wv, f, fw, fh, 0)
+    _ = gw
+    IF gh = "" THEN RETURN ""
+    RETURN " + " + gh
+END FUNCTION
+
+' --- Anchor-aware hit boxes (Update context) ------------------------------
+' The View draws an anchored widget at a runtime position / size; the mouse
+' hit-tests in Update must use the SAME geometry or, once the terminal is
+' resized, clicks land on whatever used to be there. These helpers return the
+' widget's box as source expressions valid inside Update. Un-anchored widgets
+' get plain constants, so their emitted code is byte-identical to before.
+
+' anchorHitFormVars — the live form width/height as seen from Update. Chromed
+' forms keep it in the Model; otherwise it is the View's clamped w/h, which
+' Update recomputes into _hitW/_hitH (see anchorHitNeeds).
+FUNCTION anchorHitFormVars(f AS DesignForm) AS (STRING, STRING)
+    IF formChromed(f) THEN RETURN "m._formW", "m._formH"
+    RETURN "_hitW", "_hitH"
+END FUNCTION
+
+' anchorHitPos — (x, y) of the widget's top-left. Mirrors the View loop: a
+' right-only / bottom-only anchored widget tracks that edge. A shifted
+' coordinate is parenthesised because callers splice it into "mc.X - <x>".
+FUNCTION anchorHitPos(wv AS DesignWidget, f AS DesignForm) AS (STRING, STRING)
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = anchorHitFormVars(f)
+    DIM xs AS STRING
+    DIM ys AS STRING
+    xs, ys = anchorPosWith(wv, f, fw, fh)
+    RETURN xs, ys
+END FUNCTION
+
+' anchorViewPos — the same top-left for View-context emitters that run after
+' the widget loop (Menubar dropdowns, ComboBox popups), on the form size the
+' View itself uses: its clamped w/h, or m._formW/_formH when chromed.
+FUNCTION anchorViewPos(wv AS DesignWidget, f AS DesignForm) AS (STRING, STRING)
+    DIM xs AS STRING
+    DIM ys AS STRING
+    IF formChromed(f) THEN
+        xs, ys = anchorPosWith(wv, f, "m._formW", "m._formH")
+    ELSE
+        xs, ys = anchorPosWith(wv, f, "w", "h")
+    END IF
+    RETURN xs, ys
+END FUNCTION
+
+' anchorPosWith — the shared body: fw/fh name the live form width/height.
+FUNCTION anchorPosWith(wv AS DesignWidget, f AS DesignForm, fw AS STRING, fh AS STRING) AS (STRING, STRING)
     DIM t AS BOOLEAN
     DIM b AS BOOLEAN
     DIM l AS BOOLEAN
     DIM r AS BOOLEAN
     t, b, l, r = anchorEdges(wv.Anchors)
-    _ = l
-    _ = r
-    IF t AND b THEN
-        DIM fh AS STRING = "h"
-        IF formChromed(f) THEN fh = "m._formH"
-        RETURN " + (" + fh + " - " + strconv.Itoa(formRefH(f)) + ")"
-    END IF
-    RETURN ""
+    DIM xs AS STRING = strconv.Itoa(wv.X)
+    DIM ys AS STRING = strconv.Itoa(wv.Y)
+    IF r AND NOT l THEN xs = "(" + xs + " + (" + fw + " - " + strconv.Itoa(formRefW(f)) + "))"
+    IF b AND NOT t THEN ys = "(" + ys + " + (" + fh + " - " + strconv.Itoa(formRefH(f)) + "))"
+    RETURN xs, ys
+END FUNCTION
+
+' anchorHitSize — (w, h) of the widget's box. A widget anchored to both
+' edges of an axis has a runtime size: worked out from the live form for the
+' kinds that size themselves (Canvas / Panel / TabStrip / ListBox on both
+' axes, StatusBar in width), read from the Model for every other kind (see
+' "Stretching" in live.dbas).
+FUNCTION anchorHitSize(wv AS DesignWidget, f AS DesignForm) AS (STRING, STRING)
+    DIM fw AS STRING
+    DIM fh AS STRING
+    fw, fh = anchorHitFormVars(f)
+    DIM ws AS STRING = strconv.Itoa(wv.W)
+    DIM hs AS STRING = strconv.Itoa(wv.H)
+    DIM growsW AS BOOLEAN = (wv.Kind = "Canvas" OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox" OR wv.Kind = "StatusBar")
+    DIM growsH AS BOOLEAN = (wv.Kind = "Canvas" OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox")
+    ' Against the form, or for a Panel child against its Panel.
+    DIM gw AS STRING
+    DIM gh AS STRING
+    gw, gh = widgetGrow(wv, f, fw, fh, 0)
+    IF growsW AND gw <> "" THEN ws = "(" + ws + " + " + gw + ")"
+    IF growsH AND gh <> "" THEN hs = "(" + hs + " + " + gh + ")"
+    ' Every other kind reads the size _dbtuiStretch left in the Model.
+    DIM rtSW AS BOOLEAN
+    DIM rtSH AS BOOLEAN
+    rtSW, rtSH = rtAxesF(wv, f)
+    IF rtSW THEN ws = "m." + wv.Name + "_W"
+    IF rtSH THEN hs = "m." + wv.Name + "_H"
+    RETURN ws, hs
+END FUNCTION
+
+' anchorHitNeeds — does any top-level widget's hit box reference _hitW /
+' _hitH? Update declares each only when used (Go rejects unused locals).
+FUNCTION anchorHitNeeds(f AS DesignForm) AS (BOOLEAN, BOOLEAN)
+    DIM needW AS BOOLEAN = FALSE
+    DIM needH AS BOOLEAN = FALSE
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Parent = "" THEN
+            DIM xs AS STRING
+            DIM ys AS STRING
+            DIM ws AS STRING
+            DIM hs AS STRING
+            xs, ys = anchorHitPos(f.Widgets[i], f)
+            ws, hs = anchorHitSize(f.Widgets[i], f)
+            DIM hitAll AS STRING = xs + ys + ws + hs
+            IF strings.Contains(hitAll, "_hitW") THEN needW = TRUE
+            IF strings.Contains(hitAll, "_hitH") THEN needH = TRUE
+        END IF
+    NEXT i
+    RETURN needW, needH
 END FUNCTION
 
 ' formTermSize — the terminal size (cols, rows) a form wants to launch at.
@@ -2152,24 +2589,34 @@ END FUNCTION
 ' a lipgloss layer at its (X,Y,Z). Component kinds render via .View();
 ' lipgloss-composed kinds reuse their body builder wrapped in compFocusView.
 FUNCTION widgetEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
+    ' A stretched widget's layer is then pinned to its run-time box.
+    RETURN widgetEmitLayerBase(wv, sfx, xs, ys, zStr, f, n, qt) + rtEmitLayerFit(wv, sfx)
+END FUNCTION
+
+FUNCTION widgetEmitLayerBase(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
     DIM s AS STRING = ""
     ' Framed ScrollPanel / TextArea: wrap the component view in a border +
     ' caption (+ scrollbar gutters). Unframed → fall through to the bare
     ' component path below (byte-identical to the pre-frame output).
     IF wv.Kind = "ScrollPanel" AND widgetFramed(wv) THEN RETURN scrollPanelEmitFramedLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "TextArea" AND widgetFramed(wv) THEN RETURN textAreaEmitFramedLayer(wv, sfx, xs, ys, zStr, qt)
-    IF wv.Kind = "TabStrip" THEN RETURN tabStripEmitLayer(wv, sfx, xs, ys, zStr, qt)
+    IF wv.Kind = "TabStrip" THEN RETURN tabStripEmitLayer(wv, sfx, xs, ys, zStr, f, n, qt)
     IF wv.Kind = "Tree" THEN RETURN treeEmitLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "ScrollBar" THEN RETURN scrollBarEmitLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "StatusBar" THEN RETURN statusBarEmitLayer(wv, sfx, xs, ys, zStr, f, qt)
     IF wv.Kind = "Canvas" THEN RETURN canvasEmitLayer(wv, sfx, xs, ys, zStr, f, qt)
     IF wv.Kind = "Panel" THEN RETURN panelEmitLayer(wv, sfx, xs, ys, zStr, f, n, qt)
     IF wv.Kind = "Menubar" THEN RETURN menubarEmitLayer(wv, sfx, xs, ys, zStr, qt)
+    IF wv.Kind = "ComboBox" THEN RETURN comboBoxEmitLayer(wv, sfx, xs, ys, zStr, qt)
+    IF wv.Kind = "PropGrid" THEN RETURN propGridEmitLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "ProgressBar" THEN
         ' Render a static fill via ViewAs(percent) (View() would animate from 0).
         DIM rng AS INTEGER = wv.Max - wv.Min
         IF rng < 1 THEN rng = 1
-        s = s + "    DIM vw" + sfx + " AS STRING = m." + wv.Name + "_pb.ViewAs(" + fmtFloat(wv.Value - wv.Min, rng) + ")\n"
+        ' A constant fill, unless the program drives it with <Name>_SetValue.
+        DIM pbFill AS STRING = fmtFloat(wv.Value - wv.Min, rng)
+        IF widgetCalls(wv, "SetValue") OR widgetCalls(wv, "Value") THEN pbFill = "_dbtuiFrac(m." + wv.Name + "_Val, " + litInt(wv.Min) + ", " + litInt(wv.Max) + ")"
+        s = s + "    DIM vw" + sfx + " AS STRING = m." + wv.Name + "_pb.ViewAs(" + pbFill + ")\n"
         s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
         RETURN s
     END IF
@@ -2186,19 +2633,7 @@ FUNCTION widgetEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS 
             ' draws a too-narrow box that exposes whatever is painted behind it.
             ' A stretch-h list grows its width with the form, so the border must
             ' track the same runtime width the resize handler SetWidth's the list to.
-            DIM lbBW AS STRING = strconv.Itoa(wv.W)
-            DIM lbeT AS BOOLEAN
-            DIM lbeB AS BOOLEAN
-            DIM lbeL AS BOOLEAN
-            DIM lbeR AS BOOLEAN
-            lbeT, lbeB, lbeL, lbeR = anchorEdges(wv.Anchors)
-            _ = lbeT
-            _ = lbeB
-            IF lbeL AND lbeR THEN
-                DIM lbFW AS STRING = "w"
-                IF formChromed(f) THEN lbFW = "m._formW"
-                lbBW = strconv.Itoa(wv.W) + " + (" + lbFW + " - " + strconv.Itoa(formRefW(f)) + ")"
-            END IF
+            DIM lbBW AS STRING = strconv.Itoa(wv.W) + anchorWDelta(wv, f)
             s = s + "    vw" + sfx + " = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(" + qt + "#3b3d5e" + qt + ")).Width(" + lbBW + ").Render(strings.TrimRight(vw" + sfx + ", " + qt + "\\n" + qt + "))\n"
         END IF
         s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
@@ -2210,8 +2645,27 @@ FUNCTION widgetEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS 
     ELSEIF wv.Kind = "RadioButton" THEN
         s = s + radioButtonEmitView(wv, sfx, qt)
     ELSE
-        ' Button / Label: static bracketed/plain text.
-        s = s + "    body" + sfx + " = " + qt + escapeForDBString(widgetVisibleText(wv)) + qt + "\n"
+        ' Button / Label: static bracketed/plain text — or the live caption
+        ' when the program drives it with <Name>_SetText.
+        DIM btnSW AS BOOLEAN
+        DIM btnSH AS BOOLEAN
+        btnSW, btnSH = rtAxes(wv)
+        _ = btnSH
+        IF wv.Kind = "Button" AND btnSW THEN
+            ' Stretched in width: the brackets move apart, the caption stays
+            ' centred between them.
+            DIM btnCap AS STRING = qt + escapeForDBString(wv.Text) + qt
+            IF widgetCalls(wv, "SetText") OR widgetCalls(wv, "Text") THEN btnCap = "m." + wv.Name + "_Cap"
+            s = s + "    body" + sfx + " = _rtBtn(" + btnCap + ", " + rtW(wv, wv.W) + ")\n"
+        ELSEIF widgetCalls(wv, "SetText") OR widgetCalls(wv, "Text") THEN
+            IF wv.Kind = "Button" THEN
+                s = s + "    body" + sfx + " = " + qt + "[ " + qt + " + m." + wv.Name + "_Cap + " + qt + " ]" + qt + "\n"
+            ELSE
+                s = s + "    body" + sfx + " = m." + wv.Name + "_Cap\n"
+            END IF
+        ELSE
+            s = s + "    body" + sfx + " = " + qt + escapeForDBString(widgetVisibleText(wv)) + qt + "\n"
+        END IF
     END IF
     s = s + "    DIM vw" + sfx + " AS STRING = compFocusView(body" + sfx + ", m.Focus = " + sfx + ", m.Hover = " + sfx + ")\n"
     s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
@@ -2220,7 +2674,10 @@ END FUNCTION
 
 ' compEmitModelField — the Model declaration for a component kind.
 FUNCTION compEmitModelField(w AS DesignWidget) AS STRING
-    RETURN "    DIM " + w.Name + compSuffix(w.Kind) + " AS " + compPkg(w.Kind) + ".Model\n"
+    DIM s AS STRING = "    DIM " + w.Name + compSuffix(w.Kind) + " AS " + compPkg(w.Kind) + ".Model\n"
+    ' A ScrollPanel given new text at run time: the widest line it has now.
+    IF liveSpContent(w) THEN s = s + "    DIM " + w.Name + "_MaxW AS INTEGER\n"
+    RETURN s
 END FUNCTION
 
 ' compEmitInit — construct + size + seed the component in Main.
@@ -2256,7 +2713,12 @@ FUNCTION compEmitInit(w AS DesignWidget, qt AS STRING) AS STRING
         NEXT li
         DIM lw AS INTEGER = w.W
         DIM lh AS INTEGER = w.H
-        IF w.Kind = "ComboBox" THEN lh = 6
+        ' A ComboBox's list is its popup: W-2 wide inside the popup border,
+        ' and re-sized to its item count each time it opens.
+        IF w.Kind = "ComboBox" THEN
+            lw = w.W - 2
+            lh = 6
+        END IF
         ' A framed ListBox loses a row+col of inner space to the border, so
         ' size the list to W-2 x H-2 (the bordered box is then exactly W x H).
         IF w.Kind = "ListBox" AND widgetFramed(w) THEN
@@ -2270,10 +2732,13 @@ FUNCTION compEmitInit(w AS DesignWidget, qt AS STRING) AS STRING
         s = s + "    m." + nm + ".SetShowStatusBar(FALSE)\n"
         s = s + "    m." + nm + ".SetShowTitle(FALSE)\n"
         s = s + "    m." + nm + ".SetFilteringEnabled(FALSE)\n"
+        ' No paginator row in a ComboBox popup: every row is an item (the list
+        ' still pages as the highlight runs off either end).
+        IF w.Kind = "ComboBox" THEN s = s + "    m." + nm + ".SetShowPagination(FALSE)\n"
         IF w.Selected > 0 THEN s = s + "    m." + nm + ".Select(" + strconv.Itoa(w.Selected) + ")\n"
     ELSEIF w.Kind = "PropGrid" THEN
-        DIM colW AS INTEGER = (w.W - 2) / 2
-        IF colW < 4 THEN colW = 4
+        ' Two equal columns that fill W exactly (each cell is padded by 1).
+        DIM colW AS INTEGER = propGridColW(w)
         s = s + "    DIM cols" + w.Name + " AS []table.Column\n"
         s = s + "    DIM ck" + w.Name + " AS table.Column\n"
         s = s + "    ck" + w.Name + ".Title = " + qt + "Key" + qt + "\n"
@@ -2291,7 +2756,14 @@ FUNCTION compEmitInit(w AS DesignWidget, qt AS STRING) AS STRING
             s = s + "    rw" + w.Name + strconv.Itoa(ri) + " = APPEND(rw" + w.Name + strconv.Itoa(ri) + ", " + qt + escapeForDBString(propVal(w.Items[ri])) + qt + ")\n"
             s = s + "    rws" + w.Name + " = APPEND(rws" + w.Name + ", rw" + w.Name + strconv.Itoa(ri) + ")\n"
         NEXT ri
-        s = s + "    m." + nm + " = table.New(table.WithColumns(cols" + w.Name + "), table.WithRows(rws" + w.Name + "), table.WithHeight(" + strconv.Itoa(w.H) + "))\n"
+        ' The width matters: the table draws its rows through a viewport, and
+        ' a zero-width viewport shows the header and nothing else.
+        s = s + "    m." + nm + " = table.New(table.WithColumns(cols" + w.Name + "), table.WithRows(rws" + w.Name + "), table.WithWidth(" + strconv.Itoa(w.W) + "), table.WithHeight(" + strconv.Itoa(w.H) + "))\n"
+        IF w.Selected > 0 AND w.Selected < LEN(w.Items) THEN s = s + "    m." + nm + ".SetCursor(" + strconv.Itoa(w.Selected) + ")\n"
+        ' The in-place value editor: as wide as the Value column.
+        s = s + "    m." + w.Name + "_ed = textinput.New()\n"
+        s = s + "    m." + w.Name + "_ed.Prompt = " + qt + qt + "\n"
+        s = s + "    m." + w.Name + "_ed.SetWidth(" + strconv.Itoa(colW - 1) + ")\n"
     ELSEIF w.Kind = "ScrollPanel" THEN
         ' Framed → size the viewport to the inner content area.
         DIM spW AS INTEGER = w.W
@@ -2310,6 +2782,7 @@ FUNCTION compEmitInit(w AS DesignWidget, qt AS STRING) AS STRING
             contentExpr = contentExpr + " + " + qt + escapeForDBString(w.Items[ci]) + qt
         NEXT ci
         s = s + "    m." + nm + ".SetContent(" + contentExpr + ")\n"
+        IF liveSpContent(w) THEN s = s + "    m." + w.Name + "_MaxW = " + strconv.Itoa(widgetMaxLineW(w)) + "\n"
     ELSEIF w.Kind = "ProgressBar" THEN
         DIM pw AS INTEGER = w.W
         IF pw < 1 THEN pw = 1
@@ -2343,19 +2816,18 @@ FUNCTION compEmitForward(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRI
     DIM nm AS STRING = w.Name + compSuffix(w.Kind)
     DIM s AS STRING = ""
     s = s + "            DIM cCmd" + sfx + " AS tea.Cmd\n"
-    IF w.Kind = "ListBox" OR w.Kind = "ComboBox" THEN
-        IF w.Kind = "ListBox" THEN
-            ' Enter on the focused list activates the selected item (same as a
-            ' double-click) instead of being swallowed by the list's Update.
-            s = s + "            IF key = " + qt + "enter" + qt + " THEN\n"
-            s = s + "                " + w.Name + "_DblClick()\n"
-            s = s + "                RETURN m, NIL\n"
-            s = s + "            END IF\n"
-        END IF
+    IF w.Kind = "ListBox" THEN
+        ' Enter on the focused list activates the selected item (same as a
+        ' double-click) instead of being swallowed by the list's Update.
+        s = s + "            IF key = " + qt + "enter" + qt + " THEN\n"
+        s = s + "                " + w.Name + "_DblClick()\n"
+        s = s + "                RETURN m, NIL\n"
+        s = s + "            END IF\n"
         s = s + "            DIM prevI" + sfx + " AS INTEGER = m." + nm + ".Index()\n"
         s = s + "            m." + nm + ", cCmd" + sfx + " = m." + nm + ".Update(msg)\n"
         s = s + "            IF m." + nm + ".Index() <> prevI" + sfx + " THEN dispatchChange(" + qt + w.Name + qt + ")\n"
     ELSEIF w.Kind = "PropGrid" THEN
+        s = s + propGridEmitKey(w, qt)
         s = s + "            DIM prevC" + sfx + " AS INTEGER = m." + nm + ".Cursor()\n"
         s = s + "            m." + nm + ", cCmd" + sfx + " = m." + nm + ".Update(msg)\n"
         s = s + "            IF m." + nm + ".Cursor() <> prevC" + sfx + " THEN dispatchChange(" + qt + w.Name + qt + ")\n"
@@ -2366,7 +2838,9 @@ FUNCTION compEmitForward(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRI
         s = s + "                " + w.Name + "_Enter()\n"
         s = s + "                RETURN m, NIL\n"
         s = s + "            END IF\n"
-        s = s + "            m." + nm + ", cCmd" + sfx + " = m." + nm + ".Update(msg)\n"
+        s = s + compEmitTextUpdate(w, sfx)
+    ELSEIF w.Kind = "TextArea" THEN
+        s = s + compEmitTextUpdate(w, sfx)
     ELSE
         s = s + "            m." + nm + ", cCmd" + sfx + " = m." + nm + ".Update(msg)\n"
     END IF
@@ -2374,12 +2848,59 @@ FUNCTION compEmitForward(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRI
     RETURN s
 END FUNCTION
 
+' compEmitTextUpdate — the Update forward for a TextInput / TextArea. When
+' the program defines <Name>_Change it fires whenever the forwarded message
+' altered the text (typing, deleting, a paste the component handled).
+FUNCTION compEmitTextUpdate(w AS DesignWidget, sfx AS STRING) AS STRING
+    DIM nm AS STRING = w.Name + compSuffix(w.Kind)
+    DIM fwd AS STRING = "            m." + nm + ", cCmd" + sfx + " = m." + nm + ".Update(msg)\n"
+    IF NOT subDefined(liveUser, w.Name + "_Change") THEN RETURN fwd
+    DIM s AS STRING = ""
+    s = s + "            DIM prevV" + sfx + " AS STRING = m." + nm + ".Value()\n"
+    s = s + fwd
+    s = s + "            IF m." + nm + ".Value() <> prevV" + sfx + " THEN " + w.Name + "_Change()\n"
+    RETURN s
+END FUNCTION
+
 ' generateFormPrelude — emit ONLY the generated half of the partner
 ' .dbas (Model + Init + Update + View + Main + dispatchClick). The
 ' user-edited handler bodies live below the formUserMarker line and
 ' are preserved by mergeFormDbas across every F5 regeneration.
-FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
+FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     DIM qt AS STRING = Chr(34)
+    ' Optional form-level hooks. Each is wired in ONLY when the user section
+    ' declares it, so a program that doesn't use one gets exactly the code it
+    ' always got (and never an undefined-name build error):
+    '   SUB Form_Paste(text)                       bracketed paste from the terminal
+    '   FUNCTION Form_QueryClose(mode) AS BOOLEAN  FALSE vetoes a quit; mode is
+    '       "close" (title-bar ✕), "key" (built-in ctrl+c/esc), "signal"
+    '       (SIGINT / SIGTERM — see hasSig below) or "quit" (any other quit
+    '       reaching bubbletea: a tea.Quit)
+    '   FUNCTION Form_StartSize(cols, rows) AS (INTEGER, INTEGER)
+    '       the window size for the Windows-Terminal relaunch (given the
+    '       design size; runs before Form_Load, e.g. to read a config file)
+    DIM hasPasteHook AS BOOLEAN = subDefined(userCode, "Form_Paste")
+    DIM hasQueryClose AS BOOLEAN = declDefined(userCode, "Form_QueryClose")
+    DIM hasStartSize AS BOOLEAN = declDefined(userCode, "Form_StartSize")
+    ' Everything opt-in (extra events, runtime helpers — see live.dbas) keys
+    ' off what the user section defines / calls.
+    liveUser = userCode
+    liveForm = f
+    ' Key releases. A terminal reports them only under the kitty keyboard
+    ' protocol's "report event types" enhancement, which bubbletea requests
+    ' when the View asks for it. Asked for ONLY by a program that wants it:
+    ' one that defines SUB <Name>_KeyUp(key) or SUB Form_KeyUp(key), or calls
+    ' KeyUpSupported() — the generated helper that says whether the terminal
+    ' agreed.
+    DIM hasFormKeyUp AS BOOLEAN = subDefined(userCode, "Form_KeyUp")
+    DIM hasKeyUp AS BOOLEAN = hasFormKeyUp OR liveAny(f, "KeyUp") OR callUsed(userCode, "KeyUpSupported") OR callUsed(userCode, genNS + "KeyUpSupported")
+    ' Termination signals (SIGINT, SIGTERM, SIGHUP; on Windows the console's
+    ' close / logoff / shutdown events, which Go delivers as SIGTERM). Caught
+    ' ONLY by a program with something to run then: a Form_QueryClose, or a
+    ' Form_Close that has statements in it (the seeded stub has none). In a
+    ' multi-form project the program file catches them (multiform.dbas).
+    DIM hasSig AS BOOLEAN = (hasQueryClose OR subHasBody(userCode, "Form_Close")) AND genNS = ""
+    genHasSig = hasSig
     DIM s  AS STRING = ""
     DIM n  AS INTEGER = LEN(f.Widgets)
     DIM nStr AS STRING = strconv.Itoa(n)
@@ -2396,6 +2917,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     ' under the component layers. See [[dbtui_charm_first]].
     DIM hasTextInput AS BOOLEAN = FALSE
     DIM hasListW AS BOOLEAN = FALSE
+    DIM hasCombo AS BOOLEAN = FALSE
     DIM hasTable AS BOOLEAN = FALSE
     DIM hasViewport AS BOOLEAN = FALSE
     DIM hasProgress AS BOOLEAN = FALSE
@@ -2412,11 +2934,21 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         IF f.Widgets[scanI].Kind = "Menubar" THEN hasMenubar = TRUE
         IF f.Widgets[scanI].Kind = "TextInput" THEN hasTextInput = TRUE
         IF f.Widgets[scanI].Kind = "ListBox" OR f.Widgets[scanI].Kind = "ComboBox" THEN hasListW = TRUE
-        IF f.Widgets[scanI].Kind = "PropGrid" THEN hasTable = TRUE
+        IF f.Widgets[scanI].Kind = "ComboBox" AND widgetLive(f, scanI) THEN hasCombo = TRUE
+        IF f.Widgets[scanI].Kind = "PropGrid" AND widgetLive(f, scanI) THEN hasTable = TRUE
         IF f.Widgets[scanI].Kind = "ScrollPanel" THEN hasViewport = TRUE
         IF f.Widgets[scanI].Kind = "ProgressBar" THEN hasProgress = TRUE
         IF widgetFramed(f.Widgets[scanI]) THEN hasFramed = TRUE
     NEXT scanI
+    ' A file dialog brings in the bubbles filepicker (and, to type a name
+    ' for Save, a textinput).
+    DIM hasFileDlg AS BOOLEAN = formHasFileDialog(f)
+    DIM hasSaveDlg AS BOOLEAN = formHasSaveDialog(f)
+    ' Any component with Focus()/Blur() → focus changes also run syncFocusComp.
+    DIM hasSync AS BOOLEAN = hasTextInput OR hasTextArea OR hasTable
+    ' Focus changes go through _dbtuiSetFocus (GotFocus/LostFocus, hidden /
+    ' disabled widgets) instead of the inline "m.Focus = n".
+    DIM focusFn AS BOOLEAN = liveFocusFn(f)
     s = s + "' === GENERATED BY DBtui — rewritten on every F5 (do not edit above the marker) ===\n"
     s = s + "\n"
     s = s + "IMPORT " + qt + "charm.land/bubbletea/v2" + qt + " AS tea\n"
@@ -2429,22 +2961,40 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     ' imports them too.
     s = s + "IMPORT " + qt + "runtime" + qt + "\n"
     s = s + "IMPORT " + qt + "os/exec" + qt + " AS exec\n"
+    ' The termination-signal watcher (see hasSig).
+    IF hasSig THEN
+        s = s + "IMPORT " + qt + "os/signal" + qt + " AS signal\n"
+        s = s + "IMPORT " + qt + "syscall" + qt + "\n"
+    END IF
     ' lipgloss is now always imported: the focus highlight (focusStyle,
     ' emitted unconditionally below) styles the focused widget's cells, so
     ' every generated form references lipgloss. (Previously gated on the
     ' kinds that called lipgloss.* at run time.)
     s = s + "IMPORT " + qt + "charm.land/lipgloss/v2" + qt + " AS lipgloss\n"
     ' Charm component packages, pulled in per ported widget kind present.
-    IF hasTextInput THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/textinput" + qt + " AS textinput\n"
+    ' (A PropGrid edits its values through a textinput too.)
+    IF hasTextInput OR hasTable OR hasSaveDlg THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/textinput" + qt + " AS textinput\n"
+    IF hasFileDlg THEN
+        s = s + "IMPORT " + qt + "charm.land/bubbles/v2/filepicker" + qt + " AS filepicker\n"
+        s = s + "IMPORT " + qt + "path/filepath" + qt + " AS filepath\n"
+    END IF
     IF hasTextArea THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/textarea" + qt + " AS textarea\n"
     IF hasListW THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/list" + qt + " AS list\n"
     ' time powers ListBox double-click timing (and is harmless/deduped if a
     ' user section imports it too).
-    IF hasListW THEN s = s + "IMPORT " + qt + "time" + qt + "\n"
+    ' (Only a ListBox times its clicks: a form whose one list is a ComboBox
+    ' popup must not import it, or Go rejects the unused import.)
+    DIM hasListBox AS BOOLEAN = FALSE
+    DIM lbScan AS INTEGER
+    FOR lbScan = 0 TO n - 1
+        IF f.Widgets[lbScan].Kind = "ListBox" AND widgetLive(f, lbScan) THEN hasListBox = TRUE
+    NEXT lbScan
+    IF hasListBox OR liveAny(f, "DblClick") THEN s = s + "IMPORT " + qt + "time" + qt + "\n"
     ' ansi.Truncate gives the StatusBar a UTF-8/ANSI-safe width clip (a
     ' byte-based cut could split a multi-byte char and feed invalid UTF-8 to
     ' the renderer).
-    IF hasStatusBar THEN s = s + "IMPORT " + qt + "github.com/charmbracelet/x/ansi" + qt + " AS ansi\n"
+    ' Also crops Panel children (ansi.Cut) and strips a disabled widget's styling.
+    IF hasStatusBar OR liveHasChildren(f) OR liveAnyEn(f) OR hasFileDlg OR rtAny(f) THEN s = s + "IMPORT " + qt + "github.com/charmbracelet/x/ansi" + qt + " AS ansi\n"
     IF hasTable THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/table" + qt + " AS table\n"
     IF hasViewport THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/viewport" + qt + " AS viewport\n"
     IF hasProgress THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/progress" + qt + " AS progress\n"
@@ -2510,22 +3060,25 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    DIM _maximized AS BOOLEAN\n"
         s = s + "    DIM _minimized AS BOOLEAN\n"
     END IF
+    s = s + liveEmitModelForm(f)
     DIM i AS INTEGER
     FOR i = 0 TO n - 1
         DIM w AS DesignWidget = f.Widgets[i]
-      IF w.Parent = "" THEN
+      IF widgetLive(f, i) THEN
         IF widgetComponent(w.Kind) THEN
             s = s + compEmitModelField(w)
+            IF w.Kind = "ComboBox" THEN s = s + comboBoxEmitModel(w)
+            IF w.Kind = "PropGrid" THEN s = s + propGridEmitModel(w)
         ELSEIF w.Kind = "Checkbox" OR w.Kind = "RadioButton" THEN
             s = s + "    DIM " + w.Name + "_Val AS BOOLEAN\n"
         ELSEIF w.Kind = "ScrollBar" OR w.Kind = "TabStrip" THEN
             s = s + "    DIM " + w.Name + "_Val AS INTEGER\n"
+            ' Scroll offset of the page showing (a page scrolls like a Panel).
+            IF liveTabHasPages(f, i) THEN s = s + "    DIM " + w.Name + "_Scroll AS INTEGER\n"
         ELSEIF w.Kind = "Tree" THEN
             ' Cursor index into the node list + a per-node collapse flag.
             s = s + "    DIM " + w.Name + "_Val AS INTEGER\n"
             s = s + "    DIM " + w.Name + "_Collapsed AS []BOOLEAN\n"
-        ELSEIF w.Kind = "ScrollPanel" THEN
-            s = s + scrollPanelEmitModel(w)
         ELSEIF w.Kind = "Menubar" THEN
             s = s + menubarEmitModel(w)
         ELSEIF w.Kind = "StatusBar" THEN
@@ -2535,6 +3088,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         ELSEIF w.Kind = "Dialog" THEN
             s = s + dialogEmitModel(w)
         END IF
+        s = s + liveEmitModel(f, i)
       END IF
     NEXT i
     s = s + "END TYPE\n"
@@ -2559,7 +3113,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     ' accessors below — ListBox/ComboBox items, TextInput text, StatusBar
     ' text). Gate on every kind that emits a _currentModel-using accessor
     ' so e.g. a StatusBar- or TextInput-only form still compiles.
-    DIM needsCurModel AS BOOLEAN = hasDialog OR hasMenubar OR hasListW OR hasTextInput OR hasStatusBar
+    DIM needsCurModel AS BOOLEAN = hasDialog OR hasMenubar OR hasListW OR hasTextInput OR hasStatusBar OR liveNeedsModel(f)
     IF needsCurModel THEN
         s = s + "DIM _currentModel AS POINTER TO Model\n"
     END IF
@@ -2581,11 +3135,14 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     ' Key-consume flag (Canvas forms): Form_Key may call ConsumeKey() to
     ' swallow a key so the built-in chrome (ctrl+c/esc quit, tab focus)
     ' does NOT also act on it. The flag is reset before each Form_Key call.
-    IF hasCanvas THEN
+    ' Same flag for a widget's KeyDown / KeyPress handler on any form.
+    IF hasCanvas OR liveAnyKey(f) THEN
         s = s + "DIM _dbtuiKeyConsumed AS BOOLEAN\n"
         s = s + "SUB ConsumeKey()\n"
         s = s + "    _dbtuiKeyConsumed = TRUE\n"
         s = s + "END SUB\n"
+    END IF
+    IF hasCanvas THEN
         ' RequestQuit (Canvas forms): Form_Key/Form_Mouse may call it to make
         ' the program quit cleanly (Form_Close runs, altscreen restored) — for
         ' raw-key apps whose own commands quit (e.g. WordStar ^KX/^KQ).
@@ -2593,6 +3150,22 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "SUB RequestQuit()\n"
         s = s + "    _dbtuiQuitReq = TRUE\n"
         s = s + "END SUB\n"
+    END IF
+    ' Set by every generated quit path once the quit is settled (the user's
+    ' Form_QueryClose agreed, or the program itself called RequestQuit), so
+    ' the program-level quit filter lets that tea.Quit through un-queried.
+    IF hasQueryClose THEN s = s + "DIM _dbtuiQuitOK AS BOOLEAN\n"
+    IF hasSig THEN s = s + sigEmitRuntime(qt)
+    IF hasKeyUp THEN
+        s = s + "' Did the terminal agree to report key releases? Set from its answer to the\n"
+        s = s + "' keyboard-enhancements query, which arrives just after the first frame.\n"
+        s = s + "DIM _dbtuiKeyUpOK AS BOOLEAN\n"
+        s = s + "' KeyUpSupported — TRUE once the terminal has said it reports key releases\n"
+        s = s + "' (the kitty keyboard protocol); FALSE on a terminal that does not, where\n"
+        s = s + "' no KeyUp event will ever fire.\n"
+        s = s + "FUNCTION KeyUpSupported() AS BOOLEAN\n"
+        s = s + "    RETURN _dbtuiKeyUpOK\n"
+        s = s + "END FUNCTION\n"
     END IF
     IF hasDialog THEN
         s = s + "DIM _dlgX AS INTEGER\n"
@@ -2618,6 +3191,39 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     s = s + "        Form_Wake()\n"
     s = s + "        RETURN m, NIL\n"
     s = s + "    END IF\n"
+    ' A termination signal, handed over by _dbtuiWatchSignals: the program
+    ' ends the way it does for any other quit — Form_QueryClose is asked
+    ' (mode "signal") and may refuse, then Form_Close runs. A hangup is not
+    ' asked: the terminal is gone and nobody could answer a confirmation.
+    IF hasSig THEN
+        s = s + "    DIM _sgMsg AS _dbtuiSignalMsg\n"
+        s = s + "    DIM _sgOk AS BOOLEAN\n"
+        s = s + "    _sgMsg, _sgOk = msg.(_dbtuiSignalMsg)\n"
+        s = s + "    IF _sgOk THEN\n"
+        IF hasQueryClose THEN
+            s = s + "        IF _sgMsg.name <> " + qt + "hup" + qt + " THEN\n"
+            s = s + "            IF Form_QueryClose(" + qt + "signal" + qt + ") = FALSE THEN RETURN m, NIL\n"
+            s = s + "        END IF\n"
+            s = s + "        _dbtuiQuitOK = TRUE\n"
+        ELSE
+            s = s + "        _ = _sgMsg\n"
+        END IF
+        s = s + "        _dbtuiClosed = TRUE\n"
+        s = s + "        Form_Close()\n"
+        s = s + "        RETURN m, tea.Quit\n"
+        s = s + "    END IF\n"
+    END IF
+    ' The terminal's answer to the keyboard-enhancements query. (One form of
+    ' several: the program file sets the flag — it is the one that hears.)
+    IF hasKeyUp AND genNS = "" THEN
+        s = s + "    DIM _keMsg AS tea.KeyboardEnhancementsMsg\n"
+        s = s + "    DIM _keOk AS BOOLEAN\n"
+        s = s + "    _keMsg, _keOk = msg.(tea.KeyboardEnhancementsMsg)\n"
+        s = s + "    IF _keOk THEN\n"
+        s = s + "        _dbtuiKeyUpOK = _keMsg.SupportsEventTypes()\n"
+        s = s + "        RETURN m, NIL\n"
+        s = s + "    END IF\n"
+    END IF
     s = s + "    DIM sz AS tea.WindowSizeMsg\n"
     s = s + "    DIM szOk AS BOOLEAN\n"
     s = s + "    sz, szOk = msg.(tea.WindowSizeMsg)\n"
@@ -2625,47 +3231,8 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     s = s + "        m.Width = sz.Width\n"
     s = s + "        m.Height = sz.Height\n"
     IF formChromed(f) THEN s = s + "        _formSize(@m)\n"
-    ' Stretched ListBoxes grow their inner size with the form so they fill the
-    ' space to the opposite (bottom / right) anchored edge. "stretch-v" grows
-    ' height, "stretch-h" grows width, "stretch" grows both. The framed border
-    ' then auto-grows around the larger view. Reference size is the design size
-    ' (constant WExpr/HExpr, else the widget bounding box).
-    DIM stFW AS STRING = "m.Width"
-    DIM stFH AS STRING = "m.Height"
-    IF formChromed(f) THEN stFW = "m._formW"
-    IF formChromed(f) THEN stFH = "m._formH"
-    DIM stI AS INTEGER
-    FOR stI = 0 TO n - 1
-        DIM stW AS DesignWidget = f.Widgets[stI]
-        IF stW.Parent = "" AND stW.Kind = "ListBox" THEN
-            ' An axis stretches when BOTH of its edges are anchored.
-            DIM seT AS BOOLEAN
-            DIM seB AS BOOLEAN
-            DIM seL AS BOOLEAN
-            DIM seR AS BOOLEAN
-            seT, seB, seL, seR = anchorEdges(stW.Anchors)
-            DIM stVS AS BOOLEAN = (seT AND seB)
-            DIM stHS AS BOOLEAN = (seL AND seR)
-            IF stVS THEN
-                DIM stIH AS INTEGER = stW.H
-                IF widgetFramed(stW) THEN stIH = stW.H - 2
-                IF stIH < 1 THEN stIH = 1
-                DIM stVH AS STRING = "_" + stW.Name + "LH"
-                s = s + "        DIM " + stVH + " AS INTEGER = " + strconv.Itoa(stIH) + " + (" + stFH + " - " + strconv.Itoa(formRefH(f)) + ")\n"
-                s = s + "        IF " + stVH + " < 1 THEN " + stVH + " = 1\n"
-                s = s + "        m." + stW.Name + compSuffix(stW.Kind) + ".SetHeight(" + stVH + ")\n"
-            END IF
-            IF stHS THEN
-                DIM stIW AS INTEGER = stW.W
-                IF widgetFramed(stW) THEN stIW = stW.W - 2
-                IF stIW < 1 THEN stIW = 1
-                DIM stVW AS STRING = "_" + stW.Name + "LW"
-                s = s + "        DIM " + stVW + " AS INTEGER = " + strconv.Itoa(stIW) + " + (" + stFW + " - " + strconv.Itoa(formRefW(f)) + ")\n"
-                s = s + "        IF " + stVW + " < 1 THEN " + stVW + " = 1\n"
-                s = s + "        m." + stW.Name + compSuffix(stW.Kind) + ".SetWidth(" + stVW + ")\n"
-            END IF
-        END IF
-    NEXT stI
+    ' Every widget that stretches gets its size for the new form size.
+    IF stretchAny(f) THEN s = s + "        _dbtuiStretch(@m)\n"
     s = s + "        Terminal_Resize(m.Width, m.Height)\n"
     s = s + "        RETURN m, NIL\n"
     s = s + "    END IF\n"
@@ -2675,7 +3242,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     '     closes the menu instead of quitting). Dialog: Esc cancels;
     '     Tab/arrows cycle; Enter/Space commits. Menu: arrows navigate;
     '     Enter selects; Esc closes.
-    IF hasDialog OR hasMenubar THEN
+    IF hasDialog OR hasMenubar OR hasCombo OR hasTable THEN
         s = s + "    DIM kpd AS tea.KeyPressMsg\n"
         s = s + "    DIM kpdOk AS BOOLEAN\n"
         s = s + "    kpd, kpdOk = msg.(tea.KeyPressMsg)\n"
@@ -2685,7 +3252,13 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         FOR dlgUI = 0 TO n - 1
             DIM dlgUW AS DesignWidget = f.Widgets[dlgUI]
             IF dlgUW.Kind = "Dialog" THEN
-                s = s + dialogEmitKeyPriority(dlgUW, qt)
+                ' A dismissed dialog loses focus: fire LostFocus after each
+                ' of its _Close call sites when the program handles it.
+                IF liveDialogFocus(dlgUW, "LostFocus") THEN
+                    s = s + liveAfterCalls(dialogEmitKeyPriority(dlgUW, qt), dlgUW.Name + "_Close(", dlgUW.Name + "_LostFocus()")
+                ELSE
+                    s = s + dialogEmitKeyPriority(dlgUW, qt)
+                END IF
             END IF
         NEXT dlgUI
         ' Open-menu key handling (modal while a dropdown is showing).
@@ -2696,13 +3269,39 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 s = s + menubarEmitKeyPriority(mbKW, qt)
             END IF
         NEXT mbKI
+        ' Open-ComboBox popup key handling (modal while the popup shows).
+        DIM cbKI AS INTEGER
+        FOR cbKI = 0 TO n - 1
+            IF f.Widgets[cbKI].Kind = "ComboBox" AND widgetLive(f, cbKI) THEN
+                s = s + comboBoxEmitKeyPriority(f.Widgets[cbKI], strconv.Itoa(cbKI), qt)
+            END IF
+            ' A PropGrid value being edited takes the keys the same way.
+            IF f.Widgets[cbKI].Kind = "PropGrid" AND widgetLive(f, cbKI) THEN
+                s = s + propGridEmitKeyPriority(f.Widgets[cbKI], strconv.Itoa(cbKI), qt)
+            END IF
+        NEXT cbKI
         s = s + "    END IF\n"
     END IF
     ' --- Mouse click hit-test — back-to-front so a later (drawn-on-
     '     top) widget wins. Each kind reacts the way its keyboard
-    '     handler does, focus follows the click. Hit-test box uses
-    '     the design (X, Y, W, H) which matches what the user sees
-    '     and was already used for the drag/select in DBtui.
+    '     handler does, focus follows the click. The hit-test box is
+    '     the design (X, Y, W, H), adjusted by the same anchor deltas
+    '     the View draws with (anchorHitPos / anchorHitSize).
+    ' Un-chromed forms with anchored widgets: recompute the View's clamped
+    ' w/h here so the hit boxes below track the same geometry it draws.
+    DIM hitNeedW AS BOOLEAN
+    DIM hitNeedH AS BOOLEAN
+    hitNeedW, hitNeedH = anchorHitNeeds(f)
+    IF hitNeedW THEN
+        s = s + "    DIM _hitW AS INTEGER = m.Width\n"
+        s = s + "    IF _hitW < 1 THEN _hitW = 80\n"
+        s = s + floorLines(f, "    ", "_hitW", "")
+    END IF
+    IF hitNeedH THEN
+        s = s + "    DIM _hitH AS INTEGER = m.Height\n"
+        s = s + "    IF _hitH < 1 THEN _hitH = 24\n"
+        s = s + floorLines(f, "    ", "", "_hitH")
+    END IF
     s = s + "    DIM mc AS tea.MouseClickMsg\n"
     s = s + "    DIM mcOk AS BOOLEAN\n"
     s = s + "    mc, mcOk = msg.(tea.MouseClickMsg)\n"
@@ -2714,9 +3313,15 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "        IF mc.Button = tea.MouseRight THEN _fmb = " + qt + "right" + qt + "\n"
         s = s + "        Form_Mouse(" + qt + "click" + qt + ", _fmb, mc.X, mc.Y)\n"
         s = s + "        IF _dbtuiQuitReq THEN\n"
-        s = s + "            Form_Close()\n"
-        s = s + "            RETURN m, tea.Quit\n"
+        s = s + emitQuit("            ", hasQueryClose, "", qt)
         s = s + "        END IF\n"
+        s = s + "    END IF\n"
+    END IF
+    ' MouseDown (any button) for the widget under the cursor, before the
+    ' built-in left-click handling below.
+    IF liveAny(f, "MouseDown") OR liveAny(f, "MouseUp") THEN
+        s = s + "    IF mcOk THEN\n"
+        s = s + liveEmitMouseCall("down", "mc", "        ", qt)
         s = s + "    END IF\n"
     END IF
     s = s + "    IF mcOk AND mc.Button = tea.MouseLeft THEN\n"
@@ -2736,6 +3341,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             s = s + "            IF mc.X >= gstart AND ggi = " + strconv.Itoa(gidx) + " THEN\n"
             s = s + "                m._minimized = NOT m._minimized\n"
             s = s + "                _formSize(@m)\n"
+            IF stretchAny(f) THEN s = s + "                _dbtuiStretch(@m)\n"
             s = s + "                RETURN m, NIL\n"
             s = s + "            END IF\n"
             gidx = gidx + 1
@@ -2745,14 +3351,14 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             s = s + "                m._maximized = NOT m._maximized\n"
             s = s + "                m._minimized = FALSE\n"
             s = s + "                _formSize(@m)\n"
+            IF stretchAny(f) THEN s = s + "                _dbtuiStretch(@m)\n"
             s = s + "                RETURN m, NIL\n"
             s = s + "            END IF\n"
             gidx = gidx + 1
         END IF
         IF f.ShowClose THEN
             s = s + "            IF mc.X >= gstart AND ggi = " + strconv.Itoa(gidx) + " THEN\n"
-            s = s + "                Form_Close()\n"
-            s = s + "                RETURN m, tea.Quit\n"
+            s = s + emitQuit("                ", hasQueryClose, "close", qt)
             s = s + "            END IF\n"
             gidx = gidx + 1
         END IF
@@ -2767,7 +3373,11 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         FOR dcI = 0 TO n - 1
             DIM dcW AS DesignWidget = f.Widgets[dcI]
             IF dcW.Kind = "Dialog" THEN
-                s = s + dialogEmitClickPriority(dcW, qt)
+                IF liveDialogFocus(dcW, "LostFocus") THEN
+                    s = s + liveAfterCalls(dialogEmitClickPriority(dcW, qt), dcW.Name + "_Close(", dcW.Name + "_LostFocus()")
+                ELSE
+                    s = s + dialogEmitClickPriority(dcW, qt)
+                END IF
             END IF
         NEXT dcI
     END IF
@@ -2782,32 +3392,67 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             END IF
         NEXT mbMI
     END IF
+    ' Open-ComboBox popup click priority — hit-test the popup rect stashed by
+    ' the View; a click anywhere else closes the popup.
+    IF hasCombo THEN
+        DIM cbMI AS INTEGER
+        FOR cbMI = 0 TO n - 1
+            DIM cbMW AS DesignWidget = f.Widgets[cbMI]
+            IF cbMW.Kind = "ComboBox" AND widgetLive(f, cbMI) THEN
+                DIM cbMXs AS STRING
+                DIM cbMYs AS STRING
+                DIM cbMWs AS STRING
+                DIM cbMHs AS STRING
+                cbMXs, cbMYs, cbMWs, cbMHs = liveBox(f, cbMI, FALSE)
+                s = s + comboBoxEmitClickPriority(cbMW, strconv.Itoa(cbMI), cbMXs, cbMYs, cbMWs, cbMHs, qt)
+            END IF
+        NEXT cbMI
+    END IF
+    ' A PropGrid value being edited is committed by a click anywhere.
+    IF hasTable THEN
+        DIM pgMI AS INTEGER
+        FOR pgMI = 0 TO n - 1
+            IF f.Widgets[pgMI].Kind = "PropGrid" AND widgetLive(f, pgMI) THEN
+                s = s + propGridEmitClickPriority(f.Widgets[pgMI], strconv.Itoa(pgMI), qt)
+            END IF
+        NEXT pgMI
+    END IF
     ' DBasic identifiers are case-insensitive AND codegen hoists
     ' DIMs to function-scope, so every new local in this generator
     ' has to dodge collisions with the other loops above (mi/mw in
     ' Main-init, di/dw in dispatchClick, etc.). Prefixing with "mc"
     ' for "mouse-click" keeps everything distinct.
-    DIM mci AS INTEGER
-    FOR mci = n - 1 TO 0 STEP 0 - 1
+    ' Front-to-back: later widgets first, a Panel's children before the Panel.
+    ' A container's scrollbar is drawn over its children: it is asked first.
+    s = s + sbEmitClickPriority(f, qt)
+    DIM hitOrder AS []INTEGER = liveHitOrder(f)
+    ' Widgets created at run time are drawn on top: they get the click first.
+    s = s + dynEmitClickHook()
+    DIM mcq AS INTEGER
+    FOR mcq = 0 TO LEN(hitOrder) - 1
+        DIM mci AS INTEGER = hitOrder[mcq]
         DIM mcw AS DesignWidget = f.Widgets[mci]
-        DIM mcXs AS STRING = strconv.Itoa(mcw.X)
-        DIM mcYs AS STRING = strconv.Itoa(mcw.Y)
-        DIM mcWs AS STRING = strconv.Itoa(mcw.W)
-        DIM mcHs AS STRING = strconv.Itoa(mcw.H)
+        ' Anchor-aware box (plain constants when the widget isn't anchored);
+        ' a Panel child's box follows its Panel and the Panel's scroll.
+        DIM mcXs AS STRING
+        DIM mcYs AS STRING
+        DIM mcWs AS STRING
+        DIM mcHs AS STRING
+        mcXs, mcYs, mcWs, mcHs = liveBox(f, mci, FALSE)
         DIM mcIStr AS STRING = strconv.Itoa(mci)
-      IF mcw.Parent = "" THEN
-        s = s + "        IF mc.X >= " + mcXs + " AND mc.X < " + mcXs + " + " + mcWs + " AND mc.Y >= " + mcYs + " AND mc.Y < " + mcYs + " + " + mcHs + " THEN\n"
-        s = s + "            m.Focus = " + mcIStr + "\n"
-        IF hasTextInput OR hasTextArea OR hasTable THEN s = s + "            syncFocusComp(@m)\n"
+      IF mcw.Kind <> "Dialog" OR mcw.Parent = "" THEN
+        s = s + "        IF mc.X >= " + mcXs + " AND mc.X < " + mcXs + " + " + mcWs + " AND mc.Y >= " + mcYs + " AND mc.Y < " + mcYs + " + " + mcHs + liveClip(f, mci, "mc.X", "mc.Y") + liveHitGuard(f, mci) + " THEN\n"
+        ' A disabled widget still covers its cells: the click stops here.
+        IF liveStateExpr(f, mci, "Disabled") <> "" THEN s = s + "            IF " + liveStateExpr(f, mci, "Disabled") + " THEN RETURN m, NIL\n"
+        s = s + liveEmitFocusSet(f, "            ", mcIStr, hasSync)
         IF widgetForwards(mcw.Kind) THEN
-            ' Component-backed: the click only takes focus (done above);
-            ' selection is via keyboard / wheel forwarded to the component.
-            ' (Click coords don't map into the component's own space.)
-            ' Exception: a framed ScrollPanel's scrollbar arrows/track ARE
-            ' clickable and scroll its viewport.
-            IF mcw.Kind = "ScrollPanel" AND widgetFramed(mcw) THEN
-                s = s + scrollPanelEmitGutterClick(mcw, mcXs, mcYs, qt)
-            END IF
+            ' Component-backed: the click takes focus (done above), then is
+            ' mapped into the component by hand where it has a meaning —
+            ' bubbles components don't handle mouse clicks themselves.
+            ' A framed ScrollPanel's scrollbar arrows/track are clickable and
+            ' scroll its viewport.
+            ' So are a framed TextArea's.
+            s = s + gutEmitClick(f, mci, qt)
             ' ListBox: a click selects the row under the cursor (the list has
             ' no title/status/help/filter, so items start at the widget's Y —
             ' relative row maps straight to the on-page item). Paginator math
@@ -2818,7 +3463,10 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 ' Items start one row down inside a framed list (below the top
                 ' border); clicks on the border rows then map out of range.
                 DIM lbOriginY AS STRING = mcYs
-                IF widgetFramed(mcw) THEN lbOriginY = strconv.Itoa(mcw.Y + 1)
+                IF widgetFramed(mcw) THEN
+                    lbOriginY = strconv.Itoa(mcw.Y + 1)
+                    IF mcYs <> strconv.Itoa(mcw.Y) THEN lbOriginY = "(" + mcYs + " + 1)"
+                END IF
                 s = s + "            DIM lcRel" + mcIStr + " AS INTEGER = mc.Y - " + lbOriginY + "\n"
                 s = s + "            DIM lcPP" + mcIStr + " AS INTEGER = m." + lbf + ".Paginator.PerPage\n"
                 s = s + "            IF lcPP" + mcIStr + " > 0 AND lcRel" + mcIStr + " >= 0 AND lcRel" + mcIStr + " < lcPP" + mcIStr + " THEN\n"
@@ -2840,7 +3488,37 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 s = s + "                END IF\n"
                 s = s + "            END IF\n"
             END IF
+            ' TextInput: put the cursor on the clicked column (the field was
+            ' focused just above, which _tiClickAt relies on).
+            ' PropGrid: select the clicked row / edit the selected one.
+            IF mcw.Kind = "PropGrid" THEN s = s + propGridEmitMouse(mcw, mcIStr, mcYs, qt)
+            IF mcw.Kind = "TextInput" THEN
+                DIM tif AS STRING = mcw.Name + compSuffix(mcw.Kind)
+                s = s + "            m." + tif + " = _tiClickAt(m." + tif + ", mc.X - " + mcXs + ")\n"
+            END IF
+            ' TextArea: put the cursor on the clicked row + column. The
+            ' component maps view-relative cells to a buffer position itself
+            ' (scroll offset, soft wrap, gutter, wide characters); a zero-
+            ' length selection is how its public API moves the cursor there.
+            IF mcw.Kind = "TextArea" THEN
+                DIM taf AS STRING = mcw.Name + compSuffix(mcw.Kind)
+                IF widgetFramed(mcw) THEN
+                    ' Content sits inside the border; ignore clicks on the
+                    ' frame / scrollbar gutters themselves.
+                    s = s + "            DIM tcX" + mcIStr + " AS INTEGER = mc.X - " + mcXs + " - 1\n"
+                    s = s + "            DIM tcY" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + " - 1\n"
+                    s = s + "            IF tcX" + mcIStr + " >= 0 AND tcX" + mcIStr + " < " + rtW(mcw, framedContentW(mcw)) + " AND tcY" + mcIStr + " >= 0 AND tcY" + mcIStr + " < " + rtH(mcw, framedContentH(mcw)) + " THEN\n"
+                    s = s + "                m." + taf + ".BeginSelection(tcX" + mcIStr + ", tcY" + mcIStr + ")\n"
+                    s = s + "                m." + taf + ".EndSelection()\n"
+                    s = s + "            END IF\n"
+                ELSE
+                    s = s + "            m." + taf + ".BeginSelection(mc.X - " + mcXs + ", mc.Y - " + mcYs + ")\n"
+                    s = s + "            m." + taf + ".EndSelection()\n"
+                END IF
+            END IF
             s = s + "            _ = mc\n"
+        ELSEIF mcw.Kind = "ComboBox" THEN
+            s = s + comboBoxEmitMouse(mcw, qt)
         ELSEIF mcw.Kind = "Button" THEN
             s = s + buttonEmitMouse(mcw, qt)
         ELSEIF mcw.Kind = "Checkbox" THEN
@@ -2853,59 +3531,30 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             ' Title-row click: pick the menu by column. Clicking the
             ' already-open active menu closes it; otherwise open it.
             s = s + menubarEmitMouse(mcw, mcIStr, mcXs, qt)
-        ELSEIF mcw.Kind = "ScrollPanel" THEN
-            ' Click the ▲ row (relative Y = 1) scrolls up; the ▼ row
-            ' (relative Y = H-2) scrolls down.
-            DIM spcVis AS INTEGER = mcw.H - 2
-            IF spcVis < 1 THEN spcVis = 1
-            DIM spcMax AS INTEGER = LEN(mcw.Items) - spcVis
-            IF spcMax < 0 THEN spcMax = 0
-            s = s + "            DIM spRel" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + "\n"
-            s = s + "            IF spRel" + mcIStr + " = 1 AND m." + mcw.Name + "_Scroll > 0 THEN m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll - 1\n"
-            s = s + "            IF spRel" + mcIStr + " = " + strconv.Itoa(mcw.H - 2) + " AND m." + mcw.Name + "_Scroll < " + strconv.Itoa(spcMax) + " THEN m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll + 1\n"
-            ' Track paging: a click on the scrollbar column (relative X =
-            ' W-2) between the ▲/▼ arrows (relative Y 2..H-3) pages up if
-            ' above the thumb, down if below. Page = one visible window.
-            ' Recompute the thumb's track index exactly as the View does.
-            DIM spcTrack AS INTEGER = mcw.H - 4
-            IF spcTrack > 0 THEN
-                s = s + "            DIM spRelX" + mcIStr + " AS INTEGER = mc.X - " + mcXs + "\n"
-                s = s + "            IF spRelX" + mcIStr + " = " + strconv.Itoa(mcw.W - 2) + " AND spRel" + mcIStr + " >= 2 AND spRel" + mcIStr + " <= " + strconv.Itoa(mcw.H - 3) + " THEN\n"
-                s = s + "                DIM spThm" + mcIStr + " AS INTEGER = 0\n"
-                s = s + "                IF " + strconv.Itoa(spcMax) + " > 0 THEN\n"
-                s = s + "                    spThm" + mcIStr + " = (m." + mcw.Name + "_Scroll * " + strconv.Itoa(spcTrack - 1) + ") / " + strconv.Itoa(spcMax) + "\n"
-                s = s + "                    IF spThm" + mcIStr + " < 0 THEN spThm" + mcIStr + " = 0\n"
-                s = s + "                    IF spThm" + mcIStr + " > " + strconv.Itoa(spcTrack - 1) + " THEN spThm" + mcIStr + " = " + strconv.Itoa(spcTrack - 1) + "\n"
-                s = s + "                END IF\n"
-                s = s + "                DIM spClk" + mcIStr + " AS INTEGER = spRel" + mcIStr + " - 2\n"
-                s = s + "                IF spClk" + mcIStr + " < spThm" + mcIStr + " THEN\n"
-                s = s + "                    m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll - " + strconv.Itoa(spcVis) + "\n"
-                s = s + "                    IF m." + mcw.Name + "_Scroll < 0 THEN m." + mcw.Name + "_Scroll = 0\n"
-                s = s + "                END IF\n"
-                s = s + "                IF spClk" + mcIStr + " > spThm" + mcIStr + " THEN\n"
-                s = s + "                    m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll + " + strconv.Itoa(spcVis) + "\n"
-                s = s + "                    IF m." + mcw.Name + "_Scroll > " + strconv.Itoa(spcMax) + " THEN m." + mcw.Name + "_Scroll = " + strconv.Itoa(spcMax) + "\n"
-                s = s + "                END IF\n"
-                s = s + "            END IF\n"
-            END IF
         ELSEIF mcw.Kind = "Tree" THEN
             s = s + treeEmitMouse(mcw, mcIStr, mcYs, qt)
         ELSEIF mcw.Kind = "TabStrip" THEN
-            s = s + tabStripEmitMouse(mcw, mcIStr, mcXs, mcYs, qt)
+            s = s + tabStripEmitMouse(mcw, mcIStr, mcXs, mcYs, liveTabHasPages(f, mci), qt)
         ELSEIF mcw.Kind = "Panel" THEN
-            s = s + panelEmitMouse(mcw, mcIStr, mcYs, f.Widgets, qt)
+            s = s + panelEmitMouse(mcw, mcIStr, mcYs, mcHs, f, qt)
         ELSEIF mcw.Kind = "Canvas" THEN
             ' Hand the click to the user with canvas-local (0-based) coords.
             s = s + "            " + mcw.Name + "_Click(mc.X - " + mcXs + ", mc.Y - " + mcYs + ")\n"
+            ' The click handler may have called RequestQuit() (e.g. a hand-
+            ' drawn Quit button); honour it now rather than at the next key.
+            s = s + "            IF _dbtuiQuitReq THEN\n"
+            s = s + emitQuit("                ", hasQueryClose, "", qt)
+            s = s + "            END IF\n"
         ELSE
-            ' Label / TextInput / ProgressBar: focus follows the
-            ' click but no state change. (TextInput Tier 2.)
+            ' Label / ProgressBar: focus follows the click but no state
+            ' change.
             s = s + "            _ = mc\n"
         END IF
+        s = s + liveEmitClickEvents(f, mci)
         s = s + "            RETURN m, NIL\n"
         s = s + "        END IF\n"
       END IF
-    NEXT mci
+    NEXT mcq
     s = s + "    END IF\n"
     ' --- Mouse hover -> highlight (NOT focus) the widget under the cursor.
     '     Sets m.Hover only; keyboard focus (m.Focus) stays put. Moving off
@@ -2915,24 +3564,46 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     s = s + "    DIM mmOk AS BOOLEAN\n"
     s = s + "    mm, mmOk = msg.(tea.MouseMotionMsg)\n"
     s = s + "    IF mmOk THEN\n"
-    IF hasCanvas THEN s = s + "        Form_Mouse(" + qt + "motion" + qt + ", " + qt + qt + ", mm.X, mm.Y)\n"
+    ' Raw motion hook (Canvas forms). The button held during the move is
+    ' reported so the program can tell a drag from a plain hover.
+    IF hasCanvas THEN
+        s = s + "        DIM _mmb AS STRING = " + qt + qt + "\n"
+        s = s + "        IF mm.Button = tea.MouseLeft THEN _mmb = " + qt + "left" + qt + "\n"
+        s = s + "        IF mm.Button = tea.MouseRight THEN _mmb = " + qt + "right" + qt + "\n"
+        s = s + "        Form_Mouse(" + qt + "motion" + qt + ", _mmb, mm.X, mm.Y)\n"
+    END IF
+    IF liveAny(f, "MouseMove") THEN s = s + liveEmitMouseCall("move", "mm", "        ", qt)
+    ' A scrollbar thumb being dragged follows the pointer.
+    s = s + sbEmitMotion(f, qt)
     s = s + "        DIM mmHit AS INTEGER = 0 - 1\n"
-    DIM mmi AS INTEGER
-    FOR mmi = n - 1 TO 0 STEP 0 - 1
+    s = s + dynEmitHoverHook()
+    DIM mmq AS INTEGER
+    FOR mmq = 0 TO LEN(hitOrder) - 1
+        DIM mmi AS INTEGER = hitOrder[mmq]
         DIM mmw AS DesignWidget = f.Widgets[mmi]
-        IF mmw.Parent = "" THEN
-            DIM mmXs AS STRING = strconv.Itoa(mmw.X)
-            DIM mmYs AS STRING = strconv.Itoa(mmw.Y)
-            DIM mmWs AS STRING = strconv.Itoa(mmw.W)
+        IF mmw.Kind <> "Dialog" OR mmw.Parent = "" THEN
+            DIM mmXs AS STRING
+            DIM mmYs AS STRING
+            DIM mmWs AS STRING
+            DIM mmHs AS STRING
+            mmXs, mmYs, mmWs, mmHs = liveBox(f, mmi, FALSE)
             ' Hover hit-height. TabStrip only hovers on its caption row (the
             ' rest of the strip is the tab body), so its hover rect is 1 row
             ' tall; every other widget uses its full height.
-            DIM mmHs AS STRING = strconv.Itoa(mmw.H)
-            IF mmw.Kind = "TabStrip" THEN mmHs = "1"
-            s = s + "        IF mmHit < 0 AND mm.X >= " + mmXs + " AND mm.X < " + mmXs + " + " + mmWs + " AND mm.Y >= " + mmYs + " AND mm.Y < " + mmYs + " + " + mmHs + " THEN mmHit = " + strconv.Itoa(mmi) + "\n"
+            IF mmw.Kind = "TabStrip" THEN
+                mmHs = "1"
+                ' Inside a frame the caption row is one cell down.
+                IF widgetFramed(mmw) THEN mmYs = "(" + mmYs + " + 1)"
+            END IF
+            s = s + "        IF mmHit < 0 AND mm.X >= " + mmXs + " AND mm.X < " + mmXs + " + " + mmWs + " AND mm.Y >= " + mmYs + " AND mm.Y < " + mmYs + " + " + mmHs + liveClip(f, mmi, "mm.X", "mm.Y") + liveHitGuard(f, mmi) + " THEN mmHit = " + strconv.Itoa(mmi) + "\n"
         END IF
-    NEXT mmi
+    NEXT mmq
     s = s + "        _ = mm\n"
+    ' A disabled widget shows no hover highlight.
+    DIM mmdI AS INTEGER
+    FOR mmdI = 0 TO n - 1
+        IF widgetLive(f, mmdI) AND liveStateExpr(f, mmdI, "Disabled") <> "" THEN s = s + "        IF mmHit = " + strconv.Itoa(mmdI) + " AND (" + liveStateExpr(f, mmdI, "Disabled") + ") THEN mmHit = 0 - 1\n"
+    NEXT mmdI
     s = s + "        m.Hover = mmHit\n"
     ' Which tab caption is under the cursor? For each TabStrip, walk the
     ' caption segments (each tab = label width + 2 for its [ ]/padding,
@@ -2942,10 +3613,19 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM mmtI AS INTEGER
     FOR mmtI = 0 TO n - 1
         DIM mmtw AS DesignWidget = f.Widgets[mmtI]
-        IF mmtw.Kind = "TabStrip" AND mmtw.Parent = "" AND LEN(mmtw.Items) > 0 THEN
+        IF mmtw.Kind = "TabStrip" AND widgetLive(f, mmtI) AND LEN(mmtw.Items) > 0 THEN
             DIM mmtSfx AS STRING = strconv.Itoa(mmtI)
             s = s + "        IF mmHit = " + mmtSfx + " THEN\n"
-            s = s + "            DIM thCol" + mmtSfx + " AS INTEGER = mm.X - " + strconv.Itoa(mmtw.X) + "\n"
+            DIM mmtXs AS STRING
+            DIM mmtYs AS STRING
+            DIM mmtWs AS STRING
+            DIM mmtHs AS STRING
+            mmtXs, mmtYs, mmtWs, mmtHs = liveBox(f, mmtI, FALSE)
+            _ = mmtYs
+            _ = mmtWs
+            _ = mmtHs
+            IF widgetFramed(mmtw) THEN mmtXs = mmtXs + " - 1"
+            s = s + "            DIM thCol" + mmtSfx + " AS INTEGER = mm.X - " + mmtXs + "\n"
             s = s + "            DIM thAcc" + mmtSfx + " AS INTEGER = 0\n"
             s = s + "            DIM thW" + mmtSfx + " AS INTEGER = 0\n"
             DIM mmtK AS INTEGER
@@ -2960,8 +3640,16 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     ' Menubar: which top-level title is under the cursor (reuses m.HoverTab).
     DIM mmnI AS INTEGER
     FOR mmnI = 0 TO n - 1
-        IF f.Widgets[mmnI].Kind = "Menubar" AND f.Widgets[mmnI].Parent = "" THEN
-            s = s + menubarEmitHoverTab(f.Widgets[mmnI], strconv.Itoa(mmnI), qt)
+        IF f.Widgets[mmnI].Kind = "Menubar" AND widgetLive(f, mmnI) THEN
+            DIM mmnXs AS STRING
+            DIM mmnYs AS STRING
+            DIM mmnWs AS STRING
+            DIM mmnHs AS STRING
+            mmnXs, mmnYs, mmnWs, mmnHs = liveBox(f, mmnI, FALSE)
+            _ = mmnYs
+            _ = mmnWs
+            _ = mmnHs
+            s = s + menubarEmitHoverTab(f.Widgets[mmnI], strconv.Itoa(mmnI), mmnXs, qt)
         END IF
     NEXT mmnI
     s = s + "        RETURN m, NIL\n"
@@ -2978,21 +3666,50 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "        IF mw.Button = tea.MouseWheelDown THEN _fmw = " + qt + "down" + qt + "\n"
         s = s + "        Form_Mouse(" + qt + "wheel" + qt + ", _fmw, mw.X, mw.Y)\n"
     END IF
-    DIM mwi AS INTEGER
-    FOR mwi = n - 1 TO 0 STEP 0 - 1
+    ' An open file dialog takes the wheel: it moves the list's highlight.
+    IF hasFileDlg THEN
+        DIM fdWI AS INTEGER
+        FOR fdWI = 0 TO n - 1
+            IF dialogIsFile(f.Widgets[fdWI]) THEN s = s + fileDlgEmitWheelPriority(f.Widgets[fdWI], qt)
+        NEXT fdWI
+    END IF
+    IF hasCombo THEN
+        DIM cbWI AS INTEGER
+        FOR cbWI = 0 TO n - 1
+            IF f.Widgets[cbWI].Kind = "ComboBox" AND widgetLive(f, cbWI) THEN
+                s = s + comboBoxEmitWheelPriority(f.Widgets[cbWI], qt)
+            END IF
+        NEXT cbWI
+    END IF
+    s = s + dynEmitWheelHook()
+    DIM mwq AS INTEGER
+    FOR mwq = 0 TO LEN(hitOrder) - 1
+        DIM mwi AS INTEGER = hitOrder[mwq]
         DIM mww AS DesignWidget = f.Widgets[mwi]
         DIM mwScroll AS BOOLEAN = (mww.Kind = "ListBox" OR mww.Kind = "ComboBox" OR mww.Kind = "PropGrid" OR mww.Kind = "ScrollBar" OR mww.Kind = "ScrollPanel" OR mww.Kind = "Tree")
-        IF mww.Parent = "" AND mwScroll THEN
-            DIM mwXs AS STRING = strconv.Itoa(mww.X)
-            DIM mwYs AS STRING = strconv.Itoa(mww.Y)
-            DIM mwWs AS STRING = strconv.Itoa(mww.W)
-            DIM mwHs AS STRING = strconv.Itoa(mww.H)
+        DIM mwXs AS STRING
+        DIM mwYs AS STRING
+        DIM mwWs AS STRING
+        DIM mwHs AS STRING
+        mwXs, mwYs, mwWs, mwHs = liveBox(f, mwi, FALSE)
+        ' A Panel with somewhere to scroll takes the wheel over its border,
+        ' its empty interior and any child that does not scroll itself (those
+        ' come earlier in the hit order and return first).
+        DIM mwPnMax AS STRING = ""
+        IF (mww.Kind = "Panel" OR liveTabHasPages(f, mwi)) AND widgetLive(f, mwi) THEN
+            mwPnMax = panelScrollMax(f, mww, mwHs)
+            IF mwPnMax <> "0" THEN mwScroll = TRUE
+        END IF
+        IF mwScroll THEN
             DIM mwNm AS STRING = mww.Name
-            DIM mwVis AS INTEGER = mww.H - 2
-            IF mwVis < 1 THEN mwVis = 1
-            DIM mwSpMax AS INTEGER = LEN(mww.Items) - mwVis
-            IF mwSpMax < 0 THEN mwSpMax = 0
-            s = s + "        IF mw.X >= " + mwXs + " AND mw.X < " + mwXs + " + " + mwWs + " AND mw.Y >= " + mwYs + " AND mw.Y < " + mwYs + " + " + mwHs + " THEN\n"
+            s = s + "        IF mw.X >= " + mwXs + " AND mw.X < " + mwXs + " + " + mwWs + " AND mw.Y >= " + mwYs + " AND mw.Y < " + mwYs + " + " + mwHs + liveClip(f, mwi, "mw.X", "mw.Y") + liveHitGuard(f, mwi) + " THEN\n"
+            IF liveStateExpr(f, mwi, "Disabled") <> "" THEN s = s + "            IF " + liveStateExpr(f, mwi, "Disabled") + " THEN RETURN m, NIL\n"
+            ' Scroll chaining: a widget inside a scrolling container notes
+            ' where it is before the wheel turns (wheelState); if it is still
+            ' there afterwards it was at its end, and the wheel goes on to
+            ' the container (wheelChain, below).
+            DIM mwChain AS STRING = wheelChain(f, mwi)
+            IF mwChain <> "" THEN s = s + "            DIM wcB" + strconv.Itoa(mwi) + " AS INTEGER = " + wheelState(f, mwi) + "\n"
             IF mww.Kind = "ListBox" OR mww.Kind = "ComboBox" THEN
                 ' bubbles/list ignores MouseWheelMsg, so move its cursor
                 ' explicitly (CursorUp/Down page automatically) and fire
@@ -3005,9 +3722,11 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 s = s + "                m." + mwlf + ".CursorDown()\n"
                 s = s + "            END IF\n"
                 s = s + "            IF m." + mwlf + ".Index() <> wwPrev" + strconv.Itoa(mwi) + " THEN dispatchChange(" + qt + mwNm + qt + ")\n"
+            ELSEIF mww.Kind = "PropGrid" THEN
+                s = s + propGridEmitWheel(mww, strconv.Itoa(mwi), qt)
             ELSEIF widgetForwards(mww.Kind) THEN
-                ' Other component-backed kinds (PropGrid): forward the wheel
-                ' to the component's Update (it scrolls / moves itself).
+                ' ScrollPanel: forward the wheel to the viewport's Update (it
+                ' scrolls itself).
                 s = s + "            DIM wwc" + strconv.Itoa(mwi) + " AS tea.Cmd\n"
                 s = s + "            m." + mwNm + compSuffix(mww.Kind) + ", wwc" + strconv.Itoa(mwi) + " = m." + mwNm + compSuffix(mww.Kind) + ".Update(msg)\n"
                 s = s + "            _ = wwc" + strconv.Itoa(mwi) + "\n"
@@ -3023,11 +3742,11 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 s = s + "                    dispatchChange(" + qt + mwNm + qt + ")\n"
                 s = s + "                END IF\n"
                 s = s + "            END IF\n"
-            ELSEIF mww.Kind = "ScrollPanel" THEN
+            ELSEIF mww.Kind = "Panel" OR mww.Kind = "TabStrip" THEN
                 s = s + "            IF mw.Button = tea.MouseWheelUp THEN\n"
                 s = s + "                IF m." + mwNm + "_Scroll > 0 THEN m." + mwNm + "_Scroll = m." + mwNm + "_Scroll - 1\n"
                 s = s + "            ELSE\n"
-                s = s + "                IF m." + mwNm + "_Scroll < " + strconv.Itoa(mwSpMax) + " THEN m." + mwNm + "_Scroll = m." + mwNm + "_Scroll + 1\n"
+                s = s + "                IF m." + mwNm + "_Scroll < " + mwPnMax + " THEN m." + mwNm + "_Scroll = m." + mwNm + "_Scroll + 1\n"
                 s = s + "            END IF\n"
             ELSEIF mww.Kind = "Tree" THEN
                 s = s + "            DIM twVis" + mwNm + " AS []INTEGER = treeVisibleRows(" + mwNm + "_depths(), m." + mwNm + "_Collapsed)\n"
@@ -3048,13 +3767,60 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 s = s + "                END IF\n"
                 s = s + "            END IF\n"
             END IF
+            IF mwChain <> "" THEN
+                s = s + "            IF " + wheelState(f, mwi) + " = wcB" + strconv.Itoa(mwi) + " THEN\n"
+                s = s + mwChain
+                s = s + "            END IF\n"
+            END IF
             s = s + "            RETURN m, NIL\n"
             s = s + "        END IF\n"
         END IF
-    NEXT mwi
+    NEXT mwq
     s = s + "        _ = mw\n"
     s = s + "        RETURN m, NIL\n"
     s = s + "    END IF\n"
+    ' Raw button-release hook (Canvas forms): with "click" (the press) and
+    ' "motion" carrying the held button, this completes press / drag / drop.
+    ' The same message carries a widget's MouseUp (sent to the widget the
+    ' button went down on).
+    DIM anyMouseUp AS BOOLEAN = liveAny(f, "MouseUp")
+    IF hasCanvas OR anyMouseUp OR sbAny(f) THEN
+        s = s + "    DIM mrl AS tea.MouseReleaseMsg\n"
+        s = s + "    DIM mrlOk AS BOOLEAN\n"
+        s = s + "    mrl, mrlOk = msg.(tea.MouseReleaseMsg)\n"
+        s = s + "    IF mrlOk THEN\n"
+        ' The button is up: a scrollbar thumb is no longer held.
+        IF sbAny(f) THEN
+            s = s + "        m._sbDrag = 0 - 1\n"
+            s = s + "        _ = mrl\n"
+        END IF
+        IF hasCanvas THEN
+            s = s + "        DIM _mrb AS STRING = " + qt + qt + "\n"
+            s = s + "        IF mrl.Button = tea.MouseLeft THEN _mrb = " + qt + "left" + qt + "\n"
+            s = s + "        IF mrl.Button = tea.MouseRight THEN _mrb = " + qt + "right" + qt + "\n"
+            s = s + "        Form_Mouse(" + qt + "release" + qt + ", _mrb, mrl.X, mrl.Y)\n"
+            s = s + "        IF _dbtuiQuitReq THEN\n"
+            s = s + emitQuit("            ", hasQueryClose, "", qt)
+            s = s + "        END IF\n"
+        END IF
+        IF anyMouseUp THEN s = s + liveEmitMouseCall("up", "mrl", "        ", qt)
+        s = s + "        RETURN m, NIL\n"
+        s = s + "    END IF\n"
+    END IF
+    ' Bracketed paste (what a terminal sends when IT handles the paste
+    ' shortcut): hand the text to the program's Form_Paste, if it has one.
+    IF hasPasteHook THEN
+        s = s + "    DIM pst AS tea.PasteMsg\n"
+        s = s + "    DIM pstOk AS BOOLEAN\n"
+        s = s + "    pst, pstOk = msg.(tea.PasteMsg)\n"
+        s = s + "    IF pstOk THEN\n"
+        s = s + "        Form_Paste(pst.Content)\n"
+        s = s + "        RETURN m, NIL\n"
+        s = s + "    END IF\n"
+    END IF
+    ' A key was released (only a terminal that speaks the kitty keyboard
+    ' protocol says so): Form_KeyUp, then the focused widget's KeyUp.
+    s = s + liveEmitKeyUp(f, hasFormKeyUp)
     s = s + "    DIM k AS tea.KeyPressMsg\n"
     s = s + "    DIM kOk AS BOOLEAN\n"
     s = s + "    k, kOk = msg.(tea.KeyPressMsg)\n"
@@ -3067,37 +3833,52 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "        _dbtuiKeyConsumed = FALSE\n"
         s = s + "        Form_Key(key)\n"
         s = s + "        IF _dbtuiQuitReq THEN\n"
-        s = s + "            Form_Close()\n"
-        s = s + "            RETURN m, tea.Quit\n"
+        s = s + emitQuit("            ", hasQueryClose, "", qt)
         s = s + "        END IF\n"
         s = s + "        IF _dbtuiKeyConsumed THEN RETURN m, NIL\n"
     END IF
+    ' The focused widget's KeyDown / KeyPress, ahead of all built-in keys.
+    s = s + liveEmitKeyEvents(f, hasCanvas)
+    ' A widget created at run time has the focus: the key is its.
+    s = s + dynEmitKeyHook()
     s = s + "        IF key = " + qt + "ctrl+c" + qt + " OR key = " + qt + "esc" + qt + " THEN\n"
-    s = s + "            Form_Close()\n"
-    s = s + "            RETURN m, tea.Quit\n"
+    s = s + emitQuit("            ", hasQueryClose, "key", qt)
     s = s + "        END IF\n"
     IF n > 0 THEN
         s = s + "        IF key = " + qt + "tab" + qt + " THEN\n"
-        s = s + "            m.Focus = (m.Focus + 1) MOD " + nStr + "\n"
-        IF hasTextInput OR hasTextArea OR hasTable THEN s = s + "            syncFocusComp(@m)\n"
+        IF focusFn THEN
+            ' Skips hidden / disabled widgets and fires LostFocus / GotFocus.
+            s = s + "            _dbtuiSetFocus(@m, _dbtuiNextFocus(@m, m.Focus, 1))\n"
+            IF liveHasChildren(f) THEN s = s + "            _dbtuiReveal(@m, m.Focus)\n"
+        ELSE
+            s = s + "            m.Focus = (m.Focus + 1) MOD " + nStr + "\n"
+            IF hasSync THEN s = s + "            syncFocusComp(@m)\n"
+        END IF
         s = s + "            RETURN m, NIL\n"
         s = s + "        END IF\n"
         s = s + "        IF key = " + qt + "shift+tab" + qt + " THEN\n"
-        s = s + "            m.Focus = m.Focus - 1\n"
-        s = s + "            IF m.Focus < 0 THEN m.Focus = " + strconv.Itoa(n - 1) + "\n"
-        IF hasTextInput OR hasTextArea OR hasTable THEN s = s + "            syncFocusComp(@m)\n"
+        IF focusFn THEN
+            s = s + "            _dbtuiSetFocus(@m, _dbtuiNextFocus(@m, m.Focus, 0 - 1))\n"
+            IF liveHasChildren(f) THEN s = s + "            _dbtuiReveal(@m, m.Focus)\n"
+        ELSE
+            s = s + "            m.Focus = m.Focus - 1\n"
+            s = s + "            IF m.Focus < 0 THEN m.Focus = " + strconv.Itoa(n - 1) + "\n"
+            IF hasSync THEN s = s + "            syncFocusComp(@m)\n"
+        END IF
         s = s + "            RETURN m, NIL\n"
         s = s + "        END IF\n"
         ' Per-widget key handling.
         FOR i = 0 TO n - 1
             DIM ww AS DesignWidget = f.Widgets[i]
             DIM iStr AS STRING = strconv.Itoa(i)
-          IF ww.Parent = "" THEN
+          IF widgetLive(f, i) THEN
             s = s + "        IF m.Focus = " + iStr + " THEN\n"
             IF widgetForwards(ww.Kind) THEN
                 ' Component-backed: forward the message to the component's
                 ' own Update (it handles its keys + mouse) and return its cmd.
                 s = s + compEmitForward(ww, iStr, qt)
+            ELSEIF ww.Kind = "ComboBox" THEN
+                s = s + comboBoxEmitKey(ww, qt)
             ELSEIF ww.Kind = "Checkbox" THEN
                 s = s + checkboxEmitKey(ww, qt)
             ELSEIF ww.Kind = "RadioButton" THEN
@@ -3105,7 +3886,19 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             ELSEIF ww.Kind = "ScrollBar" THEN
                 s = s + scrollBarEmitKey(ww, qt)
             ELSEIF ww.Kind = "TabStrip" THEN
-                s = s + tabStripEmitKey(ww, qt)
+                s = s + tabStripEmitKey(ww, liveTabHasPages(f, i), qt)
+                ' A page with more rows than fit scrolls with the Panel's keys.
+                IF liveTabHasPages(f, i) THEN
+                    DIM tsKXs AS STRING
+                    DIM tsKYs AS STRING
+                    DIM tsKWs AS STRING
+                    DIM tsKHs AS STRING
+                    tsKXs, tsKYs, tsKWs, tsKHs = liveBox(f, i, FALSE)
+                    _ = tsKXs
+                    _ = tsKYs
+                    _ = tsKWs
+                    IF panelScrollMax(f, ww, tsKHs) <> "0" THEN s = s + panelEmitKey(f, i, qt)
+                END IF
             ELSEIF ww.Kind = "Menubar" THEN
                 s = s + menubarEmitKey(ww, qt)
             ELSEIF ww.Kind = "Tree" THEN
@@ -3113,7 +3906,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             ELSEIF ww.Kind = "Button" THEN
                 s = s + buttonEmitKey(ww, qt)
             ELSEIF ww.Kind = "Panel" THEN
-                s = s + panelEmitKey(ww, f.Widgets, qt)
+                s = s + panelEmitKey(f, i, qt)
             ELSE
                 ' Label / ProgressBar / others: no state changes.
                 s = s + "            _ = key\n"
@@ -3170,32 +3963,39 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    RETURN out\n"
         s = s + "END FUNCTION\n"
         s = s + "\n"
-        ' _vgutter — build the vertical-scrollbar cell for content row `row`
-        ' of `rows` total, given `top` (the first visible content index) and
-        ' `vis` visible rows: ▲ top, ▼ bottom, █ thumb, ░ track.
+    END IF
+    ' The scrollbar gutters of a framed ScrollPanel / TextArea (live.dbas,
+    ' "Framed gutters"): drawn on the thumb the shared scrollbar runtime
+    ' places, so they look and drag like a Panel's bar.
+    IF gutAny(f) THEN
+        ' _vgutter — the vertical-scrollbar cell for content row `row`, given
+        ' `top` (the first visible content index), `vis` visible rows and
+        ' `total` rows: ▲ top, ▼ bottom, █ thumb, ░ track. Nothing to scroll:
+        ' no thumb.
         s = s + "FUNCTION _vgutter(row AS INTEGER, vis AS INTEGER, top AS INTEGER, total AS INTEGER) AS STRING\n"
         s = s + "    IF row = 0 THEN RETURN " + qt + "▲" + qt + "\n"
         s = s + "    IF row = vis - 1 THEN RETURN " + qt + "▼" + qt + "\n"
-        s = s + "    DIM track AS INTEGER = vis - 2\n"
-        s = s + "    IF track < 1 OR total <= vis THEN RETURN " + qt + "░" + qt + "\n"
-        s = s + "    DIM maxTop AS INTEGER = total - vis\n"
-        s = s + "    IF maxTop < 1 THEN maxTop = 1\n"
-        s = s + "    DIM thumb AS INTEGER = (top * (track - 1)) / maxTop\n"
-        s = s + "    IF thumb < 0 THEN thumb = 0\n"
-        s = s + "    IF thumb > track - 1 THEN thumb = track - 1\n"
-        s = s + "    IF (row - 1) = thumb THEN RETURN " + qt + "█" + qt + "\n"
+        s = s + "    IF total <= vis THEN RETURN " + qt + "░" + qt + "\n"
+        s = s + "    DIM t AS INTEGER\n"
+        s = s + "    DIM ln AS INTEGER\n"
+        s = s + "    t, ln = _sbThumb(vis - 2, top, total - vis, vis)\n"
+        s = s + "    IF row - 1 >= t AND row - 1 < t + ln THEN RETURN " + qt + "█" + qt + "\n"
         s = s + "    RETURN " + qt + "░" + qt + "\n"
         s = s + "END FUNCTION\n"
         s = s + "\n"
         ' _hbar — a horizontal scrollbar row of `width` cells: ◀ … ▶ with a █
-        ' thumb at column `thumb` over a ░ track.
-        s = s + "FUNCTION _hbar(width AS INTEGER, thumb AS INTEGER) AS STRING\n"
+        ' thumb over a ░ track, for `width` columns in view scrolled to `pos`
+        ' out of `maxPos`.
+        s = s + "FUNCTION _hbar(width AS INTEGER, pos AS INTEGER, maxPos AS INTEGER) AS STRING\n"
         s = s + "    IF width < 3 THEN RETURN strings.Repeat(" + qt + "─" + qt + ", width)\n"
-        s = s + "    DIM track AS INTEGER = width - 2\n"
+        s = s + "    DIM t AS INTEGER\n"
+        s = s + "    DIM ln AS INTEGER\n"
+        s = s + "    t, ln = _sbThumb(width - 2, pos, maxPos, width)\n"
+        s = s + "    IF maxPos < 1 THEN ln = 0\n"
         s = s + "    DIM out AS STRING = " + qt + "◀" + qt + "\n"
         s = s + "    DIM i AS INTEGER\n"
-        s = s + "    FOR i = 0 TO track - 1\n"
-        s = s + "        IF i = thumb THEN\n"
+        s = s + "    FOR i = 0 TO width - 3\n"
+        s = s + "        IF i >= t AND i < t + ln THEN\n"
         s = s + "            out = out + " + qt + "█" + qt + "\n"
         s = s + "        ELSE\n"
         s = s + "            out = out + " + qt + "░" + qt + "\n"
@@ -3213,8 +4013,8 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "SUB _formSize(m AS POINTER TO Model)\n"
         s = s + "    DIM w AS INTEGER = m.Width\n"
         s = s + "    DIM h AS INTEGER = m.Height\n"
-        s = s + "    IF w < 60 THEN w = 80\n"
-        s = s + "    IF h < 20 THEN h = 24\n"
+        s = s + "    IF w < 1 THEN w = 80\n"
+        s = s + "    IF h < 1 THEN h = 24\n"
         s = s + "    IF m._maximized THEN\n"
         s = s + "        m._formW = w\n"
         s = s + "        m._formH = h\n"
@@ -3226,6 +4026,8 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    IF m._formW > w THEN m._formW = w\n"
         s = s + "    IF m._formH < 2 THEN m._formH = 2\n"
         s = s + "    IF m._formH > h THEN m._formH = h\n"
+        ' ...but never under the smallest size its widgets can be laid out on.
+        s = s + floorLines(f, "    ", "m._formW", "m._formH")
         s = s + "    IF m._minimized THEN m._formH = 1\n"
         s = s + "END SUB\n"
         s = s + "\n"
@@ -3254,8 +4056,10 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     s = s + "FUNCTION (m AS Model) View() AS tea.View\n"
     s = s + "    DIM w AS INTEGER = m.Width\n"
     s = s + "    DIM h AS INTEGER = m.Height\n"
-    s = s + "    IF w < 60 THEN w = 80\n"
-    s = s + "    IF h < 20 THEN h = 24\n"
+    s = s + "    IF w < 1 THEN w = 80\n"
+    s = s + "    IF h < 1 THEN h = 24\n"
+    ' A terminal under the layout floor shows the form's top-left part.
+    IF NOT formChromed(f) THEN s = s + floorLines(f, "    ", "w", "h")
     ' Charm-component layers for ported widgets are accumulated here and
     ' composited over the rows[] base (built from un-ported kinds) just
     ' before the View is returned. portedSfx records each layer var suffix.
@@ -3294,6 +4098,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
       IF wv.Parent = "" AND wv.Kind <> "Dialog" THEN
         DIM zStr AS STRING = strconv.Itoa(i + 10)
         layerCode = layerCode + widgetEmitLayer(wv, sfx, xs, ys, zStr, f, n, qt)
+        layerCode = layerCode + liveEmitLayerPost(f, i, sfx, qt)
         portedSfx = APPEND(portedSfx, sfx)
       END IF
     NEXT i
@@ -3301,6 +4106,11 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     '     layer at its (X,Y,Z). No rows[] / overlay painting — the whole View
     '     is Charm composition. [[dbtui_charm_first]]
     s = s + "    DIM fullView AS STRING = _blankCanvas(w, h)\n"
+    ' The form's own colours fill its background: the whole screen for a plain
+    ' form, the bordered box for a chromed one (below).
+    DIM formTint AS STRING = ""
+    IF f.FgColor <> "" OR f.BgColor <> "" THEN formTint = qt + escapeForDBString(f.FgColor) + qt + ", " + qt + escapeForDBString(f.BgColor) + qt
+    IF formTint <> "" AND NOT formChromed(f) THEN s = s + "    fullView = _dbtuiTintStr(fullView, " + formTint + ")\n"
     s = s + layerCode
     DIM chromed AS BOOLEAN = formChromed(f)
     IF chromed THEN
@@ -3319,12 +4129,14 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         IF f.ShowClose THEN glyphStr = glyphStr + "✕ "
         DIM boxArgs AS STRING = qt + cgh + qt + ", " + qt + cgv + qt + ", " + qt + ctl + qt + ", " + qt + ctr + qt + ", " + qt + cbl + qt + ", " + qt + cbr + qt + ", " + qt + escapeForDBString(f.Title) + qt + ", " + qt + glyphStr + qt
         s = s + "    DIM formBoxStr AS STRING = _formBox(m._formW, m._formH, " + boxArgs + ")\n"
+        IF formTint <> "" THEN s = s + "    formBoxStr = _dbtuiTintStr(formBoxStr, " + formTint + ")\n"
         s = s + "    DIM formLy AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(formBoxStr).X(0).Y(0).Z(1)\n"
         s = s + "    IF m._minimized THEN\n"
         s = s + "        DIM mBase AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(fullView)\n"
         s = s + "        DIM mCmp AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(mBase, formLy)\n"
         s = s + "        DIM mvw AS tea.View = tea.NewView(mCmp.Render())\n"
         s = s + "        mvw.MouseMode = tea.MouseModeAllMotion\n"
+        IF hasKeyUp THEN s = s + "        mvw.KeyboardEnhancements.ReportEventTypes = TRUE\n"
         s = s + "        mvw.AltScreen = TRUE\n"
         s = s + "        RETURN mvw\n"
         s = s + "    END IF\n"
@@ -3338,6 +4150,8 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     NEXT plI
     s = s + ")\n"
     s = s + "    fullView = cmpLy.Render()\n"
+    ' --- Widgets created at run time, composited over the designed ones.
+    s = s + dynEmitViewHook()
     ' --- Menubar open dropdowns: composited (as layers) over the frame so
     '     they sit above every widget. Also stashes each box rect for clicks.
     IF hasMenubar THEN
@@ -3345,9 +4159,36 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         FOR mbPI = 0 TO n - 1
             DIM mbPW AS DesignWidget = f.Widgets[mbPI]
             IF mbPW.Kind = "Menubar" THEN
-                s = s + menubarEmitDropdownPass(mbPW, mbPI, qt)
+                ' Hang the dropdown off where the bar is DRAWN: an anchored
+                ' bar moves with the form, one in a Panel with its Panel.
+                DIM mbPXs AS STRING
+                DIM mbPYs AS STRING
+                DIM mbPWs AS STRING
+                DIM mbPHs AS STRING
+                mbPXs, mbPYs, mbPWs, mbPHs = liveBox(f, mbPI, TRUE)
+                _ = mbPWs
+                _ = mbPHs
+                s = s + menubarEmitDropdownPass(mbPW, mbPXs, mbPYs, qt)
             END IF
         NEXT mbPI
+    END IF
+    ' --- ComboBox open popup: its list, composited over the frame under the
+    '     (anchor-aware) face. Also stashes the popup rect for clicks.
+    IF hasCombo THEN
+        DIM cbPI AS INTEGER
+        FOR cbPI = 0 TO n - 1
+            DIM cbPW AS DesignWidget = f.Widgets[cbPI]
+            IF cbPW.Kind = "ComboBox" AND widgetLive(f, cbPI) THEN
+                DIM cbPXs AS STRING
+                DIM cbPYs AS STRING
+                DIM cbPWs AS STRING
+                DIM cbPHs AS STRING
+                cbPXs, cbPYs, cbPWs, cbPHs = liveBox(f, cbPI, TRUE)
+                _ = cbPWs
+                _ = cbPHs
+                s = s + comboBoxEmitPopupPass(cbPW, cbPXs, cbPYs, qt)
+            END IF
+        NEXT cbPI
     END IF
     ' --- Dialog overlay: the active dialog composited as a centered, high-Z
     '     layer over everything. Its rect is stashed for the click hit-test.
@@ -3382,6 +4223,8 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     END IF
     s = s + "    DIM vw AS tea.View = tea.NewView(fullView)\n"
     s = s + "    vw.MouseMode = tea.MouseModeAllMotion\n"
+    ' Ask the terminal to report key releases as well as presses.
+    IF hasKeyUp THEN s = s + "    vw.KeyboardEnhancements.ReportEventTypes = TRUE\n"
     ' Alt-screen mode so bubbletea owns the whole terminal and clears
     ' it cleanly between frames. Without this, content that shrinks
     ' (e.g. a dialog closing) can leave residue from the previous
@@ -3401,28 +4244,113 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM tRows AS INTEGER
     tCols, tRows = formTermSize(f)
     DIM tSize AS STRING = strconv.Itoa(tCols) + "," + strconv.Itoa(tRows)
+    ' The relaunch is split so it can be tested without Windows: two PURE
+    ' functions hold the decision (_dbtuiRelaunchWanted) and the command line
+    ' (_dbtuiRelaunchArgv); _dbtuiRelaunchInTerminal only gathers their inputs
+    ' and starts what they return. DBTUI_RELAUNCH_DRYRUN=1 makes it print the
+    ' decision and the argv instead (see the README's Tests section).
+    s = s + "' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only\n"
+    s = s + "' on Windows, outside a Terminal session (WT_SESSION), not already\n"
+    s = s + "' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our\n"
+    s = s + "' own path found. Pure: everything it looks at is passed in.\n"
+    s = s + "FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN\n"
+    s = s + "    RETURN goos = " + qt + "windows" + qt + " AND wtSession = " + qt + qt + " AND guard = " + qt + qt + " AND wt <> " + qt + qt + " AND exe <> " + qt + qt + "\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    ' wt --size c,r --title T -d cwd <exe> <args>  — --size, --title and -d
+    ' are Windows Terminal's own options (window size, tab/window title,
+    ' starting directory), so they precede the program to run. The new
+    ' window must be the SAME invocation: it starts in our working directory
+    ' and gets our own arguments, or a relaunched "prog file.txt" would open
+    ' empty, somewhere else. wt splits its command line at every ";" (its
+    ' command separator) wherever it stands, so one in the title, a path or
+    ' an argument is escaped as "\;", which wt turns back into ";".
+    s = s + "' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,\n"
+    s = s + "' this program (exe) and its own arguments (args is os.Args: args[0] is\n"
+    s = s + "' skipped). A " + qt + ";" + qt + " would end the command for wt, so it is escaped. Pure.\n"
+    s = s + "FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING\n"
+    s = s + "    DIM full AS []STRING\n"
+    s = s + "    full = APPEND(full, wt)\n"
+    s = s + "    full = APPEND(full, " + qt + "--size" + qt + ")\n"
+    s = s + "    full = APPEND(full, size)\n"
+    s = s + "    full = APPEND(full, " + qt + "--title" + qt + ")\n"
+    s = s + "    full = APPEND(full, title)\n"
+    s = s + "    full = APPEND(full, " + qt + "-d" + qt + ")\n"
+    s = s + "    full = APPEND(full, cwd)\n"
+    s = s + "    full = APPEND(full, exe)\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 1 TO LEN(args) - 1\n"
+    s = s + "        full = APPEND(full, args[i])\n"
+    s = s + "    NEXT i\n"
+    s = s + "    FOR i = 1 TO LEN(full) - 1\n"
+    s = s + "        full[i] = strings.ReplaceAll(full[i], " + qt + ";" + qt + ", Chr(92) + " + qt + ";" + qt + ")\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN full\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
     s = s + "' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside\n"
     s = s + "' Windows Terminal (wt.exe) at the form size, then exit. No-op when\n"
     s = s + "' already inside Terminal, when wt.exe is missing, or off Windows.\n"
+    s = s + "' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the\n"
+    s = s + "' command line (one quoted argument per line) and exits instead; then\n"
+    s = s + "' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the\n"
+    s = s + "' path of wt.exe (set but empty: not found).\n"
     s = s + "SUB _dbtuiRelaunchInTerminal()\n"
-    s = s + "    IF runtime.GOOS <> " + qt + "windows" + qt + " THEN RETURN\n"
-    s = s + "    IF os.Getenv(" + qt + "WT_SESSION" + qt + ") <> " + qt + qt + " THEN RETURN\n"
-    s = s + "    IF os.Getenv(" + qt + "DBTUI_IN_TERMINAL" + qt + ") <> " + qt + qt + " THEN RETURN\n"
-    s = s + "    DIM _wt AS STRING\n"
+    s = s + "    DIM _dry AS BOOLEAN = (os.Getenv(" + qt + "DBTUI_RELAUNCH_DRYRUN" + qt + ") = " + qt + "1" + qt + ")\n"
+    s = s + "    DIM _goos AS STRING = runtime.GOOS\n"
+    s = s + "    IF _dry AND os.Getenv(" + qt + "DBTUI_RELAUNCH_GOOS" + qt + ") <> " + qt + qt + " THEN _goos = os.Getenv(" + qt + "DBTUI_RELAUNCH_GOOS" + qt + ")\n"
+    s = s + "    DIM _ws AS STRING = os.Getenv(" + qt + "WT_SESSION" + qt + ")\n"
+    s = s + "    DIM _guard AS STRING = os.Getenv(" + qt + "DBTUI_IN_TERMINAL" + qt + ")\n"
+    s = s + "    DIM _wt AS STRING = " + qt + "?" + qt + "\n"
+    s = s + "    DIM _self AS STRING = " + qt + "?" + qt + "\n"
     s = s + "    DIM _e AS ERROR\n"
-    s = s + "    _wt, _e = exec.LookPath(" + qt + "wt.exe" + qt + ")\n"
-    s = s + "    IF _e <> NIL THEN RETURN\n"
-    s = s + "    DIM _self AS STRING\n"
-    s = s + "    _self, _e = os.Executable()\n"
-    s = s + "    IF _e <> NIL THEN RETURN\n"
-    ' wt --size c,r --title T <self>  — --size and --title are Windows
-    ' Terminal's own options (window size + tab/window title), so they precede
-    ' the program to run. The window title is the form's dedicated WinTitle
-    ' property, falling back to the visual Title (caption) and then the Name.
+    s = s + "    ' Look wt.exe and ourselves up only if the answer can still be yes.\n"
+    s = s + "    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN\n"
+    s = s + "        _wt, _e = exec.LookPath(" + qt + "wt.exe" + qt + ")\n"
+    s = s + "        IF _e <> NIL THEN _wt = " + qt + qt + "\n"
+    s = s + "        _self, _e = os.Executable()\n"
+    s = s + "        IF _e <> NIL THEN _self = " + qt + qt + "\n"
+    s = s + "        IF _dry THEN\n"
+    s = s + "            DIM _ov AS STRING\n"
+    s = s + "            DIM _has AS BOOLEAN\n"
+    s = s + "            _ov, _has = os.LookupEnv(" + qt + "DBTUI_RELAUNCH_WT" + qt + ")\n"
+    s = s + "            IF _has THEN _wt = _ov\n"
+    s = s + "        END IF\n"
+    s = s + "    END IF\n"
+    s = s + "    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN\n"
+    s = s + "        IF _dry THEN\n"
+    s = s + "            PRINT " + qt + "relaunch: no" + qt + "\n"
+    s = s + "            os.Exit(0)\n"
+    s = s + "        END IF\n"
+    s = s + "        RETURN\n"
+    s = s + "    END IF\n"
+    ' The window title is the form's dedicated WinTitle property, falling
+    ' back to the visual Title (caption) and then the Name.
     DIM wtTitle AS STRING = f.WinTitle
     IF wtTitle = "" THEN wtTitle = f.Title
     IF wtTitle = "" THEN wtTitle = f.Name
-    s = s + "    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt, " + qt + "--size" + qt + ", " + qt + tSize + qt + ", " + qt + "--title" + qt + ", " + qt + escapeForDBString(wtTitle) + qt + ", _self)\n"
+    s = s + "    DIM _cwd AS STRING\n"
+    s = s + "    _cwd, _e = os.Getwd()\n"
+    s = s + "    IF _e <> NIL THEN _cwd = " + qt + "." + qt + "\n"
+    DIM tSizeExpr AS STRING = qt + tSize + qt
+    IF hasStartSize THEN
+        ' The program picks the window size (e.g. from its saved settings).
+        s = s + "    DIM _sc AS INTEGER\n"
+        s = s + "    DIM _sr AS INTEGER\n"
+        s = s + "    _sc, _sr = Form_StartSize(" + strconv.Itoa(tCols) + ", " + strconv.Itoa(tRows) + ")\n"
+        tSizeExpr = "fmt.Sprintf(" + qt + "%d,%d" + qt + ", _sc, _sr)"
+    END IF
+    s = s + "    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, " + tSizeExpr + ", " + qt + escapeForDBString(wtTitle) + qt + ", _cwd, _self, os.Args)\n"
+    s = s + "    IF _dry THEN\n"
+    s = s + "        PRINT " + qt + "relaunch: yes" + qt + "\n"
+    s = s + "        DIM _ai AS INTEGER\n"
+    s = s + "        FOR _ai = 0 TO LEN(_full) - 1\n"
+    s = s + "            PRINT fmt.Sprintf(" + qt + "%q" + qt + ", _full[_ai])\n"
+    s = s + "        NEXT _ai\n"
+    s = s + "        os.Exit(0)\n"
+    s = s + "    END IF\n"
+    s = s + "    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)\n"
+    s = s + "    _c.Args = _full\n"
     s = s + "    _c.Env = APPEND(os.Environ(), " + qt + "DBTUI_IN_TERMINAL=1" + qt + ")\n"
     s = s + "    _e = _c.Start()\n"
     s = s + "    IF _e <> NIL THEN RETURN\n"
@@ -3442,9 +4370,47 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     s = s + "    NEXT _i\n"
     s = s + "END SUB\n"
     s = s + "\n"
-    s = s + "SUB Main()\n"
-    s = s + "    _dbtuiRelaunchInTerminal()\n"
-    s = s + "    _dbtuiApplyRequestedSize()\n"
+    ' Quit filter (programs with a Form_QueryClose): bubbletea routes EVERY
+    ' quit through a program filter before it takes effect, so this is the
+    ' one place that also catches quits the generated Update never saw (a
+    ' tea.Quit from user code; termination signals have their own path, the
+    ' _dbtuiSignalMsg handled in Update, and never get here). A vetoed quit
+    ' is swapped for a wake message so the screen repaints — typically to
+    ' show the confirmation the veto just raised.
+    IF hasQueryClose THEN
+        s = s + "' _dbtuiQuitFilter — ask Form_QueryClose(" + qt + "quit" + qt + ") about any quit the\n"
+        s = s + "' generated Update has not already settled; FALSE cancels the quit.\n"
+        s = s + "FUNCTION _dbtuiQuitFilter(m AS tea.Model, msg AS tea.Msg) AS tea.Msg\n"
+        s = s + "    DIM _q AS tea.QuitMsg\n"
+        s = s + "    DIM _ok AS BOOLEAN\n"
+        s = s + "    _q, _ok = msg.(tea.QuitMsg)\n"
+        s = s + "    IF _ok THEN\n"
+        s = s + "        _ = _q\n"
+        s = s + "        IF NOT _dbtuiQuitOK THEN\n"
+        s = s + "            IF Form_QueryClose(" + qt + "quit" + qt + ") = FALSE THEN\n"
+        s = s + "                DIM _wake AS _dbtuiWakeMsg\n"
+        s = s + "                RETURN _wake\n"
+        s = s + "            END IF\n"
+        s = s + "        END IF\n"
+        s = s + "    END IF\n"
+        s = s + "    RETURN msg\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+    END IF
+    ' One form of several (genNS set — multiform.dbas) has no Main: the
+    ' project's program builds this form's Model each time the form is shown
+    ' (_dbtuiFormNew), points the helpers at it (_dbtuiBind) and then runs
+    ' Form_Load (_dbtuiFormLoad). The statements are the ones Main runs.
+    IF genNS = "" THEN
+        s = s + "SUB Main()\n"
+        s = s + "    _dbtuiRelaunchInTerminal()\n"
+        s = s + "    _dbtuiApplyRequestedSize()\n"
+    ELSE
+        s = s + "' _dbtuiFormNew — this form as it is when first shown.\n"
+        s = s + "FUNCTION _dbtuiFormNew() AS Model\n"
+        ' A flag left by the form's previous run must not close the new one.
+        IF hasCanvas THEN s = s + "    _dbtuiQuitReq = FALSE\n"
+    END IF
     s = s + "    DIM m AS Model\n"
     ' Nothing is hovered until the mouse moves over a widget.
     s = s + "    m.Hover = 0 - 1\n"
@@ -3455,7 +4421,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM mi AS INTEGER
     FOR mi = 0 TO n - 1
         DIM mw AS DesignWidget = f.Widgets[mi]
-      IF mw.Parent = "" THEN
+      IF widgetLive(f, mi) THEN
         IF widgetComponent(mw.Kind) THEN
             s = s + compEmitInit(mw, qt)
         ELSEIF mw.Kind = "RadioButton" AND mw.Checked THEN
@@ -3472,20 +4438,87 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
             s = s + "        m." + mw.Name + "_Collapsed = APPEND(m." + mw.Name + "_Collapsed, FALSE)\n"
             s = s + "    NEXT seedC" + mw.Name + "\n"
         END IF
+        s = s + liveEmitInit(f, mi, qt)
+        s = s + rtEmitInit(f, mi)
       END IF
     NEXT mi
+    s = s + liveEmitInitForm(f)
+    s = s + dynEmitInitHook()
     ' Sync component focus to the start-focused widget.
     IF hasTextInput OR hasTextArea OR hasTable THEN s = s + "    syncFocusComp(@m)\n"
     IF formChromed(f) THEN s = s + "    _formSize(@m)\n"
+    ' Let Form_Load use the runtime helpers (they all go through
+    ' _currentModel): point it at the Model being built.
+    IF genNS = "" AND liveNeedsModel(f) THEN s = s + "    _currentModel = @m\n"
+    ' Start on a widget that can hold the focus (index 0 may be a Dialog).
+    IF focusFn THEN
+        s = s + "    IF NOT _dbtuiCanFocus(@m, m.Focus) THEN\n"
+        s = s + "        m.Focus = _dbtuiNextFocus(@m, m.Focus, 1)\n"
+        IF hasSync THEN s = s + "        syncFocusComp(@m)\n"
+        s = s + "    END IF\n"
+    END IF
+    IF genNS <> "" THEN
+        s = s + "    RETURN m\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+        s = s + "' _dbtuiBind — point this form's helpers at the Model the program keeps.\n"
+        s = s + "SUB _dbtuiBind(p AS POINTER TO Model)\n"
+        IF needsCurModel THEN
+            s = s + "    _currentModel = p\n"
+        ELSE
+            s = s + "    _ = p\n"
+        END IF
+        s = s + "END SUB\n"
+        s = s + "\n"
+        s = s + "' _dbtuiFormLoad — the form has just been shown: run its Form_Load.\n"
+        s = s + "SUB _dbtuiFormLoad(m AS POINTER TO Model)\n"
+        s = s + "    _ = m\n"
+    END IF
+    DIM startGot AS BOOLEAN = liveAny(f, "GotFocus")
+    IF startGot THEN s = s + "    DIM _f0 AS INTEGER = m.Focus\n"
     s = s + "    Form_Load()\n"
-    s = s + "    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m)\n"
+    ' The widget that starts with the focus gets its GotFocus once, after
+    ' Form_Load (unless Form_Load moved the focus itself: that already fired).
+    IF startGot THEN
+        s = s + "    IF m.Focus = _f0 THEN\n"
+        DIM sgI AS INTEGER
+        FOR sgI = 0 TO n - 1
+            IF liveHas(f, sgI, "GotFocus") THEN s = s + "        IF m.Focus = " + strconv.Itoa(sgI) + " THEN " + f.Widgets[sgI].Name + "_GotFocus()\n"
+        NEXT sgI
+        s = s + "    END IF\n"
+    END IF
+
+  IF genNS <> "" THEN
+    s = s + "END SUB\n"
+  ELSE
+    ' With a signal watcher of its own the program turns bubbletea's off:
+    ' that one ends the program on SIGINT / SIGTERM without Form_Close, and
+    ' the two would both act on one signal.
+    IF hasQueryClose THEN
+        s = s + "    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m, tea.WithFilter(_dbtuiQuitFilter), tea.WithoutSignalHandler())\n"
+    ELSEIF hasSig THEN
+        s = s + "    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m, tea.WithoutSignalHandler())\n"
+    ELSE
+        s = s + "    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m)\n"
+    END IF
     s = s + "    _currentProgram = prog\n"
+    IF hasSig THEN s = s + "    SPAWN _dbtuiWatchSignals(prog)\n"
     s = s + "    DIM final AS tea.Model\n"
     s = s + "    DIM rerr AS ERROR\n"
     s = s + "    final, rerr = prog.Run()\n"
-    s = s + "    IF rerr <> NIL THEN os.Exit(1)\n"
+    IF hasSig THEN
+        ' The program was stopped before any quit path ran (the terminal
+        ' went away under it, say): Form_Close still gets its turn.
+        s = s + "    IF rerr <> NIL THEN\n"
+        s = s + "        IF NOT _dbtuiClosed THEN Form_Close()\n"
+        s = s + "        os.Exit(1)\n"
+        s = s + "    END IF\n"
+    ELSE
+        s = s + "    IF rerr <> NIL THEN os.Exit(1)\n"
+    END IF
     s = s + "    _ = final\n"
     s = s + "END SUB\n"
+  END IF
     s = s + "\n"
     ' --- syncFocusComp — blur every focusable Charm component, then focus
     '     the one whose widget index is m.Focus. Called from Main and on
@@ -3495,13 +4528,13 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "SUB syncFocusComp(m AS POINTER TO Model)\n"
         DIM sfBI AS INTEGER
         FOR sfBI = 0 TO n - 1
-            IF compHasFocus(f.Widgets[sfBI].Kind) AND f.Widgets[sfBI].Parent = "" THEN
+            IF compHasFocus(f.Widgets[sfBI].Kind) AND widgetLive(f, sfBI) THEN
                 s = s + "    m." + f.Widgets[sfBI].Name + compSuffix(f.Widgets[sfBI].Kind) + ".Blur()\n"
             END IF
         NEXT sfBI
         DIM sfFI AS INTEGER
         FOR sfFI = 0 TO n - 1
-            IF compHasFocus(f.Widgets[sfFI].Kind) AND f.Widgets[sfFI].Parent = "" THEN
+            IF compHasFocus(f.Widgets[sfFI].Kind) AND widgetLive(f, sfFI) THEN
                 DIM sfNm AS STRING = f.Widgets[sfFI].Name + compSuffix(f.Widgets[sfFI].Kind)
                 s = s + "    IF m.Focus = " + strconv.Itoa(sfFI) + " THEN\n"
                 IF f.Widgets[sfFI].Kind = "PropGrid" THEN
@@ -3533,6 +4566,9 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     '     paint / hit-test helpers (once), then one _mnNodes_<Name>()
     '     data table per Menubar widget. Emitted before dispatchClick so
     '     Update / View (which reference them) resolve cleanly.
+    ' --- ComboBox runtime: the popup-rect stash + _cb* helpers (once).
+    IF hasCombo THEN s = s + comboBoxEmitRuntime(qt)
+    IF hasTable THEN s = s + propGridEmitRuntime(qt)
     IF hasMenubar THEN
         s = s + menubarEmitRuntime(qt)
         DIM mnTI AS INTEGER
@@ -3554,7 +4590,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM di AS INTEGER
     FOR di = 0 TO n - 1
         DIM dw AS DesignWidget = f.Widgets[di]
-        IF dw.Kind = "Button" AND dw.Parent = "" THEN
+        IF dw.Kind = "Button" AND widgetLive(f, di) THEN
             s = s + buttonEmitClickDispatch(dw, qt)
             hadClick = TRUE
         END IF
@@ -3574,7 +4610,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM dchI AS INTEGER
     FOR dchI = 0 TO n - 1
         DIM dchW AS DesignWidget = f.Widgets[dchI]
-        IF (dchW.Kind = "Checkbox" OR dchW.Kind = "RadioButton" OR dchW.Kind = "ComboBox" OR dchW.Kind = "ListBox" OR dchW.Kind = "ScrollBar" OR dchW.Kind = "TabStrip" OR dchW.Kind = "Tree" OR dchW.Kind = "PropGrid") AND dchW.Parent = "" THEN
+        IF (dchW.Kind = "Checkbox" OR dchW.Kind = "RadioButton" OR dchW.Kind = "ComboBox" OR dchW.Kind = "ListBox" OR dchW.Kind = "ScrollBar" OR dchW.Kind = "TabStrip" OR dchW.Kind = "Tree" OR dchW.Kind = "PropGrid") AND widgetLive(f, dchI) THEN
             s = s + "    IF id = " + qt + dchW.Name + qt + " THEN " + dchW.Name + "_Change()\n"
             hadChange = TRUE
         END IF
@@ -3583,6 +4619,17 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    _ = id\n"
     END IF
     s = s + "END SUB\n"
+
+    ' --- Opt-in runtime (live.dbas): the central focus setter, raw mouse
+    '     event routing, Panel-child clipping, and the per-widget helpers the
+    '     user section calls. Empty for a form that uses none of them.
+    s = s + liveEmitRuntime(f, hasSync, qt)
+    s = s + rtEmitRuntime(f, qt)
+    IF sbAny(f) THEN s = s + scrollBarEmitRuntime(qt)
+    s = s + gutEmitRuntime(f, qt)
+    s = s + textAreaEmitRows(f, qt)
+    s = s + liveEmitHelpers(f, qt)
+    s = s + dynEmitRuntime(f, qt)
 
     ' --- Runtime list API. For each ListBox / ComboBox emit BASIC-friendly
     '     helpers so user handlers can repopulate or read the live list
@@ -3595,7 +4642,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM lwI AS INTEGER
     FOR lwI = 0 TO n - 1
         DIM lw AS DesignWidget = f.Widgets[lwI]
-        IF (lw.Kind = "ListBox" OR lw.Kind = "ComboBox") AND lw.Parent = "" THEN
+        IF (lw.Kind = "ListBox" OR lw.Kind = "ComboBox") AND widgetLive(f, lwI) THEN
             DIM lwf AS STRING = lw.Name + compSuffix(lw.Kind)
             s = s + "' " + lw.Name + "_SetItems — replace the live list contents from a []STRING.\n"
             s = s + "SUB " + lw.Name + "_SetItems(_items AS []STRING)\n"
@@ -3633,10 +4680,55 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     '     <Name>_SetText so handlers read or set the field's value without
     '     reaching into the bubbles textinput.Model (_currentModel.<Name>_ti)
     '     directly — the TextInput counterpart of the list helpers above.
+    ' Plus, once, the click-to-cursor helpers the mouse handler calls.
+    ' textinput keeps its horizontal scroll offset private, so the clicked
+    ' column can't be turned into a rune index directly. What it does expose
+    ' is the on-screen column of the cursor (Cursor(), on a copy switched to
+    ' the real-cursor mode); _tiClickAt walks the cursor a rune at a time
+    ' until that column reaches the click. Walking stays inside the visible
+    ' window, so the field never scrolls, and wide characters come out right.
+    DIM twTop AS BOOLEAN = FALSE
+    DIM twS AS INTEGER
+    FOR twS = 0 TO n - 1
+        IF f.Widgets[twS].Kind = "TextInput" AND widgetLive(f, twS) THEN twTop = TRUE
+    NEXT twS
+    IF twTop THEN
+        s = s + "' _tiCurX — on-screen column of a focused TextInput's cursor, relative to\n"
+        s = s + "' the start of its text (-1 when the field is not focused).\n"
+        s = s + "FUNCTION _tiCurX(ti AS textinput.Model) AS INTEGER\n"
+        s = s + "    ti.SetVirtualCursor(FALSE)\n"
+        s = s + "    DIM c AS POINTER TO tea.Cursor = ti.Cursor()\n"
+        s = s + "    IF c = NIL THEN RETURN 0 - 1\n"
+        s = s + "    RETURN c.X - lipgloss.Width(ti.Prompt)\n"
+        s = s + "END FUNCTION\n"
+        s = s + "' _tiClickAt — move a focused TextInput's cursor to the clicked column\n"
+        s = s + "' (col is relative to the field's left edge; past the text = its end).\n"
+        s = s + "FUNCTION _tiClickAt(ti AS textinput.Model, col AS INTEGER) AS textinput.Model\n"
+        s = s + "    DIM cx AS INTEGER = _tiCurX(ti)\n"
+        s = s + "    IF cx < 0 THEN RETURN ti\n"
+        s = s + "    IF col < 0 THEN col = 0\n"
+        s = s + "    DO WHILE cx > col AND ti.Position() > 0\n"
+        s = s + "        ti.SetCursor(ti.Position() - 1)\n"
+        s = s + "        cx = _tiCurX(ti)\n"
+        s = s + "    LOOP\n"
+        s = s + "    DO WHILE cx < col\n"
+        ' Step on a copy: a step that fails to advance the column has either
+        ' hit the end of the text or scrolled the window, and is discarded.
+        s = s + "        DIM nxt AS textinput.Model = ti\n"
+        s = s + "        nxt.SetCursor(ti.Position() + 1)\n"
+        s = s + "        DIM nx AS INTEGER = _tiCurX(nxt)\n"
+        s = s + "        IF nx <= cx OR nx > col THEN EXIT DO\n"
+        s = s + "        ti = nxt\n"
+        s = s + "        cx = nx\n"
+        s = s + "    LOOP\n"
+        s = s + "    RETURN ti\n"
+        s = s + "END FUNCTION\n"
+        s = s + "\n"
+    END IF
     DIM twI AS INTEGER
     FOR twI = 0 TO n - 1
         DIM tw AS DesignWidget = f.Widgets[twI]
-        IF tw.Kind = "TextInput" AND tw.Parent = "" THEN
+        IF tw.Kind = "TextInput" AND widgetLive(f, twI) THEN
             DIM twf AS STRING = tw.Name + compSuffix(tw.Kind)
             s = s + "' " + tw.Name + "_Text — the field's current text (empty before the UI is live).\n"
             s = s + "FUNCTION " + tw.Name + "_Text() AS STRING\n"
@@ -3660,7 +4752,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
     DIM sbI AS INTEGER
     FOR sbI = 0 TO n - 1
         DIM sbw AS DesignWidget = f.Widgets[sbI]
-        IF sbw.Kind = "StatusBar" AND sbw.Parent = "" THEN
+        IF sbw.Kind = "StatusBar" AND widgetLive(f, sbI) THEN
             s = s + "' " + sbw.Name + "_SetText — set the status line (empty reverts to the designed segments).\n"
             s = s + "SUB " + sbw.Name + "_SetText(_v AS STRING)\n"
             s = s + "    IF _currentModel = NIL THEN RETURN\n"
@@ -3680,18 +4772,10 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + treeEmitHelpers(f, n, qt)
     END IF
 
-    ' --- TextArea cursor helpers. All byte-offset based (exact for
-    '     ASCII). taLineHome/taLineEnd clamp a cursor to its line's
-    '     bounds; taMoveVert moves up/down keeping the column; taRowCol
-    '     maps a byte offset to a (row, col) for the renderer.
-    IF hasTextArea THEN
-        s = s + textAreaEmitHelpers(qt)
-    END IF
-
-    ' --- Dialog widget plumbing (confirm kind only — Phase 2).
-    '     For each Dialog widget: a Show<Name> SUB the user calls to
-    '     pop the dialog. A shared fdRenderConfirm() helper draws it
-    '     using lipgloss, matching DBtui's own confirm-dialog style.
+    ' --- Dialog widget plumbing. For each Dialog widget: a Show<Name> SUB
+    '     the user calls to pop the dialog. The shared fdRenderConfirm() /
+    '     fdRenderInput() helpers draw the two kinds using lipgloss,
+    '     matching DBtui's own dialog style.
     IF hasDialog THEN
         DIM dlgI AS INTEGER
         FOR dlgI = 0 TO n - 1
@@ -3702,11 +4786,14 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                 DIM closeSig AS STRING = "(button STRING)"
                 IF dlgSK = "input" THEN closeSig = "(button STRING, text STRING)"
                 s = s + "\n"
-                s = s + "' Show" + dlgW.Name + " — pop the " + dlgW.Name + " dialog.\n"
+              IF dlgSK = "file" THEN
+                s = s + fileDlgEmitShow(dlgW, qt)
+              ELSE
+                s = s + "' " + dialogShowName(dlgW.Name) + " — pop the " + dlgW.Name + " dialog.\n"
                 s = s + "' Call from inside a _Click / _Change handler. On commit/\n"
                 s = s + "' cancel " + dlgW.Name + "_Close" + closeSig + " fires (defined\n"
                 s = s + "' below the marker — user fills in the body).\n"
-                s = s + "SUB Show" + dlgW.Name + "()\n"
+                s = s + "SUB " + dialogShowName(dlgW.Name) + "()\n"
                 s = s + "    IF _currentModel = NIL THEN RETURN\n"
                 s = s + "    _currentModel." + dlgW.Name + "_Active = TRUE\n"
                 s = s + "    _currentModel." + dlgW.Name + "_Idx    = 0\n"
@@ -3716,6 +4803,9 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
                     s = s + "    _currentModel." + dlgW.Name + "_Text    = " + qt + escapeForDBString(dlgW.DialogDef) + qt + "\n"
                     s = s + "    _currentModel." + dlgW.Name + "_OnField = TRUE\n"
                 END IF
+              END IF
+                ' The dialog takes the keyboard while it is up.
+                IF liveDialogFocus(dlgW, "GotFocus") THEN s = s + "    " + dlgW.Name + "_GotFocus()\n"
                 s = s + "END SUB\n"
             END IF
         NEXT dlgI
@@ -3740,7 +4830,7 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    DIM btnActive   AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cFg)).Background(lipgloss.Color(cHl)).Bold(TRUE)\n"
         s = s + "    DIM bgFill      AS lipgloss.Style = lipgloss.NewStyle().Background(lipgloss.Color(cBg))\n"
         s = s + "    DIM closeStyle  AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cClose)).Background(lipgloss.Color(cBg)).Bold(TRUE)\n"
-        ' Body — single line for now; Phase 4 can wrap multi-line.
+        ' Body — lipgloss wraps a long message to the inner width.
         s = s + "    DIM body AS STRING = bodyStyle.Render(msg)\n"
         ' Button row.
         s = s + "    DIM totalW AS INTEGER = 0\n"
@@ -3849,8 +4939,115 @@ FUNCTION generateFormPrelude(f AS DesignForm) AS STRING
         s = s + "    DIM topBorder AS STRING = borderStyle.Render(" + qt + "╭─" + qt + ") + titleStyle.Render(titleTxt) + borderStyle.Render(strings.Repeat(" + qt + "─" + qt + ", dashLen) + " + qt + " " + qt + ") + closeStyle.Render(" + qt + "✕" + qt + ") + borderStyle.Render(" + qt + " ╮" + qt + ")\n"
         s = s + "    RETURN topBorder + " + qt + "\\n" + qt + " + bodyStr\n"
         s = s + "END FUNCTION\n"
+        ' The file kind's picker runtime + renderer.
+        IF hasFileDlg THEN s = s + fileDlgEmitRuntime(qt)
+        IF hasSaveDlg THEN s = s + fileDlgEmitSaveRuntime(qt)
     END IF
 
+    RETURN s
+END FUNCTION
+
+' emitQuit — the generated "leave the program" sequence at `ind` indentation.
+' Without a Form_QueryClose hook it is the plain Form_Close + tea.Quit. With
+' one, a non-empty `mode` asks it first (FALSE = stay; the enclosing branch
+' then just returns), while mode "" means the program already decided via
+' RequestQuit(), so it is not asked again. Either way _dbtuiQuitOK tells the
+' quit filter this quit is settled.
+FUNCTION emitQuit(ind AS STRING, hasQueryClose AS BOOLEAN, mode AS STRING, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    ' One form of several: leaving the form closes IT (Close<Form>, in the
+    ' project's program, runs its Form_Close); the program ends with its last
+    ' open form.
+    IF genNS <> "" THEN
+        IF hasQueryClose AND mode <> "" THEN
+            s = s + ind + "IF Form_QueryClose(" + qt + mode + qt + ") THEN Close" + genFormName + "()\n"
+        ELSE
+            s = s + ind + "Close" + genFormName + "()\n"
+        END IF
+        s = s + ind + "RETURN m, NIL\n"
+        RETURN s
+    END IF
+    IF NOT hasQueryClose THEN
+        IF genHasSig THEN s = s + ind + "_dbtuiClosed = TRUE\n"
+        s = s + ind + "Form_Close()\n"
+        s = s + ind + "RETURN m, tea.Quit\n"
+        RETURN s
+    END IF
+    IF mode = "" THEN
+        s = s + ind + "_dbtuiQuitOK = TRUE\n"
+        IF genHasSig THEN s = s + ind + "_dbtuiClosed = TRUE\n"
+        s = s + ind + "Form_Close()\n"
+        s = s + ind + "RETURN m, tea.Quit\n"
+        RETURN s
+    END IF
+    s = s + ind + "IF Form_QueryClose(" + qt + mode + qt + ") THEN\n"
+    s = s + ind + "    _dbtuiQuitOK = TRUE\n"
+    IF genHasSig THEN s = s + ind + "    _dbtuiClosed = TRUE\n"
+    s = s + ind + "    Form_Close()\n"
+    s = s + ind + "    RETURN m, tea.Quit\n"
+    s = s + ind + "END IF\n"
+    s = s + ind + "RETURN m, NIL\n"
+    RETURN s
+END FUNCTION
+
+' genHasSig — the form being generated catches termination signals (set by
+' generateFormPrelude): its quit paths then note that Form_Close has run, so
+' that Main does not run it a second time.
+DIM genHasSig AS BOOLEAN
+
+' subHasBody — does `userCode` declare SUB <name>( with at least one statement
+' in it? Blank lines and comments do not count: the stub DBtui seeds is such
+' a SUB, and it does nothing.
+FUNCTION subHasBody(userCode AS STRING, name AS STRING) AS BOOLEAN
+    DIM at AS INTEGER = strings.Index(userCode, "SUB " + name + "(")
+    IF at < 0 THEN RETURN FALSE
+    DIM lines AS []STRING = strings.Split(Mid(userCode, at + 1, LEN(userCode) - at), "\n")
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(lines) - 1
+        DIM ln AS STRING = strings.TrimSpace(lines[i])
+        IF strings.HasPrefix(strings.ToUpper(ln), "END SUB") THEN RETURN FALSE
+        IF ln <> "" AND NOT strings.HasPrefix(ln, "'") AND NOT strings.HasPrefix(strings.ToUpper(ln), "REM ") AND strings.ToUpper(ln) <> "REM" THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' sigEmitRuntime — what a program that catches termination signals declares:
+' the message a signal arrives as, and the goroutine that waits for one.
+' `kill -9` (SIGKILL) and Windows' TerminateProcess cannot be caught by any
+' program, so nothing here — or anywhere — runs for those.
+FUNCTION sigEmitRuntime(qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' Set once Form_Close has run, so that it never runs twice.\n"
+    s = s + "DIM _dbtuiClosed AS BOOLEAN\n"
+    s = s + sigEmitWatcher(qt)
+    RETURN s
+END FUNCTION
+
+' sigEmitWatcher — _dbtuiSignalMsg and _dbtuiWatchSignals (shared with the
+' program file of a multi-form project).
+FUNCTION sigEmitWatcher(qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "' A termination signal, as the program's Update receives it: name is\n"
+    s = s + "' " + qt + "int" + qt + " (SIGINT), " + qt + "term" + qt + " (SIGTERM; on Windows the console being closed, a\n"
+    s = s + "' logoff or a shutdown) or " + qt + "hup" + qt + " (SIGHUP: the terminal went away).\n"
+    s = s + "TYPE _dbtuiSignalMsg\n"
+    s = s + "    DIM name AS STRING\n"
+    s = s + "END TYPE\n"
+    s = s + "' _dbtuiWatchSignals — wait for termination signals and hand each to the\n"
+    s = s + "' program as a message, so that the hooks run on the UI thread like every\n"
+    s = s + "' other handler. Runs as a goroutine for as long as the program does.\n"
+    s = s + "SUB _dbtuiWatchSignals(prog AS POINTER TO tea.Program)\n"
+    s = s + "    DIM ch AS CHAN OF os.Signal = MAKE_CHAN(os.Signal, 4)\n"
+    s = s + "    signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)\n"
+    s = s + "    DO\n"
+    s = s + "        DIM got AS os.Signal = <-ch\n"
+    s = s + "        DIM sm AS _dbtuiSignalMsg\n"
+    s = s + "        sm.name = " + qt + "term" + qt + "\n"
+    s = s + "        IF got = syscall.SIGINT THEN sm.name = " + qt + "int" + qt + "\n"
+    s = s + "        IF got = syscall.SIGHUP THEN sm.name = " + qt + "hup" + qt + "\n"
+    s = s + "        prog.Send(sm)\n"
+    s = s + "    LOOP\n"
+    s = s + "END SUB\n"
     RETURN s
 END FUNCTION
 
@@ -3898,6 +5095,20 @@ FUNCTION ensureSubSig(userCode AS STRING, name AS STRING, wantSig AS STRING) AS 
     RETURN prefix + newLine + suffix
 END FUNCTION
 
+' repairEventSigs — events that used to be listed but never fired had "()"
+' stubs; now that they fire with arguments, rewrite such an empty-parameter
+' stub to the real signature (ensureSubSig keeps the body). A stub the user
+' already gave parameters is left exactly as written.
+FUNCTION repairEventSigs(userCode AS STRING, w AS DesignWidget) AS STRING
+    DIM evs AS []STRING = strings.Split("KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp", ",")
+    DIM out AS STRING = userCode
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(evs) - 1
+        IF strings.Contains(out, "SUB " + w.Name + "_" + evs[i] + "()") THEN out = ensureSubSig(out, w.Name + "_" + evs[i], eventSig(w, evs[i]))
+    NEXT i
+    RETURN out
+END FUNCTION
+
 ' generateUserStubs — produce the user section. On a fresh form
 ' (existingUser empty) seed it with a friendly preamble + an empty
 ' SUB <name>_Click() for every Button. On subsequent regens, keep
@@ -3934,7 +5145,14 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
             stubLabel = "Close"
             DIM stubK AS STRING = w.DialogKind
             IF stubK = "" THEN stubK = "confirm"
-            IF stubK = "input" THEN
+            IF stubK = "file" THEN
+                stubSig   = "(button AS STRING, path AS STRING)"
+                stubBody  = "    ' Called when the user dismisses " + w.Name + ".\n"
+                stubBody  = stubBody + "    ' `path` is the file chosen, or " + Chr(34) + Chr(34) + " when the dialog was cancelled.\n"
+                stubBody  = stubBody + "    ' `button` is " + Chr(34) + "Open" + Chr(34) + " / " + Chr(34) + "Save" + Chr(34) + ", " + Chr(34) + "Cancel" + Chr(34) + ", or " + Chr(34) + Chr(34) + " for Esc / ✕ close.\n"
+                stubBody  = stubBody + "    _ = button\n"
+                stubBody  = stubBody + "    _ = path\n"
+            ELSEIF stubK = "input" THEN
                 stubSig   = "(button AS STRING, text AS STRING)"
                 stubBody  = "    ' Called when the user dismisses " + w.Name + ".\n"
                 stubBody  = stubBody + "    ' `button` is the label clicked (" + Chr(34) + "OK" + Chr(34) + "/" + Chr(34) + "Cancel" + Chr(34) + ") or " + Chr(34) + Chr(34) + "\n"
@@ -3953,7 +5171,7 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
             ' non-submenu). Names come from the menu tree; each is emitted
             ' once and preserved across regens. stubName stays "" so the
             ' generic single-stub path below is skipped for menubars.
-            IF w.Parent = "" THEN
+            IF widgetLive(f, i) THEN
                 DIM mnLI AS INTEGER
                 FOR mnLI = 0 TO LEN(w.Menu) - 1
                     DIM mln AS MenuNode = w.Menu[mnLI]
@@ -3976,9 +5194,14 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
         ' change between regens. If the stub already exists, repair its
         ' signature in place so it matches the current call sites.
         IF w.Kind = "Dialog" THEN
-            out = ensureSubSig(out, stubName, stubSig)
+            ' (An input and a file dialog are called alike — button + one
+            ' string — so a handler written for one is left as it is.)
+            IF NOT (strings.Contains(stubSig, ",") AND strings.Contains(out, "SUB " + stubName + "(button AS STRING, ")) THEN out = ensureSubSig(out, stubName, stubSig)
         END IF
-        IF stubName <> "" AND w.Parent = "" AND NOT subDefined(out, stubName) THEN
+        ' Handlers whose event now passes arguments: widen a stub that an
+        ' older DBtui created with an empty parameter list.
+        out = repairEventSigs(out, w)
+        IF stubName <> "" AND widgetLive(f, i) AND NOT subDefined(out, stubName) THEN
             IF NOT trailing THEN out = out + "\n"
             IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
             out = out + "' " + stubLabel + " handler for " + w.Name + " — edit freely.\n"
@@ -3989,7 +5212,7 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
         END IF
         ' ListBox also gets a _DblClick handler (fired on Enter or a double-
         ' click on a row) in addition to its _Change.
-        IF w.Kind = "ListBox" AND w.Parent = "" AND NOT subDefined(out, w.Name + "_DblClick") THEN
+        IF w.Kind = "ListBox" AND widgetLive(f, i) AND NOT subDefined(out, w.Name + "_DblClick") THEN
             IF NOT trailing THEN out = out + "\n"
             IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
             out = out + "' DblClick handler for " + w.Name + " — fired on Enter or a\n"
@@ -3999,7 +5222,7 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
         END IF
         ' A Canvas needs a render FUNCTION (returns its contents) and a click
         ' SUB (raw left-clicks in canvas-local cells).
-        IF w.Kind = "Canvas" AND w.Parent = "" THEN
+        IF w.Kind = "Canvas" AND widgetLive(f, i) THEN
             IF NOT declDefined(out, w.Name + "_Render") THEN
                 IF NOT trailing THEN out = out + "\n"
                 IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
@@ -4028,7 +5251,13 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
     ' Form_Close() just before the program quits. Seeded once, then preserved.
     IF NOT subDefined(out, "Form_Load") THEN
         IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
-        out = out + "' Fired once at startup. Edit freely.\n"
+        IF genNS <> "" THEN
+            ' One form of several: it is loaded whenever it is shown.
+            out = out + "' Fired each time this form is opened (Show" + genFormName + "), before it is drawn.\n"
+            out = out + "' Edit freely.\n"
+        ELSE
+            out = out + "' Fired once at startup. Edit freely.\n"
+        END IF
         out = out + "SUB Form_Load()\n    ' TODO: your code here.\nEND SUB\n"
     END IF
     IF NOT subDefined(out, "Terminal_Resize") THEN
@@ -4038,7 +5267,11 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
     END IF
     IF NOT subDefined(out, "Form_Close") THEN
         IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
-        out = out + "' Fired just before the program quits. Edit freely.\n"
+        IF genNS <> "" THEN
+            out = out + "' Fired when this form is closed (Close" + genFormName + ", Esc, QuitProgram). Edit freely.\n"
+        ELSE
+            out = out + "' Fired just before the program quits. Edit freely.\n"
+        END IF
         out = out + "SUB Form_Close()\n    ' TODO: your code here.\nEND SUB\n"
     END IF
     IF NOT subDefined(out, "Form_Wake") THEN
@@ -4066,8 +5299,9 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
         END IF
         IF NOT subDefined(out, "Form_Mouse") THEN
             IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
-            out = out + "' Fired for every mouse event. kind = " + Chr(34) + "click" + Chr(34) + " | " + Chr(34) + "motion" + Chr(34) + " | " + Chr(34) + "wheel" + Chr(34) + ";\n"
-            out = out + "' button = " + Chr(34) + "left" + Chr(34) + " / " + Chr(34) + "right" + Chr(34) + " / " + Chr(34) + "up" + Chr(34) + " / " + Chr(34) + "down" + Chr(34) + " / " + Chr(34) + Chr(34) + "; x,y are terminal cells. Edit freely.\n"
+            out = out + "' Fired for every mouse event. kind = " + Chr(34) + "click" + Chr(34) + " (button pressed) | " + Chr(34) + "release" + Chr(34) + " |\n"
+            out = out + "' " + Chr(34) + "motion" + Chr(34) + " (button = the one held, " + Chr(34) + Chr(34) + " when hovering) | " + Chr(34) + "wheel" + Chr(34) + " (button = " + Chr(34) + "up" + Chr(34) + " / " + Chr(34) + "down" + Chr(34) + ").\n"
+            out = out + "' button is otherwise " + Chr(34) + "left" + Chr(34) + " / " + Chr(34) + "right" + Chr(34) + "; x,y are terminal cells. Edit freely.\n"
             out = out + "SUB Form_Mouse(kind AS STRING, button AS STRING, x AS INTEGER, y AS INTEGER)\n    ' TODO: your code here.\n    _ = kind\n    _ = button\n    _ = x\n    _ = y\nEND SUB\n"
         END IF
     END IF
@@ -4099,9 +5333,11 @@ END FUNCTION
 ' preserved/augmented user section (handlers). Idempotent: running
 ' it twice on the same form against its own output is a no-op.
 FUNCTION mergeFormDbas(f AS DesignForm, existingPath AS STRING) AS STRING
-    DIM prelude    AS STRING = generateFormPrelude(f)
+    ' The user section is settled FIRST: the prelude wires in optional hooks
+    ' (Form_Paste, Form_QueryClose, Form_StartSize) only when it declares them.
     DIM existing   AS STRING = extractUserSection(existingPath)
     DIM userSection AS STRING = generateUserStubs(f, existing)
+    DIM prelude    AS STRING = generateFormPrelude(f, userSection)
     DIM out AS STRING = prelude
     IF NOT strings.HasSuffix(out, "\n") THEN out = out + "\n"
     ' One blank line before the marker line, exactly one newline
@@ -4117,7 +5353,8 @@ END FUNCTION
 ' formOutputPath — where doFormRun / gen writes the partner .dbas
 ' for a form within a project. Multi-form projects get one .dbas per
 ' form named <stem>_<formName>.dbas to keep their handler sections
-' separate; single-form projects keep the legacy <stem>.dbas path.
+' separate (<stem>.dbas is then the program that joins them — see
+' multiform.dbas); single-form projects keep the legacy <stem>.dbas path.
 FUNCTION formOutputPath(projectPath AS STRING, formName AS STRING, formCount AS INTEGER) AS STRING
     DIM stem AS STRING = strings.TrimSuffix(projectPath, ".dbproj")
     IF formCount > 1 AND formName <> "" THEN
@@ -4198,8 +5435,10 @@ FUNCTION projectSourceSet(projPath AS STRING) AS []STRING
     _ = why
     IF NOT ok THEN RETURN out
 
-    ' One partner .dbas per form (single-form projects keep <stem>.dbas).
+    ' One partner .dbas per form (single-form projects keep <stem>.dbas),
+    ' and for several forms the program file that joins them.
     DIM nForms AS INTEGER = LEN(proj.Forms)
+    IF nForms > 1 AND fileIsRegular(projectProgramPath(projPath)) THEN out = APPEND(out, projectProgramPath(projPath))
     DIM i AS INTEGER
     FOR i = 0 TO nForms - 1
         DIM partner AS STRING = formOutputPath(projPath, proj.Forms[i].Name, nForms)
@@ -4230,11 +5469,31 @@ FUNCTION doFormRun(m AS POINTER TO Model) AS tea.Cmd
     DIM nForms AS INTEGER = 1
     IF pok THEN nForms = LEN(proj.Forms)
     DIM outPath AS STRING = formOutputPath(m.Tabs[m.TabIdx].Path, m.Tabs[m.TabIdx].FormName, nForms)
-    DIM code AS STRING = mergeFormDbas(m.Tabs[m.TabIdx].Form, outPath)
-    DIM werr AS ERROR = os.WriteFile(outPath, Encode(code), 0644)
-    IF werr <> NIL THEN
-        m.Status = "write " + outPath + ": " + werr.Error()
-        RETURN NIL
+    IF nForms > 1 THEN
+        ' Several forms: regenerate every form's file and the program that
+        ' joins them (saveForm just wrote this form to disk), and run that.
+        DIM gwritten AS []STRING
+        DIM gwhy AS STRING
+        gwritten, gwhy = generateProjectFiles(m.Tabs[m.TabIdx].Path, proj)
+        _ = gwritten
+        IF gwhy <> "" THEN
+            m.Status = gwhy
+            RETURN NIL
+        END IF
+        ' One name declared in two files: the build could only fail.
+        IF LEN(genClashes) > 0 THEN
+            showNotes(m, "[run] not built — a name is declared more than once:", genClashes)
+            m.Status = "name clash — see Output pane (F12)"
+            RETURN NIL
+        END IF
+        outPath = projectProgramPath(m.Tabs[m.TabIdx].Path)
+    ELSE
+        DIM code AS STRING = mergeFormDbas(m.Tabs[m.TabIdx].Form, outPath)
+        DIM werr AS ERROR = os.WriteFile(outPath, Encode(code), 0644)
+        IF werr <> NIL THEN
+            m.Status = "write " + outPath + ": " + werr.Error()
+            RETURN NIL
+        END IF
     END IF
     ' Pre-flight compile so codegen / Go errors land in the Output pane
     ' instead of flashing past once the terminal is handed to the program.
@@ -4246,6 +5505,24 @@ FUNCTION doFormRun(m AS POINTER TO Model) AS tea.Cmd
     m.Status = "running " + outPath
     DIM cmd AS POINTER TO osexec.Cmd = osexec.Command(fbBin)
     RETURN tea.ExecProcess(cmd, runFinishedHandler)
+END FUNCTION
+
+' regenFormText — the regenerated text of form f's file (outPath). In a
+' single-form project that is the merge of the form with its .dbas; in a
+' multi-form one every file of the project is rewritten and the form's read
+' back.
+FUNCTION regenFormText(projPath AS STRING, proj AS Project, f AS DesignForm, outPath AS STRING) AS STRING
+    IF LEN(proj.Forms) <= 1 THEN RETURN mergeFormDbas(f, outPath)
+    DIM written AS []STRING
+    DIM why AS STRING
+    written, why = generateProjectFiles(projPath, proj)
+    _ = written
+    _ = why
+    DIM data AS BYTES
+    DIM rerr AS ERROR
+    data, rerr = os.ReadFile(outPath)
+    IF rerr <> NIL THEN RETURN ""
+    RETURN string(data)
 END FUNCTION
 
 ' pickWidgetEvent — the action behind the right-click event popup. Given
@@ -4303,13 +5580,32 @@ SUB pickWidgetEvent(m AS POINTER TO Model, widgetIdx AS INTEGER, itemIdx AS INTE
         NEXT dfi
     END IF
     DIM outPath AS STRING = formOutputPath(m.Tabs[m.TabIdx].Path, m.Tabs[m.TabIdx].FormName, nForms)
-    DIM text AS STRING = mergeFormDbas(diskForm, outPath)
+    ' One form of several: its handlers carry the form's name in front, and
+    ' its file is regenerated together with the project's program.
+    IF nForms > 1 THEN
+        w.Name = diskForm.Name + "_" + w.Name
+        handler = w.Name + "_" + ev
+    END IF
+    DIM text AS STRING = regenFormText(m.Tabs[m.TabIdx].Path, proj, diskForm, outPath)
 
     ' (4) Ensure the handler exists — exactly once, adjacent to the
     ' widget's other handlers. mergeFormDbas already seeds the primary
     ' event; non-primary events are inserted here.
-    IF NOT subDefined(text, handler) THEN
-        text = insertHandlerStub(text, w.Name, buildEventStub(w, ev))
+    ' A handler is wired into the generated half only when the user section
+    ' defines it, so after adding a stub the file is written and merged once
+    ' more — the saved .dbas then already dispatches the new event.
+    IF NOT declDefined(text, handler) THEN
+        ' Splice into the USER section only: the generated half above the
+        ' marker also declares SUB <Name>_... helpers, and a stub placed
+        ' among those would be thrown away by the next regeneration.
+        DIM pwMark AS INTEGER = strings.Index(text, formUserMarker)
+        IF pwMark >= 0 THEN
+            text = Mid(text, 1, pwMark) + insertHandlerStub(Mid(text, pwMark + 1, LEN(text) - pwMark), w.Name, buildEventStub(w, ev))
+        ELSE
+            text = insertHandlerStub(text, w.Name, buildEventStub(w, ev))
+        END IF
+        DIM pwPreErr AS ERROR = os.WriteFile(outPath, Encode(text), 0644)
+        IF pwPreErr = NIL THEN text = regenFormText(m.Tabs[m.TabIdx].Path, proj, diskForm, outPath)
     END IF
     DIM pwWErr AS ERROR = os.WriteFile(outPath, Encode(text), 0644)
     IF pwWErr <> NIL THEN

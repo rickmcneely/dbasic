@@ -6,18 +6,9 @@ IMPORT "os"
 IMPORT "strings"
 IMPORT "runtime"
 IMPORT "os/exec" AS exec
-IMPORT "time"
-IMPORT "net/http" AS http
-IMPORT "io"
-IMPORT "github.com/atotto/clipboard" AS clipboard
+IMPORT "os/signal" AS signal
+IMPORT "syscall"
 IMPORT "charm.land/lipgloss/v2" AS lipgloss
-IMPORT "path/filepath" AS filepath
-IMPORT "github.com/go-pdf/fpdf" AS fpdf
-
-' StarWord version. Scheme: 0.9.NNb — bump NN by one each release (next is
-' 0.9.07b); the trailing "b" marks beta. Switches to 1.0 once all features are
-' complete and tested.
-CONST AppVersion AS STRING = "0.9.07b"
 
 SUB _dbtuiKeepFmtAlive()
     _ = fmt.Sprintf("")
@@ -57,6 +48,30 @@ DIM _dbtuiQuitReq AS BOOLEAN
 SUB RequestQuit()
     _dbtuiQuitReq = TRUE
 END SUB
+DIM _dbtuiQuitOK AS BOOLEAN
+' Set once Form_Close has run, so that it never runs twice.
+DIM _dbtuiClosed AS BOOLEAN
+' A termination signal, as the program's Update receives it: name is
+' "int" (SIGINT), "term" (SIGTERM; on Windows the console being closed, a
+' logoff or a shutdown) or "hup" (SIGHUP: the terminal went away).
+TYPE _dbtuiSignalMsg
+    DIM name AS STRING
+END TYPE
+' _dbtuiWatchSignals — wait for termination signals and hand each to the
+' program as a message, so that the hooks run on the UI thread like every
+' other handler. Runs as a goroutine for as long as the program does.
+SUB _dbtuiWatchSignals(prog AS POINTER TO tea.Program)
+    DIM ch AS CHAN OF os.Signal = MAKE_CHAN(os.Signal, 4)
+    signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+    DO
+        DIM got AS os.Signal = <-ch
+        DIM sm AS _dbtuiSignalMsg
+        sm.name = "term"
+        IF got = syscall.SIGINT THEN sm.name = "int"
+        IF got = syscall.SIGHUP THEN sm.name = "hup"
+        prog.Send(sm)
+    LOOP
+END SUB
 FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM _wkMsg AS _dbtuiWakeMsg
     DIM _wkOk AS BOOLEAN
@@ -65,6 +80,18 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         _ = _wkMsg
         Form_Wake()
         RETURN m, NIL
+    END IF
+    DIM _sgMsg AS _dbtuiSignalMsg
+    DIM _sgOk AS BOOLEAN
+    _sgMsg, _sgOk = msg.(_dbtuiSignalMsg)
+    IF _sgOk THEN
+        IF _sgMsg.name <> "hup" THEN
+            IF Form_QueryClose("signal") = FALSE THEN RETURN m, NIL
+        END IF
+        _dbtuiQuitOK = TRUE
+        _dbtuiClosed = TRUE
+        Form_Close()
+        RETURN m, tea.Quit
     END IF
     DIM sz AS tea.WindowSizeMsg
     DIM szOk AS BOOLEAN
@@ -84,6 +111,8 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         IF mc.Button = tea.MouseRight THEN _fmb = "right"
         Form_Mouse("click", _fmb, mc.X, mc.Y)
         IF _dbtuiQuitReq THEN
+            _dbtuiQuitOK = TRUE
+            _dbtuiClosed = TRUE
             Form_Close()
             RETURN m, tea.Quit
         END IF
@@ -93,20 +122,21 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             DIM gstart AS INTEGER = m._formW - 1 - 2
             DIM ggi AS INTEGER = (mc.X - gstart) / 2
             IF mc.X >= gstart AND ggi = 0 THEN
-                requestExit()
-                IF _dbtuiQuitReq THEN
+                IF Form_QueryClose("close") THEN
+                    _dbtuiQuitOK = TRUE
+                    _dbtuiClosed = TRUE
                     Form_Close()
                     RETURN m, tea.Quit
                 END IF
                 RETURN m, NIL
             END IF
         END IF
-        IF mc.X >= 1 AND mc.X < 1 + (m._formW - 2) AND mc.Y >= 1 AND mc.Y < 1 + (m._formH - 2) THEN
+        IF mc.X >= 1 AND mc.X < 1 + (78 + (m._formW - 80)) AND mc.Y >= 1 AND mc.Y < 1 + (22 + (m._formH - 24)) THEN
             m.Focus = 0
-            DIM _wasMenu AS BOOLEAN = gMenuOpen >= 0
             sw_Click(mc.X - 1, mc.Y - 1)
-            IF NOT _wasMenu AND mc.Y - 1 >= 3 THEN Form_Mouse("press", "left", mc.X, mc.Y)
             IF _dbtuiQuitReq THEN
+                _dbtuiQuitOK = TRUE
+                _dbtuiClosed = TRUE
                 Form_Close()
                 RETURN m, tea.Quit
             END IF
@@ -119,9 +149,10 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     IF mmOk THEN
         DIM _mmb AS STRING = ""
         IF mm.Button = tea.MouseLeft THEN _mmb = "left"
+        IF mm.Button = tea.MouseRight THEN _mmb = "right"
         Form_Mouse("motion", _mmb, mm.X, mm.Y)
         DIM mmHit AS INTEGER = 0 - 1
-        IF mmHit < 0 AND mm.X >= 1 AND mm.X < 1 + (m._formW - 2) AND mm.Y >= 1 AND mm.Y < 1 + (m._formH - 2) THEN mmHit = 0
+        IF mmHit < 0 AND mm.X >= 1 AND mm.X < 1 + (78 + (m._formW - 80)) AND mm.Y >= 1 AND mm.Y < 1 + (22 + (m._formH - 24)) THEN mmHit = 0
         _ = mm
         m.Hover = mmHit
         m.HoverTab = 0 - 1
@@ -141,7 +172,16 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM mrlOk AS BOOLEAN
     mrl, mrlOk = msg.(tea.MouseReleaseMsg)
     IF mrlOk THEN
-        Form_Mouse("release", "left", mrl.X, mrl.Y)
+        DIM _mrb AS STRING = ""
+        IF mrl.Button = tea.MouseLeft THEN _mrb = "left"
+        IF mrl.Button = tea.MouseRight THEN _mrb = "right"
+        Form_Mouse("release", _mrb, mrl.X, mrl.Y)
+        IF _dbtuiQuitReq THEN
+            _dbtuiQuitOK = TRUE
+            _dbtuiClosed = TRUE
+            Form_Close()
+            RETURN m, tea.Quit
+        END IF
         RETURN m, NIL
     END IF
     DIM pst AS tea.PasteMsg
@@ -159,13 +199,20 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         _dbtuiKeyConsumed = FALSE
         Form_Key(key)
         IF _dbtuiQuitReq THEN
+            _dbtuiQuitOK = TRUE
+            _dbtuiClosed = TRUE
             Form_Close()
             RETURN m, tea.Quit
         END IF
         IF _dbtuiKeyConsumed THEN RETURN m, NIL
         IF key = "ctrl+c" OR key = "esc" THEN
-            Form_Close()
-            RETURN m, tea.Quit
+            IF Form_QueryClose("key") THEN
+                _dbtuiQuitOK = TRUE
+                _dbtuiClosed = TRUE
+                Form_Close()
+                RETURN m, tea.Quit
+            END IF
+            RETURN m, NIL
         END IF
         IF key = "tab" THEN
             m.Focus = (m.Focus + 1) MOD 1
@@ -196,8 +243,8 @@ END FUNCTION
 SUB _formSize(m AS POINTER TO Model)
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     IF m._maximized THEN
         m._formW = w
         m._formH = h
@@ -209,6 +256,8 @@ SUB _formSize(m AS POINTER TO Model)
     IF m._formW > w THEN m._formW = w
     IF m._formH < 2 THEN m._formH = 2
     IF m._formH > h THEN m._formH = h
+    IF m._formW < 3 THEN m._formW = 3
+    IF m._formH < 3 THEN m._formH = 3
     IF m._minimized THEN m._formH = 1
 END SUB
 
@@ -233,8 +282,8 @@ END FUNCTION
 FUNCTION (m AS Model) View() AS tea.View
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     DIM fullView AS STRING = _blankCanvas(w, h)
     DIM cv0 AS STRING = sw_Render(78 + (m._formW - 80), 22 + (m._formH - 24))
     cv0 = lipgloss.NewStyle().Width(78 + (m._formW - 80)).Height(22 + (m._formH - 24)).Render(cv0)
@@ -258,43 +307,88 @@ FUNCTION (m AS Model) View() AS tea.View
     RETURN vw
 END FUNCTION
 
+' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only
+' on Windows, outside a Terminal session (WT_SESSION), not already
+' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our
+' own path found. Pure: everything it looks at is passed in.
+FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN
+    RETURN goos = "windows" AND wtSession = "" AND guard = "" AND wt <> "" AND exe <> ""
+END FUNCTION
+
+' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,
+' this program (exe) and its own arguments (args is os.Args: args[0] is
+' skipped). A ";" would end the command for wt, so it is escaped. Pure.
+FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING
+    DIM full AS []STRING
+    full = APPEND(full, wt)
+    full = APPEND(full, "--size")
+    full = APPEND(full, size)
+    full = APPEND(full, "--title")
+    full = APPEND(full, title)
+    full = APPEND(full, "-d")
+    full = APPEND(full, cwd)
+    full = APPEND(full, exe)
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(args) - 1
+        full = APPEND(full, args[i])
+    NEXT i
+    FOR i = 1 TO LEN(full) - 1
+        full[i] = strings.ReplaceAll(full[i], ";", Chr(92) + ";")
+    NEXT i
+    RETURN full
+END FUNCTION
+
 ' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside
 ' Windows Terminal (wt.exe) at the form size, then exit. No-op when
 ' already inside Terminal, when wt.exe is missing, or off Windows.
+' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the
+' command line (one quoted argument per line) and exits instead; then
+' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the
+' path of wt.exe (set but empty: not found).
 SUB _dbtuiRelaunchInTerminal()
-    IF runtime.GOOS <> "windows" THEN RETURN
-    IF os.Getenv("WT_SESSION") <> "" THEN RETURN
-    IF os.Getenv("DBTUI_IN_TERMINAL") <> "" THEN RETURN
-    DIM _wt AS STRING
+    DIM _dry AS BOOLEAN = (os.Getenv("DBTUI_RELAUNCH_DRYRUN") = "1")
+    DIM _goos AS STRING = runtime.GOOS
+    IF _dry AND os.Getenv("DBTUI_RELAUNCH_GOOS") <> "" THEN _goos = os.Getenv("DBTUI_RELAUNCH_GOOS")
+    DIM _ws AS STRING = os.Getenv("WT_SESSION")
+    DIM _guard AS STRING = os.Getenv("DBTUI_IN_TERMINAL")
+    DIM _wt AS STRING = "?"
+    DIM _self AS STRING = "?"
     DIM _e AS ERROR
-    _wt, _e = exec.LookPath("wt.exe")
-    IF _e <> NIL THEN RETURN
-    DIM _self AS STRING
-    _self, _e = os.Executable()
-    IF _e <> NIL THEN RETURN
-    ' Relaunch into Windows Terminal, preserving the working directory and
-    ' forwarding our own command-line arguments to the new instance. Build the
-    ' full argv (wt, its options, then "<self> <forwarded args...>") and set it
-    ' on the Cmd directly so a dynamic arg list needs no variadic spread.
+    ' Look wt.exe and ourselves up only if the answer can still be yes.
+    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        _wt, _e = exec.LookPath("wt.exe")
+        IF _e <> NIL THEN _wt = ""
+        _self, _e = os.Executable()
+        IF _e <> NIL THEN _self = ""
+        IF _dry THEN
+            DIM _ov AS STRING
+            DIM _has AS BOOLEAN
+            _ov, _has = os.LookupEnv("DBTUI_RELAUNCH_WT")
+            IF _has THEN _wt = _ov
+        END IF
+    END IF
+    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        IF _dry THEN
+            PRINT "relaunch: no"
+            os.Exit(0)
+        END IF
+        RETURN
+    END IF
     DIM _cwd AS STRING
     _cwd, _e = os.Getwd()
     IF _e <> NIL THEN _cwd = "."
-    ' Load the config so the new window opens at the configured size.
-    loadConfig()
-    DIM _full AS []STRING
-    _full = APPEND(_full, _wt)
-    _full = APPEND(_full, "--size")
-    _full = APPEND(_full, fmt.Sprintf("%d,%d", gStartCols, gStartRows))
-    _full = APPEND(_full, "--title")
-    _full = APPEND(_full, "StarWord")
-    _full = APPEND(_full, "-d")
-    _full = APPEND(_full, _cwd)
-    _full = APPEND(_full, _self)
-    DIM _argv AS []STRING = os.Args
-    DIM _ai AS INTEGER
-    FOR _ai = 1 TO LEN(_argv) - 1
-        _full = APPEND(_full, _argv[_ai])
-    NEXT _ai
+    DIM _sc AS INTEGER
+    DIM _sr AS INTEGER
+    _sc, _sr = Form_StartSize(80, 24)
+    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, fmt.Sprintf("%d,%d", _sc, _sr), "StarWord", _cwd, _self, os.Args)
+    IF _dry THEN
+        PRINT "relaunch: yes"
+        DIM _ai AS INTEGER
+        FOR _ai = 0 TO LEN(_full) - 1
+            PRINT fmt.Sprintf("%q", _full[_ai])
+        NEXT _ai
+        os.Exit(0)
+    END IF
     DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)
     _c.Args = _full
     _c.Env = APPEND(os.Environ(), "DBTUI_IN_TERMINAL=1")
@@ -316,24 +410,19 @@ SUB _dbtuiApplyRequestedSize()
     NEXT _i
 END SUB
 
-' dlgQuitFilter — a program-level backstop. bubbletea routes EVERY quit
-' (tea.Quit command, Ctrl+C, an OS interrupt/close signal) through this
-' filter before it takes effect. If the document is modified and the user
-' has not already confirmed (RequestQuit sets _dbtuiQuitReq), we swallow the
-' quit and raise the confirmation dialog instead — returning a wake message
-' so the screen re-renders to show it. This guarantees the dialog appears no
-' matter HOW the exit was triggered, on every platform.
-FUNCTION dlgQuitFilter(m AS tea.Model, msg AS tea.Msg) AS tea.Msg
+' _dbtuiQuitFilter — ask Form_QueryClose("quit") about any quit the
+' generated Update has not already settled; FALSE cancels the quit.
+FUNCTION _dbtuiQuitFilter(m AS tea.Model, msg AS tea.Msg) AS tea.Msg
     DIM _q AS tea.QuitMsg
     DIM _ok AS BOOLEAN
     _q, _ok = msg.(tea.QuitMsg)
     IF _ok THEN
         _ = _q
-        IF NOT _dbtuiQuitReq AND gModified AND gDialog = "" THEN
-            gDialog = "exit"
-            gDialogSel = 0
-            DIM _wake AS _dbtuiWakeMsg
-            RETURN _wake
+        IF NOT _dbtuiQuitOK THEN
+            IF Form_QueryClose("quit") = FALSE THEN
+                DIM _wake AS _dbtuiWakeMsg
+                RETURN _wake
+            END IF
         END IF
     END IF
     RETURN msg
@@ -347,12 +436,16 @@ SUB Main()
     m.HoverTab = 0 - 1
     _formSize(@m)
     Form_Load()
-    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m, tea.WithFilter(dlgQuitFilter))
+    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m, tea.WithFilter(_dbtuiQuitFilter), tea.WithoutSignalHandler())
     _currentProgram = prog
+    SPAWN _dbtuiWatchSignals(prog)
     DIM final AS tea.Model
     DIM rerr AS ERROR
     final, rerr = prog.Run()
-    IF rerr <> NIL THEN os.Exit(1)
+    IF rerr <> NIL THEN
+        IF NOT _dbtuiClosed THEN Form_Close()
+        os.Exit(1)
+    END IF
     _ = final
 END SUB
 
@@ -379,6 +472,20 @@ END SUB
 
 ' ===== DBTUI:USER ===== DO NOT EDIT OR DELETE THIS LINE =====
 ' Your code below — DBtui preserves everything here on F5.
+
+' Extra packages the generated prelude does not already import. They live
+' here, below the marker, because everything above it is rewritten on F5.
+IMPORT "time"
+IMPORT "net/http" AS http
+IMPORT "io"
+IMPORT "github.com/atotto/clipboard" AS clipboard
+IMPORT "path/filepath" AS filepath
+IMPORT "github.com/go-pdf/fpdf" AS fpdf
+
+' StarWord version. Scheme: 0.9.NNb — bump NN by one each release (next is
+' 0.9.07b); the trailing "b" marks beta. Switches to 1.0 once all features are
+' complete and tested.
+CONST AppVersion AS STRING = "0.9.07b"
 
 ' === StarWord =============================================================
 ' A modern reimplementation of WordStar 7.0 for DOS, built on ONE DBtui
@@ -1307,6 +1414,31 @@ SUB requestExit()
         RequestQuit()
     END IF
 END SUB
+
+' Form_QueryClose — DBtui asks this before any quit it did not get from
+' RequestQuit(); FALSE cancels the quit. With unsaved changes we raise the
+' confirmation dialog instead of quitting. mode is "close" (the title-bar ✕),
+' "key" (built-in ctrl+c/esc — never reached, Form_Key consumes every key) or
+' "quit" (anything else: an OS close/terminate signal). That last one is the
+' backstop that makes the dialog appear however the exit was triggered; if
+' the dialog is ALREADY up, a second such request is let through so the
+' program can always be closed.
+FUNCTION Form_QueryClose(mode AS STRING) AS BOOLEAN
+    IF NOT gModified THEN RETURN TRUE
+    IF mode = "quit" AND gDialog <> "" THEN RETURN TRUE
+    gDialog = "exit"
+    gDialogSel = 0
+    RETURN FALSE
+END FUNCTION
+
+' Form_StartSize — the window size for the Windows-Terminal relaunch. It runs
+' before Form_Load, so load the config here to honour the saved startup size.
+FUNCTION Form_StartSize(cols AS INTEGER, rows AS INTEGER) AS (INTEGER, INTEGER)
+    _ = cols
+    _ = rows
+    loadConfig()
+    RETURN gStartCols, gStartRows
+END FUNCTION
 
 SUB dlgSaveExit()
     gDialog = ""
@@ -5016,6 +5148,16 @@ END FUNCTION
 ' Left-click inside canvas sw — drive the menu bar, an open dropdown, or
 ' (otherwise) drop the cursor at the clicked text cell.
 SUB sw_Click(x AS INTEGER, y AS INTEGER)
+    ' Route the click (cursor / menu / dialog), then treat it as the START of
+    ' a possible drag — unless it was spent on an open menu, or landed above
+    ' the text rows.
+    DIM wasMenu AS BOOLEAN = gMenuOpen >= 0
+    swRouteClick(x, y)
+    IF NOT wasMenu AND y >= 3 THEN handleMousePress()
+END SUB
+
+' swRouteClick — what a left-click at canvas-local (x,y) does.
+SUB swRouteClick(x AS INTEGER, y AS INTEGER)
     ' The exit-confirmation dialog owns the click before anything else.
     IF gDialog <> "" THEN
         dialogClick(x, y)
@@ -7273,12 +7415,8 @@ SUB Form_Mouse(kind AS STRING, button AS STRING, x AS INTEGER, y AS INTEGER)
     DIM lx AS INTEGER = x - 1
     DIM ly AS INTEGER = y - 1
 
-    ' Left-button press (the cursor was already positioned by sw_Click):
-    ' start a selection drag, a drag-and-drop, or detect a double-click.
-    IF kind = "press" THEN
-        handleMousePress()
-        RETURN
-    END IF
+    ' (The left-button PRESS is handled in sw_Click, once the cursor has been
+    ' positioned: it starts a selection drag / drag-and-drop / double-click.)
     IF kind = "release" THEN
         handleMouseRelease()
         RETURN

@@ -138,8 +138,8 @@ END FUNCTION
 FUNCTION (m AS Model) View() AS tea.View
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     DIM fullView AS STRING = _blankCanvas(w, h)
     DIM body0 AS STRING
     body0 = "Unsaved changes will be lost. Discard?"
@@ -162,21 +162,87 @@ FUNCTION (m AS Model) View() AS tea.View
     RETURN vw
 END FUNCTION
 
+' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only
+' on Windows, outside a Terminal session (WT_SESSION), not already
+' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our
+' own path found. Pure: everything it looks at is passed in.
+FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN
+    RETURN goos = "windows" AND wtSession = "" AND guard = "" AND wt <> "" AND exe <> ""
+END FUNCTION
+
+' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,
+' this program (exe) and its own arguments (args is os.Args: args[0] is
+' skipped). A ";" would end the command for wt, so it is escaped. Pure.
+FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING
+    DIM full AS []STRING
+    full = APPEND(full, wt)
+    full = APPEND(full, "--size")
+    full = APPEND(full, size)
+    full = APPEND(full, "--title")
+    full = APPEND(full, title)
+    full = APPEND(full, "-d")
+    full = APPEND(full, cwd)
+    full = APPEND(full, exe)
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(args) - 1
+        full = APPEND(full, args[i])
+    NEXT i
+    FOR i = 1 TO LEN(full) - 1
+        full[i] = strings.ReplaceAll(full[i], ";", Chr(92) + ";")
+    NEXT i
+    RETURN full
+END FUNCTION
+
 ' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside
 ' Windows Terminal (wt.exe) at the form size, then exit. No-op when
 ' already inside Terminal, when wt.exe is missing, or off Windows.
+' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the
+' command line (one quoted argument per line) and exits instead; then
+' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the
+' path of wt.exe (set but empty: not found).
 SUB _dbtuiRelaunchInTerminal()
-    IF runtime.GOOS <> "windows" THEN RETURN
-    IF os.Getenv("WT_SESSION") <> "" THEN RETURN
-    IF os.Getenv("DBTUI_IN_TERMINAL") <> "" THEN RETURN
-    DIM _wt AS STRING
+    DIM _dry AS BOOLEAN = (os.Getenv("DBTUI_RELAUNCH_DRYRUN") = "1")
+    DIM _goos AS STRING = runtime.GOOS
+    IF _dry AND os.Getenv("DBTUI_RELAUNCH_GOOS") <> "" THEN _goos = os.Getenv("DBTUI_RELAUNCH_GOOS")
+    DIM _ws AS STRING = os.Getenv("WT_SESSION")
+    DIM _guard AS STRING = os.Getenv("DBTUI_IN_TERMINAL")
+    DIM _wt AS STRING = "?"
+    DIM _self AS STRING = "?"
     DIM _e AS ERROR
-    _wt, _e = exec.LookPath("wt.exe")
-    IF _e <> NIL THEN RETURN
-    DIM _self AS STRING
-    _self, _e = os.Executable()
-    IF _e <> NIL THEN RETURN
-    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt, "--size", "43,6", "--title", "Quit?", _self)
+    ' Look wt.exe and ourselves up only if the answer can still be yes.
+    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        _wt, _e = exec.LookPath("wt.exe")
+        IF _e <> NIL THEN _wt = ""
+        _self, _e = os.Executable()
+        IF _e <> NIL THEN _self = ""
+        IF _dry THEN
+            DIM _ov AS STRING
+            DIM _has AS BOOLEAN
+            _ov, _has = os.LookupEnv("DBTUI_RELAUNCH_WT")
+            IF _has THEN _wt = _ov
+        END IF
+    END IF
+    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        IF _dry THEN
+            PRINT "relaunch: no"
+            os.Exit(0)
+        END IF
+        RETURN
+    END IF
+    DIM _cwd AS STRING
+    _cwd, _e = os.Getwd()
+    IF _e <> NIL THEN _cwd = "."
+    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, "43,6", "Quit?", _cwd, _self, os.Args)
+    IF _dry THEN
+        PRINT "relaunch: yes"
+        DIM _ai AS INTEGER
+        FOR _ai = 0 TO LEN(_full) - 1
+            PRINT fmt.Sprintf("%q", _full[_ai])
+        NEXT _ai
+        os.Exit(0)
+    END IF
+    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)
+    _c.Args = _full
     _c.Env = APPEND(os.Environ(), "DBTUI_IN_TERMINAL=1")
     _e = _c.Start()
     IF _e <> NIL THEN RETURN

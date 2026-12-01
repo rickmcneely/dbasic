@@ -1,7 +1,7 @@
 
 ' dispatchAction — resolve the user's menu pick to the underlying
-' action handler. Centralised here so other paths (keyboard shortcuts
-' or buttons later) can invoke the same code.
+' action handler. Centralised here so the other paths (the command
+' palette, the Tools tab) invoke the same code.
 SUB dispatchAction(m AS POINTER TO Model, action AS STRING)
     IF action = "file.new" THEN
         showInputModal(m, "New File", "Name for the new buffer:", "untitled.dbas", "new")
@@ -130,7 +130,7 @@ SUB dispatchAction(m AS POINTER TO Model, action AS STRING)
         RETURN
     END IF
     IF action = "edit.find" THEN
-        showInputModal(m, "Find", "Find:", m.FindQuery, "find")
+        showInputModal(m, "Find", findPrompt(m, "Find:", "find"), m.FindQuery, "find")
         RETURN
     END IF
     IF action = "edit.findnext" THEN
@@ -138,11 +138,15 @@ SUB dispatchAction(m AS POINTER TO Model, action AS STRING)
         RETURN
     END IF
     IF action = "edit.replace" THEN
-        showInputModal(m, "Replace", "Find:", m.FindQuery, "replace-find")
+        showInputModal(m, "Replace", findPrompt(m, "Find:", "replace-find"), m.FindQuery, "replace-find")
         RETURN
     END IF
     IF action = "edit.findinfiles" THEN
-        showInputModal(m, "Find in Files", "Search:", "", "findinfiles")
+        showInputModal(m, "Find in Files", findPrompt(m, "Search:", "findinfiles"), "", "findinfiles")
+        RETURN
+    END IF
+    IF action = "edit.rename" THEN
+        scopeRenameAsk(m)
         RETURN
     END IF
     IF action = "edit.goto" THEN
@@ -162,6 +166,14 @@ SUB dispatchAction(m AS POINTER TO Model, action AS STRING)
         ' the active tab is a form on a saved .dbproj — otherwise
         ' falls back to newUntitledForm.
         addFormToActiveProject(m)
+        RETURN
+    END IF
+    IF action = "file.removeform" THEN
+        removeFormAsk(m)
+        RETURN
+    END IF
+    IF action = "file.renameform" THEN
+        renameFormAsk(m)
         RETURN
     END IF
     IF action = "file.newproject" THEN
@@ -198,8 +210,46 @@ SUB dispatchAction(m AS POINTER TO Model, action AS STRING)
         doCheck(m)
         RETURN
     END IF
+    IF action = "run.clearoutput" THEN
+        clearBottomOutput(m)
+        m.Status = "output cleared"
+        RETURN
+    END IF
+    IF action = "tools.cmdpalette" THEN
+        openCommandPalette(m)
+        RETURN
+    END IF
+    IF action = "tools.quickopen" THEN
+        openQuickSwitcher(m)
+        RETURN
+    END IF
+    IF action = "tools.menueditor" THEN
+        ' Edits the selected Menubar, else the form's first one.
+        IF m.ViewMode <> "form" OR NOT hasActiveTab(^m) THEN
+            m.Status = "Menu Editor: open a form first (F7)"
+            RETURN
+        END IF
+        DIM meIdx AS INTEGER = m.Tabs[m.TabIdx].SelWidget
+        IF meIdx < 0 OR meIdx >= LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN meIdx = 0 - 1
+        IF meIdx >= 0 THEN
+            IF m.Tabs[m.TabIdx].Form.Widgets[meIdx].Kind <> "Menubar" THEN meIdx = 0 - 1
+        END IF
+        IF meIdx < 0 THEN
+            DIM meI AS INTEGER
+            FOR meI = LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1 TO 0 STEP 0 - 1
+                IF m.Tabs[m.TabIdx].Form.Widgets[meI].Kind = "Menubar" THEN meIdx = meI
+            NEXT meI
+        END IF
+        IF meIdx < 0 THEN
+            m.Status = "Menu Editor: this form has no Menubar — add one from the Widgets tab"
+            RETURN
+        END IF
+        formSelectOne(m, meIdx)
+        showMenuEditor(m, meIdx)
+        RETURN
+    END IF
     IF action = "help.about" THEN
-        showHelpModal(m)
+        showAboutModal(m)
         RETURN
     END IF
     IF action = "help.keys" THEN

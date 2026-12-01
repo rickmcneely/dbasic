@@ -25,6 +25,7 @@ IMPORT "fmt"
 IMPORT "os"
 IMPORT "os/exec" AS osexec
 IMPORT "path/filepath"
+IMPORT "regexp"
 IMPORT "sort"
 IMPORT "strconv"
 IMPORT "strings"
@@ -109,8 +110,8 @@ END TYPE
 
 ' -------------------------------------------------------------------------
 ' Form designer types — DesignWidget is one placed widget on a Form;
-' Form is the collection. v1 keeps a single in-memory Form on Model;
-' future versions will store one per tab and persist to .dbproj.
+' Form is the collection. Each form tab holds its own DesignForm; a
+' .dbproj on disk is a Project of one or more forms.
 ' -------------------------------------------------------------------------
 
 ' -------------------------------------------------------------------------
@@ -178,13 +179,16 @@ TYPE DesignWidget
     ' Non-visual at runtime — the design-time canvas shows a stamp
     ' so the user can see / select it. Codegen turns it into a runtime
     ' dialog that user code shows via Show<Name>().
-    DIM DialogKind AS STRING   ' "confirm" | "input" | "file"
+    DIM DialogKind AS STRING   ' "confirm" | "input" | "file" (anything else runs as confirm)
     DIM DialogMsg  AS STRING   ' confirm: body message;
-                               ' input:   prompt above the field;
-                               ' file:    (unused)
-    DIM DialogDef  AS STRING   ' input: default text in the field
-    DIM DialogMode AS STRING   ' file: "open" | "save"
-    DIM DialogMask AS STRING   ' file: glob filter, e.g. "*.dbas"
+                               ' input:   prompt above the field
+    DIM DialogDef  AS STRING   ' input: default text in the field;
+                               ' file (save): the name first shown
+    ' File kind (an Open / Save file picker — widgets/dialog.dbas).
+    DIM DialogMode AS STRING   ' "open" (also "") | "save"
+    DIM DialogMask AS STRING   ' extensions offered, e.g. ".txt, .md" ("" = all)
+    DIM DialogDir  AS STRING   ' start directory ("" = the current one)
+    DIM DialogHidden AS BOOLEAN ' hidden files are listed from the start (Alt+H turns them on / off)
 
     ' --- Button auto-wire --------------------------------------------
     ' OnClickDialog names a Dialog widget to fire automatically when
@@ -194,11 +198,14 @@ TYPE DesignWidget
     DIM OnClickDialog AS STRING
 
     ' --- Container membership ----------------------------------------
-    ' Parent names a Panel widget this widget lives inside. A child is
-    ' rendered (display-only in v1) within the parent's scrollable,
-    ' clipped viewport at its own (X, Y) minus the panel's scroll
-    ' offset; empty Parent means a normal top-level widget.
+    ' Parent names a Panel or TabStrip widget this widget lives inside. A
+    ' child is a live control (focusable, clickable, fires its events) drawn
+    ' within the parent's clipped interior at its own (X, Y) — minus the
+    ' scroll offset for a Panel; empty Parent means a normal top-level widget.
     DIM Parent AS STRING
+    ' Page — for a child of a TabStrip: the 0-based tab whose page it is on.
+    ' Only that tab's children are drawn / focusable / clickable.
+    DIM Page AS INTEGER
 
     ' --- Per-widget color (normal/unselected state) ------------------
     ' ANSI-256 palette index as a STRING ("0".."255"); "" = inherit the
@@ -269,6 +276,10 @@ TYPE DesignForm
     DIM ShowMin     AS BOOLEAN ' minimize glyph (collapse to title bar)
     DIM ShowMax     AS BOOLEAN ' maximize glyph (toggle full screen)
     DIM ShowClose   AS BOOLEAN ' close glyph (quit, fires Form_Close)
+    ' One form of several (multiform.dbas): FALSE = shown full screen in place
+    ' of the form below; TRUE = shown as a window centred over it, the form
+    ' below still visible. Means nothing in a single-form project.
+    DIM Overlay     AS BOOLEAN
 END TYPE
 
 ' -------------------------------------------------------------------------
@@ -346,8 +357,8 @@ TYPE Model
 
     ' Middle pane state.
     '
-    ' ViewMode = "form" → form-designer placeholder; "code" → tabbed
-    ' code editor. F7 flips between the two.
+    ' ViewMode = "form" → the form designer; "code" → the tabbed code
+    ' editor. F7 flips between the two.
     '
     ' Tabs is the open-file list; TabIdx is the active tab (or -1 if
     ' no files are open yet). openFile pushes a new tab — or activates
@@ -360,8 +371,8 @@ TYPE Model
     ' Right-pane sub-tab. The strip across the top of the right pane
     ' shows [ Widgets ] [ Tools ]; clicking flips this between "list"
     ' (widgets/outline + properties — the original behaviour) and
-    ' "tools" (a placeholder pane listing reusable design tools
-    ' like the FileDialog). The label that's currently active gets
+    ' "tools" (clickable shortcuts to the design / build commands —
+    ' see toolItems in render.dbas). The label that's currently active gets
     ' inverted; rendering of the body switches on this value.
     DIM RightTab AS STRING               ' "list" or "tools"
     ' Scroll offset into the (alphabetical) Widgets palette so every kind is
@@ -419,6 +430,23 @@ TYPE Model
     ' on the second prompt.
     DIM ReplaceFind AS STRING
     DIM ReplaceText AS STRING
+    ' The replace walk (find.dbas): active flag, byte offset of the match
+    ' awaiting a decision, and how many were replaced so far.
+    DIM ReplaceActive AS BOOLEAN
+    DIM ReplaceAt     AS INTEGER
+    DIM ReplaceLen    AS INTEGER
+    ' Find options (find.dbas): the editor's find ignores case, Find in Files
+    ' matches case, whole words only, the query is a regular expression.
+    DIM FindNoCase AS BOOLEAN
+    DIM FifCase    AS BOOLEAN
+    DIM FindWord   AS BOOLEAN
+    DIM FindRegex  AS BOOLEAN
+    ' Rename Symbol (scope.dbas): where the cursor was and the name there
+    ' when F2 was pressed.
+    DIM RenameRow AS INTEGER
+    DIM RenameCol AS INTEGER
+    DIM RenameOld AS STRING
+    DIM ReplaceCount  AS INTEGER
 
     ' Save-As target awaiting overwrite confirmation. Set by the
     ' "saveas" handler when the typed path already exists on disk;
@@ -841,6 +869,8 @@ FUNCTION buildMenus(m AS Model) AS []MenuDef
     fileItems = APPEND(fileItems, mkItem("(N)ew File    Ctrl+N", "file.new"))
     fileItems = APPEND(fileItems, mkItem("New (P)roject       ", "file.newproject"))
     fileItems = APPEND(fileItems, mkItem("New (F)orm          ", "file.newform"))
+    fileItems = APPEND(fileItems, mkItem("(R)emove Form       ", "file.removeform"))
+    fileItems = APPEND(fileItems, mkItem("R(e)name Form       ", "file.renameform"))
     fileItems = APPEND(fileItems, mkSep())
     fileItems = APPEND(fileItems, mkItem("(O)pen        Ctrl+O", "file.open"))
     fileItems = APPEND(fileItems, mkItem("Open Pro(j)ect      ", "file.openproject"))
@@ -881,6 +911,7 @@ FUNCTION buildMenus(m AS Model) AS []MenuDef
     editItems = APPEND(editItems, mkItem("Find in F(i)les Ctrl+Shift+F", "edit.findinfiles"))
     editItems = APPEND(editItems, mkSep())
     editItems = APPEND(editItems, mkItem("(G)o to Line  Ctrl+G", "edit.goto"))
+    editItems = APPEND(editItems, mkItem("Rename (S)ymbol     F2", "edit.rename"))
     editItems = APPEND(editItems, mkSep())
     editItems = APPEND(editItems, mkItem("Toggle Co(m)ment Ctrl+/", "edit.togglecomment"))
     menus = APPEND(menus, mkMenu("(E)dit", editItems))
@@ -894,6 +925,7 @@ FUNCTION buildMenus(m AS Model) AS []MenuDef
     DIM runItems AS []MenuItem
     runItems = APPEND(runItems, mkItem("(R)un             F5", "run.run"))
     runItems = APPEND(runItems, mkItem("(C)heck           F8", "run.check"))
+    runItems = APPEND(runItems, mkItem("Clear (O)utput      ", "run.clearoutput"))
     menus = APPEND(menus, mkMenu("(R)un", runItems))
 
     ' Window menu — one item per open tab (numbered 1..9). Active
@@ -906,7 +938,7 @@ FUNCTION buildMenus(m AS Model) AS []MenuDef
         IF wlim > 9 THEN wlim = 9
         FOR wi = 0 TO wlim - 1
             DIM wnLbl AS STRING = strconv.Itoa(wi + 1)
-            DIM wname AS STRING = baseName(m.Tabs[wi].Path)
+            DIM wname AS STRING = tabFileLabel(m, wi)
             IF wname = "" THEN wname = "(untitled)"
             DIM prefix AS STRING = "  "
             IF wi = m.TabIdx THEN prefix = "▶ "
@@ -1113,9 +1145,14 @@ FUNCTION helpText() AS STRING
     s = s + "  Ctrl+←/→     Jump by word\n"
     s = s + "  Tab / Shift+Tab on selection  Block indent/dedent\n"
     s = s + "  Ctrl+F   Find        F3   Find next\n"
-    s = s + "  Ctrl+H / F4   Replace (all)\n"
+    s = s + "  Ctrl+H / F4   Replace: one by one (Enter=replace\n"
+    s = s + "    N=skip A=all the rest Esc=stop) or all at once\n"
     s = s + "  Ctrl+Shift+F   Find in Files\n"
+    s = s + "  In a find prompt: F6 match case, F7 whole word,\n"
+    s = s + "    F8 regular expression ($1 in the replacement)\n"
     s = s + "  Ctrl+G   Go to line\n"
+    s = s + "  F2       Rename the name under the cursor: a\n"
+    s = s + "    routine's local in that routine, else file-wide\n"
     s = s + "  Ctrl+/   Toggle comment\n"
     s = s + "  Alt+↑/↓  Move line up/down\n"
     s = s + "  Ctrl+D   Duplicate line   Ctrl+L   Select line\n"
@@ -1149,6 +1186,41 @@ FUNCTION helpText() AS STRING
     s = s + "  Alt+Shift+↑ / ↓    Resize Output pane\n"
     RETURN s
 END FUNCTION
+
+' compilerVersion — what `dbasic version` prints (first line), or a note
+' when the compiler is not on PATH. Run only when About is opened.
+FUNCTION compilerVersion() AS STRING
+    DIM out AS BYTES
+    DIM err AS ERROR
+    out, err = osexec.Command("dbasic", "version").Output()
+    IF err <> NIL THEN RETURN "dbasic not found on PATH"
+    DIM lines AS []STRING = strings.Split(strings.TrimSpace(Decode(out)), "\n")
+    IF LEN(lines) = 0 OR lines[0] = "" THEN RETURN "dbasic (version unknown)"
+    RETURN strings.TrimSpace(lines[0])
+END FUNCTION
+
+' aboutText — Help > About: what DBtui is, what it is built with, licence.
+FUNCTION aboutText() AS STRING
+    DIM s AS STRING = ""
+    s = s + "DBtui\n"
+    s = s + "\n"
+    s = s + "A visual TUI form designer and IDE for DBasic.\n"
+    s = s + "Draw a form, wire its events, press F5: DBtui\n"
+    s = s + "generates a DBasic program built on the Charm\n"
+    s = s + "libraries (Bubble Tea, Bubbles, Lip Gloss).\n"
+    s = s + "\n"
+    s = s + "Written entirely in DBasic.\n"
+    s = s + "Compiler: " + compilerVersion() + "\n"
+    s = s + "Licence:  MIT\n"
+    s = s + "\n"
+    s = s + "F1 or Help > Keys lists the keybindings."
+    RETURN s
+END FUNCTION
+
+' showAboutModal — Help > About. Tagged "help": nothing runs on close.
+SUB showAboutModal(m AS POINTER TO Model)
+    showModal(m, "About DBtui", aboutText(), "OK", "help")
+END SUB
 
 ' showHelpModal — pop the keybindings cheat-sheet. Single OK button
 ' (or Enter/Esc to dismiss). Tagged "help" so dispatchModalClose
@@ -1238,6 +1310,7 @@ FUNCTION newTextarea() AS Pad
 END FUNCTION
 
 INCLUDE "internal/find.dbas"
+INCLUDE "internal/scope.dbas"
 
 
 ' setFocus — shift keyboard focus to `pane` ("tree" or "editor").
@@ -1740,9 +1813,8 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
 
     ' --- Run-finished message -------------------------------------
     ' tea.ExecProcess calls runFinishedHandler when the child exits
-    ' and posts a RunFinishedMsg into our message loop. Status bar
-    ' is the simplest place to surface it; a bottom output pane can
-    ' do something fancier later.
+    ' and posts a RunFinishedMsg into our message loop; the outcome is
+    ' reported on the status bar.
     DIM rfMsg AS RunFinishedMsg
     DIM rfOk  AS BOOLEAN
     rfMsg, rfOk = msg.(RunFinishedMsg)
@@ -1807,7 +1879,8 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             ' Delta from the primary's current position, applied to the whole
             ' selection so a multi-selected group moves rigidly. Clamp the
             ' delta so the left/top-most selected widget never goes negative.
-            DIM mvSel AS []INTEGER = formSelected(@m)
+            ' A container carries what is inside it.
+            DIM mvSel AS []INTEGER = formWithDescendants(m.Tabs[m.TabIdx].Form, formSelected(@m))
             DIM dgx AS INTEGER = nx - m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].X
             DIM dgy AS INTEGER = ny - m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Y
             DIM mvi AS INTEGER
@@ -1967,6 +2040,11 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     DIM mcMsg AS tea.MouseClickMsg
     DIM mcOk AS BOOLEAN
     mcMsg, mcOk = msg.(tea.MouseClickMsg)
+    ' A click anywhere ends a replace walk (the selection it owns may move).
+    IF mcOk AND m.ReplaceActive THEN
+        m.ReplaceActive = FALSE
+        m.Status = fmt.Sprintf("stopped: %d", m.ReplaceCount)
+    END IF
     IF mcOk AND mcMsg.Button = tea.MouseLeft THEN
         ' (CP) Color picker — when open it owns the next left-click: a click
         ' on a swatch selects + commits it; a click anywhere else cancels.
@@ -2276,6 +2354,23 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 RETURN m, NIL
             END IF
         END IF
+        ' (2.6) Tools tab rows — each runs its action (toolItems order;
+        '       rows start at y = 3, as many as the list box shows).
+        IF m.RightTab = "tools" AND mcMsg.X >= m.Width - m.RightW AND mcMsg.X < m.Width AND mcMsg.Y >= 3 THEN
+            DIM tlBot AS INTEGER = 0
+            IF m.BottomVisible THEN tlBot = effBottomH(m)
+            DIM tlBodyH AS INTEGER = m.Height - 2 - tlBot
+            IF tlBodyH < 4 THEN tlBodyH = 4
+            DIM tlRow AS INTEGER = mcMsg.Y - 3
+            DIM tlTools AS []CmdPaletteItem = toolItems()
+            IF tlRow < (tlBodyH - 1) / 2 - 2 AND tlRow < LEN(tlTools) THEN
+                DIM tlQuit AS BOOLEAN
+                DIM tlCmd AS tea.Cmd
+                tlQuit, tlCmd = invokeAction(@m, tlTools[tlRow].Action)
+                IF tlQuit THEN RETURN m, tea.Quit
+                RETURN m, tlCmd
+            END IF
+        END IF
         ' (3) Tabs caption row (y = 1) in code mode with open tabs.
         '     Clicking a tab also focuses the editor pane.
         '
@@ -2310,8 +2405,11 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             setFocus(@m, "tree")
             ' First click selects; second click on the same row commits.
             ' Feels natural for both navigation and double-clickers.
-            IF alreadyOn THEN
-                DIM clickNode AS TreeNode = m.TreeNodes[treeHit]
+            ' A folder's ▸ / ▾ marker is a button of its own: a click on it
+            ' (column 2 + 2 per level, or the cell before it) toggles at once.
+            DIM clickNode AS TreeNode = m.TreeNodes[treeHit]
+            DIM onMarker AS BOOLEAN = clickNode.IsDir AND clickNode.Depth > 0 AND (mcMsg.X = 2 + 2 * clickNode.Depth OR mcMsg.X = 1 + 2 * clickNode.Depth)
+            IF alreadyOn OR onMarker THEN
                 IF clickNode.IsDir AND clickNode.Depth > 0 THEN
                     setExpanded(@m, clickNode.Path, NOT isExpanded(m, clickNode.Path))
                     buildTreeNodes(@m)
@@ -2343,7 +2441,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             DIM oListH  AS INTEGER = oRemain / 2
             DIM oRelRow AS INTEGER = mcMsg.Y - 3
             IF oRelRow >= 0 AND oRelRow < oListH - 2 THEN
-                DIM oOutline AS []OutlineEntry = scanOutline(m.Tabs[m.TabIdx].Editor.Lines)
+                DIM oOutline AS []OutlineEntry = scopeOutline(m.Tabs[m.TabIdx].Editor.Lines, m.Tabs[m.TabIdx].Editor.Row)
                 IF oRelRow < LEN(oOutline) THEN
                     gotoLine(@m, oOutline[oRelRow].Row + 1)
                     setFocus(@m, "editor")
@@ -2404,7 +2502,9 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             ' silently no-ops for any row that isn't editable for this
             ' widget kind, so the upper bound is just "anywhere in the
             ' Properties panel's visible area".
-            IF peRel >= 1 AND peRel < peBodyH THEN
+            ' Row 0 is a widget's Kind (not editable) or the form's Name
+            ' (a click renames the form).
+            IF peRel >= 0 AND peRel < peBodyH THEN
                 formClickPropAt(@m, peRel)
                 RETURN m, NIL
             END IF
@@ -2418,7 +2518,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             ' resize-drag (changes W/H) instead of selecting/moving.
             IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
                 DIM rsw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
-                IF fcx = rsw.X + rsw.W - 1 AND fcy = rsw.Y + rsw.H - 1 THEN
+                IF fcx = rsw.X + rsw.W - 1 AND fcy = rsw.Y + rsw.H - 1 AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) THEN
                     m.DragMode = "formResize"
                     RETURN m, NIL
                 END IF
@@ -2445,6 +2545,15 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             END IF
             IF hit <> m.Tabs[m.TabIdx].SelWidget THEN m.PropSel = 0 - 1
             formSelectOne(@m, hit)
+            ' A click on a tab of a TabStrip also turns to that tab's page,
+            ' so the widgets of each page can be reached in the designer.
+            IF hit >= 0 THEN
+                DIM tcTab AS INTEGER = tabStripTabAt(m.Tabs[m.TabIdx].Form.Widgets[hit], fcx - m.Tabs[m.TabIdx].Form.Widgets[hit].X, fcy - m.Tabs[m.TabIdx].Form.Widgets[hit].Y)
+                IF tcTab >= 0 AND tcTab <> m.Tabs[m.TabIdx].Form.Widgets[hit].Selected THEN
+                    m.Tabs[m.TabIdx].Form.Widgets[hit].Selected = tcTab
+                    m.Tabs[m.TabIdx].Dirty = TRUE
+                END IF
+            END IF
             IF hit >= 0 THEN
                 ' Arm a move-drag — record the cursor's offset within
                 ' the widget so the drag motion translates 1:1.
@@ -2538,7 +2647,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 DIM reW AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
                 DIM reKind AS STRING
                 DIM reOpts AS STRING
-                reKind, reOpts = propRowKind(reW, reRel)
+                reKind, reOpts = propRowKind(m.Tabs[m.TabIdx].Form, reW, reRel)
                 _ = reOpts
                 IF reKind = "enum" THEN
                     m.PropSel = reRel
@@ -2550,7 +2659,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                     DIM reCtxP AS STRING
                     DIM reCtxD AS STRING
                     DIM reCtxK AS STRING
-                    reCtxT, reCtxP, reCtxD, reCtxK = propRowEditContext(reW, reRel)
+                    reCtxT, reCtxP, reCtxD, reCtxK = propRowEditContext(m.Tabs[m.TabIdx].Form, reW, reRel)
                     _ = reCtxT
                     _ = reCtxP
                     _ = reCtxD
@@ -2948,6 +3057,8 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                     IF quit THEN RETURN m, tea.Quit
                     RETURN m, mcCmd
                 END IF
+                ' The find prompts' switches (case / word / regex) are keys too.
+                IF findToggleKey(@m, key) THEN RETURN m, NIL
                 DIM newTi AS textinput.Model
                 DIM tiCmd AS tea.Cmd
                 newTi, tiCmd = m.ModalInput.Update(msg)
@@ -2981,13 +3092,19 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             RETURN m, NIL
         END IF
 
+        ' --- Replace walk: Enter/R, N, A and Esc decide the selected match;
+        '     any other key ends the walk and is handled normally.
+        IF m.ReplaceActive THEN
+            IF replaceWalkKey(@m, key) THEN RETURN m, NIL
+        END IF
+
         ' --- Spacebar toggles the selected boolean property row (the other
         '     way besides double-click). Only in form view with a bool row
         '     selected, so it never steals space from the editor.
         IF key = "space" AND m.ViewMode = "form" AND m.PropSel >= 0 AND hasActiveTab(m) AND m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
             DIM spbKind AS STRING
             DIM spbOpts AS STRING
-            spbKind, spbOpts = propRowKind(m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget], m.PropSel)
+            spbKind, spbOpts = propRowKind(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget], m.PropSel)
             _ = spbOpts
             IF spbKind = "bool" THEN
                 formTogglePropBool(@m, m.PropSel)
@@ -3171,7 +3288,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             RETURN m, NIL
         END IF
         IF key = "ctrl+shift+f" THEN
-            showInputModal(@m, "Find in Files", "Search:", "", "findinfiles")
+            showInputModal(@m, "Find in Files", findPrompt(@m, "Search:", "findinfiles"), "", "findinfiles")
             RETURN m, NIL
         END IF
         IF key = "ctrl+shift+p" THEN
@@ -3208,7 +3325,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         ' Find / Goto live alongside the file shortcuts so they work
         ' from either pane (the editor never sees them).
         IF key = "ctrl+f" THEN
-            showInputModal(@m, "Find", "Find:", m.FindQuery, "find")
+            showInputModal(@m, "Find", findPrompt(@m, "Find:", "find"), m.FindQuery, "find")
             RETURN m, NIL
         END IF
         IF key = "f3" THEN
@@ -3219,10 +3336,15 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             showInputModal(@m, "Go To Line", "Line number:", "", "goto")
             RETURN m, NIL
         END IF
+        ' Rename Symbol: the name under the editor's cursor, by scope.
+        IF key = "f2" AND m.ViewMode = "code" AND m.FocusedPane = "editor" THEN
+            scopeRenameAsk(@m)
+            RETURN m, NIL
+        END IF
         ' Replace — Ctrl+H is the de-facto shortcut but some terms
         ' send it as Backspace, so F4 is bound as an alternate.
         IF key = "ctrl+h" OR key = "f4" THEN
-            showInputModal(@m, "Replace", "Find:", m.FindQuery, "replace-find")
+            showInputModal(@m, "Replace", findPrompt(@m, "Find:", "replace-find"), m.FindQuery, "replace-find")
             RETURN m, NIL
         END IF
         ' Splitter resize via keyboard. Alt+←/→ grow / shrink the
@@ -3584,6 +3706,9 @@ INCLUDE "internal/widgets/menubar.dbas"
 INCLUDE "internal/widgets/panel.dbas"
 INCLUDE "internal/widgets/dialog.dbas"
 INCLUDE "internal/events.dbas"
+INCLUDE "internal/live.dbas"
+INCLUDE "internal/dynamic.dbas"
+INCLUDE "internal/multiform.dbas"
 INCLUDE "internal/browse.dbas"
 INCLUDE "internal/render.dbas"
 
@@ -3638,7 +3763,7 @@ FUNCTION (m AS Model) View() AS tea.View
         posStr = fmt.Sprintf("Ln %d Col %d", curLine, curCol)
     END IF
     DIM menu  AS STRING = renderMenuBar(m, w)
-    DIM stat  AS STRING = renderStatusBar(w, m.Status, posStr)
+    DIM stat  AS STRING = renderStatusBar(w, m.Status, posStr, m.ReplaceActive)
     DIM left  AS STRING = renderLeftPane(m, leftW, bodyH)
     DIM mid   AS STRING = renderMiddlePane(m, midW, bodyH)
     DIM right AS STRING = renderRightPane(m, rightW, bodyH, leftW + midW)
@@ -3919,9 +4044,29 @@ SUB Main()
             fmt.Fprintln(os.Stderr, "empty project:", gpath)
             os.Exit(1)
         END IF
-        ' Emit one .dbas per form. Single-form projects keep the
-        ' legacy <stem>.dbas path; multi-form projects fan out to
-        ' <stem>_<formName>.dbas.
+        ' Several forms: one file per form plus the program that joins
+        ' them (multiform.dbas).
+        IF LEN(gproj.Forms) > 1 THEN
+            DIM gwritten AS []STRING
+            DIM gwhy AS STRING
+            gwritten, gwhy = generateProjectFiles(gpath, gproj)
+            DIM gwi AS INTEGER
+            FOR gwi = 0 TO LEN(gwritten) - 1
+                fmt.Println("wrote", gwritten[gwi])
+            NEXT gwi
+            IF gwhy <> "" THEN
+                fmt.Fprintln(os.Stderr, gwhy)
+                os.Exit(1)
+            END IF
+            ' Two files declaring one name: the files are written, but the
+            ' program cannot build — say why, and fail.
+            IF LEN(genClashes) > 0 THEN
+                fmt.Fprintln(os.Stderr, strings.Join(genClashes, "\n"))
+                os.Exit(1)
+            END IF
+            RETURN
+        END IF
+        ' One form: <stem>.dbas, the form's program and its handlers.
         DIM gfi AS INTEGER
         FOR gfi = 0 TO LEN(gproj.Forms) - 1
             DIM gform AS DesignForm = gproj.Forms[gfi]

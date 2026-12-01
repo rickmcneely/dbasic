@@ -111,13 +111,13 @@ SUB showEnumPicker(m AS POINTER TO Model, rowIdx AS INTEGER, ax AS INTEGER, ay A
     DIM w AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
     DIM kind AS STRING
     DIM optsCsv AS STRING
-    kind, optsCsv = propRowKind(w, rowIdx)
+    kind, optsCsv = propRowKind(m.Tabs[m.TabIdx].Form, w, rowIdx)
     IF kind <> "enum" THEN RETURN
     DIM t AS STRING
     DIM p AS STRING
     DIM cur AS STRING
     DIM key AS STRING
-    t, p, cur, key = propRowEditContext(w, rowIdx)
+    t, p, cur, key = propRowEditContext(m.Tabs[m.TabIdx].Form, w, rowIdx)
     _ = t
     _ = p
     DIM opts AS []STRING
@@ -151,6 +151,8 @@ SUB applyWidgetEnum(m AS POINTER TO Model, sel AS INTEGER, key AS STRING, val AS
         m.Tabs[m.TabIdx].Form.Widgets[sel].DialogKind = val
     ELSEIF key = "wprop:dialogmode" THEN
         m.Tabs[m.TabIdx].Form.Widgets[sel].DialogMode = val
+    ELSEIF key = "wprop:dialoghidden" THEN
+        m.Tabs[m.TabIdx].Form.Widgets[sel].DialogHidden = (val = "yes")
     ELSEIF key = "wprop:borderstyle" THEN
         m.Tabs[m.TabIdx].Form.Widgets[sel].BorderStyle = val
     ELSEIF key = "wprop:cornerstyle" THEN
@@ -241,13 +243,13 @@ SUB formCycleEnum(m AS POINTER TO Model, rowIdx AS INTEGER)
     DIM w AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[sel]
     DIM kind AS STRING
     DIM optsCsv AS STRING
-    kind, optsCsv = propRowKind(w, rowIdx)
+    kind, optsCsv = propRowKind(m.Tabs[m.TabIdx].Form, w, rowIdx)
     IF kind <> "enum" THEN RETURN
     DIM t AS STRING
     DIM p AS STRING
     DIM cur AS STRING
     DIM key AS STRING
-    t, p, cur, key = propRowEditContext(w, rowIdx)
+    t, p, cur, key = propRowEditContext(m.Tabs[m.TabIdx].Form, w, rowIdx)
     _ = t
     _ = p
     DIM parts AS []STRING = strings.Split(optsCsv, ",")
@@ -276,7 +278,7 @@ SUB startInlinePropEdit(m AS POINTER TO Model, rowIdx AS INTEGER)
     DIM p   AS STRING
     DIM d   AS STRING
     DIM key AS STRING
-    t, p, d, key = propRowEditContext(w, rowIdx)
+    t, p, d, key = propRowEditContext(m.Tabs[m.TabIdx].Form, w, rowIdx)
     _ = t
     _ = p
     IF key = "" THEN RETURN
@@ -327,6 +329,36 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         m.Status = "quit cancelled"
         RETURN FALSE, NIL
     END IF
+    ' "addform" — the New Form confirmation (see addFormToActiveProject).
+    IF m.ModalContext = "addform" THEN
+        IF button = "Add Form" THEN
+            addFormConfirmed(m)
+        ELSE
+            m.Status = "no form added"
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    ' "removeform" — the Remove Form confirmation (see removeFormAsk).
+    IF m.ModalContext = "removeform" THEN
+        IF button = "Remove Form" THEN
+            removeFormConfirmed(m)
+        ELSE
+            m.Status = "no form removed"
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    ' "fixrefs" — after Remove Form: comment out the lines that still use
+    ' the removed form (see removeFormFixAsk).
+    IF m.ModalContext = "fixrefs" THEN
+        IF button = "Comment Out" THEN
+            removeFormFixApply(m)
+        ELSE
+            m.Status = "lines left as they are — listed in the Output pane (F12)"
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    ' "info" — a message with nothing to decide.
+    IF m.ModalContext = "info" THEN RETURN FALSE, NIL
     ' "newfolder" — typed name from the FileDialog's New Folder
     ' button. Creates the directory inside the dialog's current
     ' CurDir and re-reads so the new entry appears immediately.
@@ -514,16 +546,25 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         END IF
         m.FindQuery = fq
         findNextInActive(m, 0)
+        ' A bad regular expression: say so (the status bar) and ask again.
+        IF strings.HasPrefix(m.Status, "bad pattern") THEN showInputModal(m, "Find", findPrompt(m, "Find:", "find"), fq, "find")
         RETURN FALSE, NIL
     END IF
     ' "replace-find" / "replace-with" — two-step Replace flow. The
     ' first prompt collects the pattern; on commit we chain a
     ' second input modal asking what to replace it with. The second
-    ' modal's commit runs Replace All against the active buffer.
+    ' modal's commit asks how: one match at a time (the replace walk in
+    ' find.dbas) or all at once.
     IF m.ModalContext = "replace-find" THEN
         m.ReplaceFind = text
         IF text = "" THEN
             m.Status = "replace cancelled"
+            RETURN FALSE, NIL
+        END IF
+        DIM rfOk AS BOOLEAN
+        _, rfOk = findCompile(m, text)
+        IF NOT rfOk THEN
+            showInputModal(m, "Replace", findPrompt(m, "Find:", "replace-find"), text, "replace-find")
             RETURN FALSE, NIL
         END IF
         showInputModal(m, "Replace", "Replace with:", m.ReplaceText, "replace-with")
@@ -531,7 +572,13 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
     END IF
     IF m.ModalContext = "replace-with" THEN
         m.ReplaceText = text
-        replaceAllInActive(m, m.ReplaceFind, m.ReplaceText)
+        showModal(m, "Replace", "Replace '" + m.ReplaceFind + "' with '" + m.ReplaceText + "'\n\nOne by one walks the matches:\nEnter replace, N skip, A all the rest, Esc stop", "One by one,Replace All,Cancel", "replace-how")
+        RETURN FALSE, NIL
+    END IF
+    IF m.ModalContext = "replace-how" THEN
+        IF button = "One by one" THEN replaceWalkStart(m, m.ReplaceFind, m.ReplaceText)
+        IF button = "Replace All" THEN replaceAllInActive(m, m.ReplaceFind, m.ReplaceText)
+        IF button = "Cancel" OR button = "" THEN m.Status = "replace cancelled"
         RETURN FALSE, NIL
     END IF
     ' "run-confirm" — three-button modal shown by doRun when the
@@ -558,6 +605,11 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         gotoLine(m, ln)
         RETURN FALSE, NIL
     END IF
+    ' "rename-symbol" — the new name for the symbol F2 was pressed on.
+    IF m.ModalContext = "rename-symbol" THEN
+        scopeRenameApply(m, strings.TrimSpace(text))
+        RETURN FALSE, NIL
+    END IF
     ' "findinfiles" — input modal that runs a project-wide grep
     ' and dumps the results into the bottom output pane.
     IF m.ModalContext = "findinfiles" THEN
@@ -580,6 +632,11 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
             DIM oldNm AS STRING = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Name
             DIM newNm AS STRING = strings.TrimSpace(text)
             m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Name = newNm
+            ' The widgets inside a renamed container follow it.
+            DIM rnC AS INTEGER
+            FOR rnC = 0 TO LEN(m.Tabs[m.TabIdx].Form.Widgets) - 1
+                IF oldNm <> "" AND m.Tabs[m.TabIdx].Form.Widgets[rnC].Parent = oldNm THEN m.Tabs[m.TabIdx].Form.Widgets[rnC].Parent = newNm
+            NEXT rnC
             ' Rename every reference (handlers, model-field refs, Show<Name>())
             ' in the code editor + partner .dbas so the wiring survives regen.
             renameWidgetRefs(m, oldNm, newNm)
@@ -602,6 +659,11 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
     IF m.ModalContext = "fprop:title" THEN
         m.Tabs[m.TabIdx].Form.Title = text
         m.Tabs[m.TabIdx].Dirty = TRUE
+        RETURN FALSE, NIL
+    END IF
+    ' The form's name: its file and the names in its code follow.
+    IF m.ModalContext = "fprop:name" THEN
+        renameFormApply(m, strings.TrimSpace(text))
         RETURN FALSE, NIL
     END IF
     IF m.ModalContext = "fprop:wintitle" THEN
@@ -730,14 +792,50 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         RETURN FALSE, NIL
     END IF
     ' "wprop:dialog*" — Dialog widget property edits. dialogkind is
-    ' constrained to confirm | input | file; dialogmode to open | save.
-    ' Out-of-band values are silently rejected.
+    ' constrained to confirm | input | file; other values are rejected.
     IF m.ModalContext = "wprop:dialogkind" THEN
         IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
             DIM dkLo AS STRING = strings.ToLower(strings.TrimSpace(text))
             IF dkLo = "confirm" OR dkLo = "input" OR dkLo = "file" THEN
                 m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogKind = dkLo
+            ELSE
+                m.Status = "Dialog kind not changed: it is confirm, input or file"
             END IF
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    ' A file dialog's mode, start directory and extension filter.
+    IF m.ModalContext = "wprop:dialogmode" THEN
+        IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
+            DIM dmLo AS STRING = strings.ToLower(strings.TrimSpace(text))
+            IF dmLo = "open" OR dmLo = "save" THEN
+                m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogMode = dmLo
+            ELSE
+                m.Status = "Mode not changed: it is open or save"
+            END IF
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    IF m.ModalContext = "wprop:dialoghidden" THEN
+        IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
+            DIM dhLo AS STRING = strings.ToLower(strings.TrimSpace(text))
+            IF dhLo = "yes" OR dhLo = "no" THEN
+                m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogHidden = (dhLo = "yes")
+            ELSE
+                m.Status = "Hidden not changed: it is no or yes"
+            END IF
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    IF m.ModalContext = "wprop:dialogdir" THEN
+        IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
+            m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogDir = strings.TrimSpace(text)
+        END IF
+        RETURN FALSE, NIL
+    END IF
+    IF m.ModalContext = "wprop:dialogmask" THEN
+        IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
+            m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogMask = strings.TrimSpace(text)
         END IF
         RETURN FALSE, NIL
     END IF
@@ -753,26 +851,48 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         END IF
         RETURN FALSE, NIL
     END IF
-    IF m.ModalContext = "wprop:dialogmode" THEN
+    ' "wprop:parent" — container membership. Names the Panel or TabStrip
+    ' this widget lives inside; blank = top-level. Put on a TabStrip, the
+    ' widget joins the page that TabStrip is showing in the designer.
+    IF m.ModalContext = "wprop:parent" THEN
         IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
-            DIM dmLo AS STRING = strings.ToLower(strings.TrimSpace(text))
-            IF dmLo = "open" OR dmLo = "save" THEN
-                m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogMode = dmLo
+            DIM ppWhy AS STRING = parentProblem(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget, strings.TrimSpace(text))
+            IF ppWhy <> "" THEN
+                m.Status = "Parent not changed: " + ppWhy
+                RETURN FALSE, NIL
+            END IF
+            DIM ppWas AS STRING = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Parent
+            m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Parent = strings.TrimSpace(text)
+            DIM ppTab AS INTEGER = tabHostIdx(m.Tabs[m.TabIdx].Form, strings.TrimSpace(text))
+            IF ppTab >= 0 AND ppWas <> strings.TrimSpace(text) THEN
+                m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Page = designTabSel(m.Tabs[m.TabIdx].Form.Widgets[ppTab])
             END IF
         END IF
         RETURN FALSE, NIL
     END IF
-    IF m.ModalContext = "wprop:dialogmask" THEN
+    ' "wprop:page" — which tab's page a TabStrip child is on: a 0-based
+    ' index, or the tab's caption.
+    IF m.ModalContext = "wprop:page" THEN
         IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
-            m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].DialogMask = strings.TrimSpace(text)
-        END IF
-        RETURN FALSE, NIL
-    END IF
-    ' "wprop:parent" — container membership. Names the Panel this
-    ' widget lives inside; blank = top-level.
-    IF m.ModalContext = "wprop:parent" THEN
-        IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
-            m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Parent = strings.TrimSpace(text)
+            DIM pgTab AS INTEGER = tabHostIdx(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Parent)
+            IF pgTab >= 0 THEN
+                DIM pgTabs AS []STRING = m.Tabs[m.TabIdx].Form.Widgets[pgTab].Items
+                DIM pgV AS INTEGER
+                DIM pgErr AS ERROR
+                pgV, pgErr = strconv.Atoi(strings.TrimSpace(text))
+                IF pgErr <> NIL THEN
+                    pgV = 0 - 1
+                    DIM pgI AS INTEGER
+                    FOR pgI = 0 TO LEN(pgTabs) - 1
+                        IF strings.EqualFold(pgTabs[pgI], strings.TrimSpace(text)) THEN pgV = pgI
+                    NEXT pgI
+                END IF
+                IF pgV < 0 OR pgV >= LEN(pgTabs) THEN
+                    m.Status = "Page not changed: " + m.Tabs[m.TabIdx].Form.Widgets[pgTab].Name + " has tabs 0.." + strconv.Itoa(LEN(pgTabs) - 1)
+                    RETURN FALSE, NIL
+                END IF
+                m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget].Page = pgV
+            END IF
         END IF
         RETURN FALSE, NIL
     END IF

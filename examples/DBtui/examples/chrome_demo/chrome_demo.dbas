@@ -7,6 +7,7 @@ IMPORT "strings"
 IMPORT "runtime"
 IMPORT "os/exec" AS exec
 IMPORT "charm.land/lipgloss/v2" AS lipgloss
+IMPORT "github.com/charmbracelet/x/ansi" AS ansi
 
 SUB _dbtuiKeepFmtAlive()
     _ = fmt.Sprintf("")
@@ -107,15 +108,20 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 RETURN m, NIL
             END IF
         END IF
+        IF mc.X >= 4 AND mc.X < 4 + 14 AND mc.Y >= (3 - m.panel1_Scroll) AND mc.Y < (3 - m.panel1_Scroll) + 1 AND mc.X >= 2 + 1 AND mc.X < 2 + 30 - 1 AND mc.Y >= 2 + 1 AND mc.Y < 2 + 8 - 1 THEN
+            _dbtuiSetFocus(@m, 2)
+            _ = mc
+            RETURN m, NIL
+        END IF
         IF mc.X >= 2 AND mc.X < 2 + 30 AND mc.Y >= 2 AND mc.Y < 2 + 8 THEN
-            m.Focus = 1
+            _dbtuiSetFocus(@m, 1)
             DIM pnRel1 AS INTEGER = mc.Y - 2
             IF pnRel1 = 1 AND m.panel1_Scroll > 0 THEN m.panel1_Scroll = m.panel1_Scroll - 1
             IF pnRel1 = 6 AND m.panel1_Scroll < 0 THEN m.panel1_Scroll = m.panel1_Scroll + 1
             RETURN m, NIL
         END IF
         IF mc.X >= 0 AND mc.X < 0 + 44 AND mc.Y >= 0 AND mc.Y < 0 + 1 THEN
-            m.Focus = 0
+            _dbtuiSetFocus(@m, 0)
             DIM mbTX0 AS INTEGER = mc.X - 0
             IF mbTX0 >= 0 AND mbTX0 < 6 THEN
                 IF m.menubar1_Open AND m.menubar1_Active = 0 THEN
@@ -143,6 +149,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
     mm, mmOk = msg.(tea.MouseMotionMsg)
     IF mmOk THEN
         DIM mmHit AS INTEGER = 0 - 1
+        IF mmHit < 0 AND mm.X >= 4 AND mm.X < 4 + 14 AND mm.Y >= (3 - m.panel1_Scroll) AND mm.Y < (3 - m.panel1_Scroll) + 1 AND mm.X >= 2 + 1 AND mm.X < 2 + 30 - 1 AND mm.Y >= 2 + 1 AND mm.Y < 2 + 8 - 1 THEN mmHit = 2
         IF mmHit < 0 AND mm.X >= 2 AND mm.X < 2 + 30 AND mm.Y >= 2 AND mm.Y < 2 + 8 THEN mmHit = 1
         IF mmHit < 0 AND mm.X >= 0 AND mm.X < 0 + 44 AND mm.Y >= 0 AND mm.Y < 0 + 1 THEN mmHit = 0
         _ = mm
@@ -172,12 +179,13 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             RETURN m, tea.Quit
         END IF
         IF key = "tab" THEN
-            m.Focus = (m.Focus + 1) MOD 3
+            _dbtuiSetFocus(@m, _dbtuiNextFocus(@m, m.Focus, 1))
+            _dbtuiReveal(@m, m.Focus)
             RETURN m, NIL
         END IF
         IF key = "shift+tab" THEN
-            m.Focus = m.Focus - 1
-            IF m.Focus < 0 THEN m.Focus = 2
+            _dbtuiSetFocus(@m, _dbtuiNextFocus(@m, m.Focus, 0 - 1))
+            _dbtuiReveal(@m, m.Focus)
             RETURN m, NIL
         END IF
         IF m.Focus = 0 THEN
@@ -204,6 +212,10 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             IF key = "end" THEN m.panel1_Scroll = 0
             RETURN m, NIL
         END IF
+        IF m.Focus = 2 THEN
+            _ = key
+            RETURN m, NIL
+        END IF
     END IF
     RETURN m, NIL
 END FUNCTION
@@ -220,16 +232,19 @@ END FUNCTION
 FUNCTION (m AS Model) View() AS tea.View
     DIM w AS INTEGER = m.Width
     DIM h AS INTEGER = m.Height
-    IF w < 60 THEN w = 80
-    IF h < 20 THEN h = 24
+    IF w < 1 THEN w = 80
+    IF h < 1 THEN h = 24
     DIM fullView AS STRING = _blankCanvas(w, h)
     DIM vw0 AS STRING = _mnBarView(_mnNodes_menubar1(), m.menubar1_Active, m.menubar1_Open, m.Focus = 0, m.Hover = 0, m.HoverTab)
     DIM ly0 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw0).X(0).Y(0).Z(10)
     DIM pnInner1 AS STRING = _blankCanvas(28, 6)
     DIM pnBaseL1 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(pnInner1)
-    DIM pnCv1c2 AS STRING = "" + "child-in-panel"
-    DIM pnCL1c2 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(pnCv1c2).X(1).Y(0 - m.panel1_Scroll).Z(1)
-    DIM pnComp1 AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(pnBaseL1, pnCL1c2)
+    DIM body2 AS STRING
+    body2 = "child-in-panel"
+    DIM vw2 AS STRING = compFocusView(body2, m.Focus = 2, m.Hover = 2)
+    DIM ly2 AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw2).X(1).Y(0 - m.panel1_Scroll).Z(1)
+    ly2 = _pnClip(ly2, 28, 6)
+    DIM pnComp1 AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(pnBaseL1, ly2)
     DIM pnIn21 AS STRING = pnComp1.Render()
     DIM pnBox1 AS STRING = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Width(30).Height(8).Render(pnIn21)
     DIM vw1 AS STRING = compFocusView(pnBox1, FALSE, m.Hover = 1 AND m.Focus <> 1)
@@ -244,21 +259,87 @@ FUNCTION (m AS Model) View() AS tea.View
     RETURN vw
 END FUNCTION
 
+' _dbtuiRelaunchWanted — whether to relaunch inside Windows Terminal: only
+' on Windows, outside a Terminal session (WT_SESSION), not already
+' relaunched (DBTUI_IN_TERMINAL, the loop guard), and with wt.exe and our
+' own path found. Pure: everything it looks at is passed in.
+FUNCTION _dbtuiRelaunchWanted(goos AS STRING, wtSession AS STRING, guard AS STRING, wt AS STRING, exe AS STRING) AS BOOLEAN
+    RETURN goos = "windows" AND wtSession = "" AND guard = "" AND wt <> "" AND exe <> ""
+END FUNCTION
+
+' _dbtuiRelaunchArgv — the command line of the relaunch: wt, its options,
+' this program (exe) and its own arguments (args is os.Args: args[0] is
+' skipped). A ";" would end the command for wt, so it is escaped. Pure.
+FUNCTION _dbtuiRelaunchArgv(wt AS STRING, size AS STRING, title AS STRING, cwd AS STRING, exe AS STRING, args AS []STRING) AS []STRING
+    DIM full AS []STRING
+    full = APPEND(full, wt)
+    full = APPEND(full, "--size")
+    full = APPEND(full, size)
+    full = APPEND(full, "--title")
+    full = APPEND(full, title)
+    full = APPEND(full, "-d")
+    full = APPEND(full, cwd)
+    full = APPEND(full, exe)
+    DIM i AS INTEGER
+    FOR i = 1 TO LEN(args) - 1
+        full = APPEND(full, args[i])
+    NEXT i
+    FOR i = 1 TO LEN(full) - 1
+        full[i] = strings.ReplaceAll(full[i], ";", Chr(92) + ";")
+    NEXT i
+    RETURN full
+END FUNCTION
+
 ' _dbtuiRelaunchInTerminal — on Windows, relaunch this program inside
 ' Windows Terminal (wt.exe) at the form size, then exit. No-op when
 ' already inside Terminal, when wt.exe is missing, or off Windows.
+' Test hook: with DBTUI_RELAUNCH_DRYRUN=1 it prints the decision and the
+' command line (one quoted argument per line) and exits instead; then
+' DBTUI_RELAUNCH_GOOS stands in for the OS and DBTUI_RELAUNCH_WT for the
+' path of wt.exe (set but empty: not found).
 SUB _dbtuiRelaunchInTerminal()
-    IF runtime.GOOS <> "windows" THEN RETURN
-    IF os.Getenv("WT_SESSION") <> "" THEN RETURN
-    IF os.Getenv("DBTUI_IN_TERMINAL") <> "" THEN RETURN
-    DIM _wt AS STRING
+    DIM _dry AS BOOLEAN = (os.Getenv("DBTUI_RELAUNCH_DRYRUN") = "1")
+    DIM _goos AS STRING = runtime.GOOS
+    IF _dry AND os.Getenv("DBTUI_RELAUNCH_GOOS") <> "" THEN _goos = os.Getenv("DBTUI_RELAUNCH_GOOS")
+    DIM _ws AS STRING = os.Getenv("WT_SESSION")
+    DIM _guard AS STRING = os.Getenv("DBTUI_IN_TERMINAL")
+    DIM _wt AS STRING = "?"
+    DIM _self AS STRING = "?"
     DIM _e AS ERROR
-    _wt, _e = exec.LookPath("wt.exe")
-    IF _e <> NIL THEN RETURN
-    DIM _self AS STRING
-    _self, _e = os.Executable()
-    IF _e <> NIL THEN RETURN
-    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt, "--size", "45,11", "--title", "Menubar + Panel smoke fixture", _self)
+    ' Look wt.exe and ourselves up only if the answer can still be yes.
+    IF _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        _wt, _e = exec.LookPath("wt.exe")
+        IF _e <> NIL THEN _wt = ""
+        _self, _e = os.Executable()
+        IF _e <> NIL THEN _self = ""
+        IF _dry THEN
+            DIM _ov AS STRING
+            DIM _has AS BOOLEAN
+            _ov, _has = os.LookupEnv("DBTUI_RELAUNCH_WT")
+            IF _has THEN _wt = _ov
+        END IF
+    END IF
+    IF NOT _dbtuiRelaunchWanted(_goos, _ws, _guard, _wt, _self) THEN
+        IF _dry THEN
+            PRINT "relaunch: no"
+            os.Exit(0)
+        END IF
+        RETURN
+    END IF
+    DIM _cwd AS STRING
+    _cwd, _e = os.Getwd()
+    IF _e <> NIL THEN _cwd = "."
+    DIM _full AS []STRING = _dbtuiRelaunchArgv(_wt, "45,11", "Menubar + Panel smoke fixture", _cwd, _self, os.Args)
+    IF _dry THEN
+        PRINT "relaunch: yes"
+        DIM _ai AS INTEGER
+        FOR _ai = 0 TO LEN(_full) - 1
+            PRINT fmt.Sprintf("%q", _full[_ai])
+        NEXT _ai
+        os.Exit(0)
+    END IF
+    DIM _c AS POINTER TO exec.Cmd = exec.Command(_wt)
+    _c.Args = _full
     _c.Env = APPEND(os.Environ(), "DBTUI_IN_TERMINAL=1")
     _e = _c.Start()
     IF _e <> NIL THEN RETURN
@@ -284,6 +365,10 @@ SUB Main()
     DIM m AS Model
     m.Hover = 0 - 1
     m.HoverTab = 0 - 1
+    _currentModel = @m
+    IF NOT _dbtuiCanFocus(@m, m.Focus) THEN
+        m.Focus = _dbtuiNextFocus(@m, m.Focus, 1)
+    END IF
     Form_Load()
     DIM prog AS POINTER TO tea.Program = tea.NewProgram(m)
     _currentProgram = prog
@@ -627,6 +712,88 @@ END SUB
 ' Generated dispatcher — routes a value change to its _Change handler.
 SUB dispatchChange(id AS STRING)
     _ = id
+END SUB
+
+' _dbtuiCanFocus — can widget i take focus and input: a real control
+' that is neither hidden nor disabled (itself or the Panel it is in)?
+FUNCTION _dbtuiCanFocus(m AS POINTER TO Model, i AS INTEGER) AS BOOLEAN
+    IF i < 0 OR i >= 3 THEN RETURN FALSE
+    _ = m
+    RETURN TRUE
+END FUNCTION
+
+' _dbtuiNextFocus — the next focusable widget after `start`, walking
+' forward (delta 1) or back (delta -1); `start` itself when there is none.
+FUNCTION _dbtuiNextFocus(m AS POINTER TO Model, start AS INTEGER, delta AS INTEGER) AS INTEGER
+    DIM i AS INTEGER = start
+    DIM c AS INTEGER
+    FOR c = 1 TO 3
+        i = i + delta
+        IF i >= 3 THEN i = 0
+        IF i < 0 THEN i = 3 - 1
+        IF _dbtuiCanFocus(m, i) THEN RETURN i
+    NEXT c
+    RETURN start
+END FUNCTION
+
+' _dbtuiSetFocus — the one place focus changes (Tab, a click, <Name>_SetFocus,
+' a focused widget being hidden): fires LostFocus on the old widget, then
+' GotFocus on the new one.
+SUB _dbtuiSetFocus(m AS POINTER TO Model, idx AS INTEGER)
+    IF idx = m.Focus THEN RETURN
+    IF NOT _dbtuiCanFocus(m, idx) THEN RETURN
+    DIM old AS INTEGER = m.Focus
+    m.Focus = idx
+    _ = old
+END SUB
+
+' _pnClip — crop a Panel child's layer to the Panel interior (w x h cells,
+' origin 0,0): rows scrolled above / below it are dropped, columns past
+' either edge are cut (ANSI-aware). An empty layer when nothing is left.
+FUNCTION _pnClip(l AS POINTER TO lipgloss.Layer, w AS INTEGER, h AS INTEGER) AS POINTER TO lipgloss.Layer
+    DIM x AS INTEGER = l.GetX()
+    DIM y AS INTEGER = l.GetY()
+    DIM src AS []STRING = strings.Split(l.GetContent(), "\n")
+    DIM out AS []STRING
+    DIM r AS INTEGER
+    FOR r = 0 TO LEN(src) - 1
+        IF y + r >= 0 AND y + r < h THEN
+            DIM c0 AS INTEGER = 0
+            IF x < 0 THEN c0 = 0 - x
+            DIM c1 AS INTEGER = lipgloss.Width(src[r])
+            IF x + c1 > w THEN c1 = w - x
+            IF c1 > c0 THEN
+                out = APPEND(out, ansi.Cut(src[r], c0, c1))
+            ELSE
+                out = APPEND(out, "")
+            END IF
+        END IF
+    NEXT r
+    IF LEN(out) = 0 THEN RETURN lipgloss.NewLayer("")
+    IF x < 0 THEN x = 0
+    IF y < 0 THEN y = 0
+    RETURN lipgloss.NewLayer(strings.Join(out, "\n")).X(x).Y(y).Z(l.GetZ())
+END FUNCTION
+
+' _pnReveal — the scroll offset that brings rows top .. top+h-1 of a Panel's
+' content into its vis visible rows (the top wins when it cannot all fit),
+' moving no further than needed and staying within 0 .. maxS.
+FUNCTION _pnReveal(scroll AS INTEGER, top AS INTEGER, h AS INTEGER, vis AS INTEGER, maxS AS INTEGER) AS INTEGER
+    IF top + h > scroll + vis THEN scroll = top + h - vis
+    IF top < scroll THEN scroll = top
+    IF scroll > maxS THEN scroll = maxS
+    IF scroll < 0 THEN scroll = 0
+    RETURN scroll
+END FUNCTION
+
+' _dbtuiReveal — scroll the Panel(s) around widget idx so that it is in view
+' (keyboard focus moved to it: Tab, Shift+Tab, <Name>_SetFocus).
+SUB _dbtuiReveal(m AS POINTER TO Model, idx AS INTEGER)
+    IF idx = 2 THEN
+        m.panel1_Scroll = _pnReveal(m.panel1_Scroll, 0, 1, 8 - 2, 0)
+    END IF
+    _ = m
+    _ = idx
 END SUB
 
 ' ===== DBTUI:USER ===== DO NOT EDIT OR DELETE THIS LINE =====

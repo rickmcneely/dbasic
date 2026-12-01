@@ -8,62 +8,108 @@
 ' to splice that stub into the user's code section so a widget's handlers
 ' stay ADJACENT (insertHandlerStub).
 '
-' Scope note: the popup lists the FULL VB-style event set per control
-' today. Only a few events actually FIRE at runtime so far (Button Click;
-' the input widgets' Change; Dialog Close; Menubar Select). Picking any
-' other event simply creates its empty stub — the runtime wiring for the
-' rest lands in later passes. eventSig therefore returns "()" for the
-' not-yet-wired events; their concrete signatures get defined (and any
-' existing stub repaired via ensureSubSig) when each is wired.
+' Every event listed here FIRES in the generated program. The handlers
+' generateUserStubs seeds (Button Click, the selection kinds' Change, ListBox
+' DblClick, TextInput Enter, Dialog Close, Canvas Render / Click) are always
+' dispatched; every other event is dispatched only when the user section
+' defines its handler SUB (see live.dbas), so picking one from the popup
+' both creates the stub and switches its wiring on.
+'
+' KeyUp is the one event that depends on the terminal. A terminal reports
+' key PRESSES; releases arrive only under the kitty keyboard protocol, which
+' the generated program requests as soon as it defines a KeyUp handler (see
+' hasKeyUp in form.dbas). On a terminal without the protocol the handler
+' never runs; the generated KeyUpSupported() tells a program which it is on.
 ' =========================================================================
 
-' widgetEvents — the event names a control kind exposes, PRIMARY (the
-' one DBtui wires today) first so it's the default-highlighted popup
-' item and matches what generateUserStubs already seeds. Lists are
-' curated VB6-style sets, not exhaustive.
+' widgetEvents — the event names a control kind exposes, PRIMARY first so
+' it's the default-highlighted popup item and matches what
+' generateUserStubs seeds. Curated VB6-style sets:
+'   Click      left mouse press on the widget (Button: also Enter / Space)
+'   DblClick   second click on the same widget within 500 ms
+'   Change     the value changed (selection kinds; text typed into a
+'              TextInput / TextArea; a Label's caption set by _SetText)
+'   GotFocus / LostFocus   keyboard focus arrived / left (Tab, click,
+'              <Name>_SetFocus; a Dialog: shown / dismissed)
+'   KeyDown    any key while focused, before the built-in handling
+'   KeyPress   a key that types text, with that text
+'   KeyUp      a key released while focused (kitty keyboard protocol only)
+'   MouseDown / MouseUp / MouseMove   raw mouse, in widget-local cells
 FUNCTION widgetEvents(kind AS STRING) AS []STRING
-    IF kind = "Button" THEN RETURN strings.Split("Click,GotFocus,LostFocus,KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp", ",")
-    IF kind = "Checkbox" OR kind = "RadioButton" OR kind = "ComboBox" OR kind = "ListBox" OR kind = "ScrollBar" OR kind = "TabStrip" OR kind = "Tree" OR kind = "PropGrid" THEN RETURN strings.Split("Change,Click,GotFocus,LostFocus,KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp", ",")
+    DIM common AS STRING = "GotFocus,LostFocus,KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp"
+    IF kind = "Button" THEN RETURN strings.Split("Click,DblClick," + common, ",")
+    IF kind = "Checkbox" OR kind = "RadioButton" OR kind = "ComboBox" OR kind = "ScrollBar" OR kind = "TabStrip" OR kind = "Tree" OR kind = "PropGrid" THEN RETURN strings.Split("Change,Click," + common, ",")
+    ' ListBox: DblClick is its own always-wired event (Enter or a double-
+    ' click on a row).
+    IF kind = "ListBox" THEN RETURN strings.Split("Change,DblClick,Click," + common, ",")
     IF kind = "Dialog" THEN RETURN strings.Split("Close,GotFocus,LostFocus", ",")
     ' Menubar has no widget-level event: each item fires its own
     ' <ItemName>_Click() (auto-generated, edited in the Menu Editor). The
     ' popup shows a single entry that opens the editor — see pickWidgetEvent.
     IF kind = "Menubar" THEN RETURN strings.Split("Edit menus (Menu Editor)", ",")
+    ' Label: Change fires when <Name>_SetText alters the caption.
     IF kind = "Label" THEN RETURN strings.Split("Click,DblClick,Change,MouseDown,MouseMove,MouseUp", ",")
-    IF kind = "TextInput" THEN RETURN strings.Split("Change,Click,DblClick,GotFocus,LostFocus,KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp", ",")
-    ' TextArea / ProgressBar / Panel / ScrollPanel / StatusBar and any
-    ' other passive kinds: still offer the common mouse/click set.
-    RETURN strings.Split("Click,MouseDown,MouseMove,MouseUp", ",")
+    ' TextInput: Enter (the seeded primary) fires on the Enter key.
+    IF kind = "TextInput" THEN RETURN strings.Split("Enter,Change,Click,DblClick," + common, ",")
+    IF kind = "TextArea" THEN RETURN strings.Split("Change,Click,DblClick," + common, ",")
+    ' Canvas: Render is a FUNCTION (its contents), Click gets local x, y.
+    IF kind = "Canvas" THEN RETURN strings.Split("Render,Click,DblClick," + common, ",")
+    ' Focusable containers scroll with the keyboard, so they get the key and
+    ' focus events too.
+    IF kind = "Panel" OR kind = "ScrollPanel" THEN RETURN strings.Split("Click,DblClick," + common, ",")
+    ' ProgressBar / StatusBar and any other passive kind: the mouse set.
+    RETURN strings.Split("Click,DblClick,MouseDown,MouseMove,MouseUp", ",")
 END FUNCTION
 
-' eventSig — the parameter list for a given widget+event handler. Wired
-' events keep the real signatures DBtui's dispatch already calls with;
-' everything else is "()" until its runtime is wired.
+' eventSig — the parameter list for a given widget+event handler: exactly
+' what the generated dispatch calls it with.
 FUNCTION eventSig(w AS DesignWidget, ev AS STRING) AS STRING
     IF w.Kind = "Dialog" AND ev = "Close" THEN
         DIM dk AS STRING = w.DialogKind
         IF dk = "" THEN dk = "confirm"
+        IF dk = "file" THEN RETURN "(button AS STRING, path AS STRING)"
         IF dk = "input" THEN RETURN "(button AS STRING, text AS STRING)"
         RETURN "(button AS STRING)"
     END IF
+    ' KeyDown / KeyUp: the key name ("a", "enter", "ctrl+s"); KeyPress: the
+    ' typed text.
+    IF ev = "KeyDown" OR ev = "KeyPress" OR ev = "KeyUp" THEN RETURN "(key AS STRING)"
+    ' button = "left" / "right" / "middle" ("" = none held, MouseMove only);
+    ' x, y = 0-based cells from the widget's top-left corner.
+    IF ev = "MouseDown" OR ev = "MouseUp" OR ev = "MouseMove" THEN RETURN "(button AS STRING, x AS INTEGER, y AS INTEGER)"
+    IF w.Kind = "Canvas" AND ev = "Click" THEN RETURN "(x AS INTEGER, y AS INTEGER)"
+    IF w.Kind = "Canvas" AND ev = "Render" THEN RETURN "(w AS INTEGER, h AS INTEGER)"
     RETURN "()"
 END FUNCTION
 
 ' buildEventStub — a complete handler stub (comment + SUB + body +
-' END SUB) for w's `ev` event. Adds `_ = param` lines for any signature
-' parameters so the empty stub is build-safe (Go flags unused params...
-' actually it doesn't, but unused locals it does; the discards keep the
-' stub clean either way and mirror the seeded-stub style).
+' END SUB) for w's `ev` event. Adds `_ = param` lines for the signature's
+' parameters so the empty stub mirrors the seeded-stub style.
 FUNCTION buildEventStub(w AS DesignWidget, ev AS STRING) AS STRING
     DIM nm AS STRING = w.Name + "_" + ev
     DIM sig AS STRING = eventSig(w, ev)
     DIM s AS STRING = ""
+    ' A Canvas Render is the one handler that is a FUNCTION.
+    IF w.Kind = "Canvas" AND ev = "Render" THEN
+        s = s + "' Render for canvas " + w.Name + " — return its contents (w cols x h rows).\n"
+        s = s + "FUNCTION " + nm + sig + " AS STRING\n"
+        s = s + "    _ = w\n"
+        s = s + "    _ = h\n"
+        s = s + "    RETURN " + Chr(34) + Chr(34) + "\n"
+        s = s + "END FUNCTION\n"
+        RETURN s
+    END IF
     s = s + "' " + ev + " handler for " + w.Name + " — edit freely.\n"
     s = s + "SUB " + nm + sig + "\n"
     s = s + "    ' TODO: your code here.\n"
     IF strings.Contains(sig, "button") THEN s = s + "    _ = button\n"
     IF strings.Contains(sig, "text") THEN s = s + "    _ = text\n"
+    IF strings.Contains(sig, "path AS") THEN s = s + "    _ = path\n"
     IF strings.Contains(sig, "item") THEN s = s + "    _ = item\n"
+    IF strings.Contains(sig, "key AS") THEN s = s + "    _ = key\n"
+    ' (Matched with their type: "key AS" also ends in "y AS".)
+    IF strings.Contains(sig, "x AS INTEGER") THEN s = s + "    _ = x\n"
+    IF strings.Contains(sig, "y AS INTEGER") THEN s = s + "    _ = y\n"
     s = s + "END SUB\n"
     RETURN s
 END FUNCTION

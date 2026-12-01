@@ -37,3 +37,21 @@ jobs:
             case "$f" in examples/slice_test.dbas) continue;; esac
             ./dbasic build "$f" -o /tmp/example_out
           done
+
+  # DBtui, the form designer written in DBasic: it must build with this
+  # compiler, and regenerating every example project must reproduce the
+  # committed program byte for byte.
+  dbtui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the compiler
+        run: |
+          go build -o "$RUNNER_TEMP/dbasic" ./cmd/dbasic
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Build DBtui and check its generated code
+        working-directory: examples/DBtui
+        run: bash test/codegen_golden.sh

@@ -1,23 +1,17 @@
 ' =========================================================================
 ' widgets/panel.dbas — Panel (scrollable child-widget container).
 '
-' Code extracted verbatim from internal/form.dbas during the per-widget
-' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]).
+' A bordered container. Its children (the widgets whose Parent names it) are
+' real, focusable, clickable controls at run time; the Panel clips them to its
+' interior and scrolls them by <Name>_Scroll. The scroll range is the rows of
+' content (down to the lowest child) less the rows visible (panelScrollMax).
+' Children are anchored against the Panel, so they follow / stretch with a
+' Panel that stretches. Where a child sits, what it hits and how focus reveals
+' it are in live.dbas (liveBox / liveClip / _dbtuiReveal).
 '
-' A bordered container with a right-edge scrollbar. Holds child widgets
-' (those whose Parent names this Panel); runtime clips + scrolls them via
-' <Name>_Scroll. Scroll range comes from the lowest child extent vs the
-' visible height (the shared panelContentBottom helper, which stays in
-' form.dbas). The View child-walk paints each child's design render shifted
-' by the scroll offset and clipped to the content band, using the shared
-' overlayCells / cellByteIdx helpers (emitted into the generated program by
-' form.dbas when any Panel is present) plus widgetVisibleLines.
-'
-' Owns: A default, C visibleLines, E Model (_Scroll), G mouse, F keyboard,
-' H View (frame + scrollbar + child-walk). The mouse/key/View emitters take
-' the full widget list (`widgets`/`n`) because panelContentBottom and the
-' child-walk scan siblings at codegen time. Stays inline: the trivial
-' single-line B preview, and the `IF w.Kind <> "Panel"` parent-guard.
+' Owns: A default, C visibleLines (design render), E Model (_Scroll),
+' panelScrollMax, G mouse, F keyboard, and the layer (border + each child's
+' own layer, cropped).
 ' =========================================================================
 
 ' A — defaults: a 30x10 empty container.
@@ -55,29 +49,106 @@ FUNCTION panelEmitModel(w AS DesignWidget) AS STRING
     RETURN "    DIM " + w.Name + "_Scroll AS INTEGER\n"
 END FUNCTION
 
-' G — mouse: click the ▲ row (rel Y = 1) scrolls up; the ▼ row (rel Y = H-2)
-' scrolls down. maxScroll from the lowest child extent vs visible height.
-FUNCTION panelEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcYs AS STRING, widgets AS []DesignWidget, qt AS STRING) AS STRING
-    DIM pncVis AS INTEGER = mcw.H - 2
-    IF pncVis < 1 THEN pncVis = 1
-    DIM pncMax AS INTEGER = panelContentBottom(widgets, mcw.Name) - (mcw.Y + 1) - pncVis
-    IF pncMax < 0 THEN pncMax = 0
+' panelScrollMax — the furthest a Panel scrolls, as a source expression: the
+' rows of content (down to its lowest child) minus the rows visible. A
+' constant for a Panel of fixed height. When the Panel stretches vertically
+' (`hs`, its run-time height expression, is not the constant H) the visible
+' rows are only known at run time — and so is the content, when a child
+' follows the bottom edge — so the generated program computes it (_pnMax).
+FUNCTION panelScrollMax(f AS DesignForm, pw AS DesignWidget, hs AS STRING) AS STRING
+    IF pw.Kind = "TabStrip" THEN RETURN tabStripScrollMax(f, pw, hs)
+    DIM vis AS INTEGER = pw.H - 2
+    IF vis < 1 THEN vis = 1
+    DIM content AS INTEGER = panelContentBottom(f.Widgets, pw.Name) - (pw.Y + 1)
+    ' Widgets created at run time may be put in the Panel (dynamic.dbas): its
+    ' content is then only known while the program runs.
+    IF dynUsed() THEN
+        DIM dynGrow AS STRING = "(" + hs + " - " + strconv.Itoa(pw.H) + ")"
+        DIM dynBase AS STRING = litInt(content)
+        IF panelChildFollows(f, pw.Name) THEN dynBase = "(" + litInt(content) + " + " + dynGrow + ")"
+        RETURN "_pnMax(_dynRows(" + Chr(34) + pw.Name + Chr(34) + ", 0 - 1, " + dynBase + ", " + strconv.Itoa(pw.Y + 1) + ", " + dynGrow + "), " + hs + " - 2)"
+    END IF
+    IF hs = strconv.Itoa(pw.H) THEN
+        IF content - vis < 0 THEN RETURN "0"
+        RETURN strconv.Itoa(content - vis)
+    END IF
+    DIM contentExpr AS STRING = litInt(content)
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Parent = pw.Name THEN
+            DIM t AS BOOLEAN
+            DIM b AS BOOLEAN
+            DIM l AS BOOLEAN
+            DIM r AS BOOLEAN
+            t, b, l, r = anchorEdges(f.Widgets[i].Anchors)
+            _ = t
+            _ = l
+            _ = r
+            IF b THEN contentExpr = "(" + litInt(content) + " + (" + hs + " - " + strconv.Itoa(pw.H) + "))"
+        END IF
+    NEXT i
+    RETURN "_pnMax(" + contentExpr + ", " + hs + " - 2)"
+END FUNCTION
+
+' panelChildFollows — does a designed child of the Panel follow its bottom
+' edge (so that the content grows with the Panel)?
+FUNCTION panelChildFollows(f AS DesignForm, name AS STRING) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Parent = name THEN
+            DIM t AS BOOLEAN
+            DIM b AS BOOLEAN
+            DIM l AS BOOLEAN
+            DIM r AS BOOLEAN
+            t, b, l, r = anchorEdges(f.Widgets[i].Anchors)
+            _ = t
+            _ = l
+            _ = r
+            IF b THEN RETURN TRUE
+        END IF
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' G — mouse: a click on the top interior row (rel Y = 1) scrolls up; on the
+' bottom one (rel Y = H-2) scrolls down.
+FUNCTION panelEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcYs AS STRING, mcHs AS STRING, f AS DesignForm, qt AS STRING) AS STRING
+    DIM pncMax AS STRING = panelScrollMax(f, mcw, mcHs)
     DIM s AS STRING = ""
     s = s + "            DIM pnRel" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + "\n"
     s = s + "            IF pnRel" + mcIStr + " = 1 AND m." + mcw.Name + "_Scroll > 0 THEN m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll - 1\n"
-    s = s + "            IF pnRel" + mcIStr + " = " + strconv.Itoa(mcw.H - 2) + " AND m." + mcw.Name + "_Scroll < " + strconv.Itoa(pncMax) + " THEN m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll + 1\n"
+    ' The bottom row sits at H-2; for a vertically stretched panel H is the
+    ' runtime height expression (mcHs), so the row follows the bottom border.
+    DIM pnDownRow AS STRING = strconv.Itoa(mcw.H - 2)
+    IF mcHs <> strconv.Itoa(mcw.H) THEN pnDownRow = mcHs + " - 2"
+    s = s + "            IF pnRel" + mcIStr + " = " + pnDownRow + " AND m." + mcw.Name + "_Scroll < " + pncMax + " THEN m." + mcw.Name + "_Scroll = m." + mcw.Name + "_Scroll + 1\n"
     RETURN s
 END FUNCTION
 
 ' F — keyboard: Up/Down by a line; PgUp/PgDn by a page; Home/End to ends.
-' Clamped to maxScroll (lowest child extent vs visible height).
-FUNCTION panelEmitKey(ww AS DesignWidget, widgets AS []DesignWidget, qt AS STRING) AS STRING
-    DIM pnVisK AS INTEGER = ww.H - 2
+' Clamped to the scroll range (panelScrollMax).
+FUNCTION panelEmitKey(f AS DesignForm, i AS INTEGER, qt AS STRING) AS STRING
+    DIM ww AS DesignWidget = f.Widgets[i]
+    DIM xs AS STRING
+    DIM ys AS STRING
+    DIM ws AS STRING
+    DIM hs AS STRING
+    xs, ys, ws, hs = liveBox(f, i, FALSE)
+    _ = xs
+    _ = ys
+    _ = ws
+    DIM pnMaxKStr AS STRING = panelScrollMax(f, ww, hs)
+    DIM pnIl AS INTEGER
+    DIM pnIt AS INTEGER
+    DIM pnIr AS INTEGER
+    DIM pnIb AS INTEGER
+    pnIl, pnIt, pnIr, pnIb = liveInsets(ww)
+    _ = pnIl
+    _ = pnIr
+    DIM pnVisK AS INTEGER = ww.H - pnIt - pnIb
     IF pnVisK < 1 THEN pnVisK = 1
-    DIM pnMaxK AS INTEGER = panelContentBottom(widgets, ww.Name) - (ww.Y + 1) - pnVisK
-    IF pnMaxK < 0 THEN pnMaxK = 0
-    DIM pnMaxKStr AS STRING = strconv.Itoa(pnMaxK)
     DIM pnVisKStr AS STRING = strconv.Itoa(pnVisK)
+    IF hs <> strconv.Itoa(ww.H) THEN pnVisKStr = "(" + hs + " - " + strconv.Itoa(pnIt + pnIb) + ")"
     DIM s AS STRING = ""
     s = s + "            IF key = " + qt + "up" + qt + " AND m." + ww.Name + "_Scroll > 0 THEN m." + ww.Name + "_Scroll = m." + ww.Name + "_Scroll - 1\n"
     s = s + "            IF key = " + qt + "down" + qt + " AND m." + ww.Name + "_Scroll < " + pnMaxKStr + " THEN m." + ww.Name + "_Scroll = m." + ww.Name + "_Scroll + 1\n"
@@ -95,8 +166,10 @@ FUNCTION panelEmitKey(ww AS DesignWidget, widgets AS []DesignWidget, qt AS STRIN
 END FUNCTION
 
 ' Layer view (Charm path): compose the panel as a bordered lipgloss box whose
-' interior is a sub-canvas with each child placed as a clipped lipgloss layer
-' (offset by the panel's scroll). No buffer painting — pure composition.
+' interior is a sub-canvas with each child widget's own layer placed in it
+' (offset by the panel's scroll, cropped to the interior). No buffer painting
+' — pure composition. The children are live: Update focuses, hit-tests and
+' dispatches them like any top-level widget (geometry in live.dbas).
 FUNCTION panelEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
     DIM innerW AS INTEGER = wv.W - 2
     IF innerW < 1 THEN innerW = 1
@@ -111,28 +184,12 @@ FUNCTION panelEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS S
     DIM s AS STRING = ""
     s = s + "    DIM pnInner" + sfx + " AS STRING = _blankCanvas(" + innerWExpr + ", " + innerHExpr + ")\n"
     s = s + "    DIM pnBaseL" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(pnInner" + sfx + ")\n"
-    DIM childLayers AS STRING = ""
-    DIM zc AS INTEGER = 1
-    DIM pnCi AS INTEGER
-    FOR pnCi = 0 TO n - 1
-        DIM pnChild AS DesignWidget = f.Widgets[pnCi]
-        IF pnChild.Parent = wv.Name THEN
-            DIM tag AS STRING = sfx + "c" + strconv.Itoa(pnCi)
-            DIM pnCrows AS []STRING = widgetVisibleLines(pnChild)
-            DIM cvExpr AS STRING = qt + qt
-            DIM cj AS INTEGER
-            FOR cj = 0 TO LEN(pnCrows) - 1
-                IF cj > 0 THEN cvExpr = cvExpr + " + " + qt + "\\n" + qt
-                cvExpr = cvExpr + " + " + qt + escapeForDBString(pnCrows[cj]) + qt
-            NEXT cj
-            s = s + "    DIM pnCv" + tag + " AS STRING = " + cvExpr + "\n"
-            DIM cx AS INTEGER = pnChild.X - (wv.X + 1)
-            IF cx < 0 THEN cx = 0
-            s = s + "    DIM pnCL" + tag + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(pnCv" + tag + ").X(" + strconv.Itoa(cx) + ").Y(" + strconv.Itoa(pnChild.Y - (wv.Y + 1)) + " - m." + wv.Name + "_Scroll).Z(" + strconv.Itoa(zc) + ")\n"
-            childLayers = childLayers + ", pnCL" + tag
-            zc = zc + 1
-        END IF
-    NEXT pnCi
+    ' The children's own layers, in interior coordinates, scrolled and
+    ' cropped (liveEmitChildLayers — shared with a TabStrip's pages).
+    DIM childCode AS STRING
+    DIM childLayers AS STRING
+    childCode, childLayers = liveEmitChildLayers(f, panelByName(f, wv.Name), n, innerWExpr, innerHExpr, qt)
+    s = s + childCode
     s = s + "    DIM pnComp" + sfx + " AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(pnBaseL" + sfx + childLayers + ")\n"
     s = s + "    DIM pnIn2" + sfx + " AS STRING = pnComp" + sfx + ".Render()\n"
     ' Pin the box to W x H (runtime when stretched). Without it lipgloss sizes
@@ -143,79 +200,5 @@ FUNCTION panelEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS S
     s = s + "    DIM pnBox" + sfx + " AS STRING = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Width(" + pnWExpr + ").Height(" + pnHExpr + ").Render(pnIn2" + sfx + ")\n"
     s = s + "    DIM vw" + sfx + " AS STRING = compFocusView(pnBox" + sfx + ", FALSE, m.Hover = " + sfx + " AND m.Focus <> " + sfx + ")\n"
     s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
-    RETURN s
-END FUNCTION
-
-' H — View paint: container frame + right-edge scrollbar, then each child's
-' (clipped) design render shifted up by _Scroll and clipped to the content
-' band. Takes the widget list `f` + count `n` to walk the children.
-FUNCTION panelEmitView(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
-    DIM pnInnerStr AS STRING = strconv.Itoa(wv.W - 2)
-    DIM pnVisN AS INTEGER = wv.H - 2
-    IF pnVisN < 1 THEN pnVisN = 1
-    DIM pnVisStr AS STRING = strconv.Itoa(pnVisN)
-    DIM pnContentW AS INTEGER = wv.W - 3
-    IF pnContentW < 1 THEN pnContentW = 1
-    DIM pnTrack AS INTEGER = pnVisN - 2
-    DIM pnCB AS INTEGER = panelContentBottom(f.Widgets, wv.Name)
-    DIM pnMaxV AS INTEGER = pnCB - (wv.Y + 1) - pnVisN
-    IF pnMaxV < 0 THEN pnMaxV = 0
-    DIM pnMaxStr AS STRING = strconv.Itoa(pnMaxV)
-    ' Divisor clamped to >=1: the division below is dead when pnMaxV = 0
-    ' (the guard requires pnMaxStr > 0), but Go rejects a literal "/ 0" as
-    ' a constant division-by-zero even on an unreachable branch — so the
-    ' emitted divisor must never be 0.
-    DIM pnDivStr AS STRING = strconv.Itoa(pnMaxV)
-    IF pnMaxV < 1 THEN pnDivStr = "1"
-    DIM pnTrackStr AS STRING = strconv.Itoa(pnTrack)
-    DIM pnContentTop AS INTEGER = wv.Y + 1
-    DIM pnContentBot AS INTEGER = wv.Y + wv.H - 2
-    DIM s AS STRING = ""
-    ' Top border.
-    s = s + "    DIM pnTop" + sfx + " AS STRING = " + qt + "┌" + qt + " + strings.Repeat(" + qt + "─" + qt + ", " + pnInnerStr + ") + " + qt + "┐" + qt + "\n"
-    s = s + "    IF " + ys + " >= 0 AND " + ys + " < LEN(rows) THEN rows[" + ys + "] = overlayRow(rows[" + ys + "], " + xs + ", pnTop" + sfx + ")\n"
-    ' Thumb position from scroll offset.
-    s = s + "    DIM pnThumb" + sfx + " AS INTEGER = 0 - 1\n"
-    s = s + "    IF " + pnMaxStr + " > 0 AND " + pnTrackStr + " > 0 THEN\n"
-    s = s + "        pnThumb" + sfx + " = (m." + wv.Name + "_Scroll * (" + pnTrackStr + " - 1)) / " + pnDivStr + "\n"
-    s = s + "        IF pnThumb" + sfx + " < 0 THEN pnThumb" + sfx + " = 0\n"
-    s = s + "        IF pnThumb" + sfx + " > " + pnTrackStr + " - 1 THEN pnThumb" + sfx + " = " + pnTrackStr + " - 1\n"
-    s = s + "    END IF\n"
-    ' Side borders + scrollbar (empty interior).
-    s = s + "    DIM pnRw" + sfx + " AS INTEGER\n"
-    s = s + "    FOR pnRw" + sfx + " = 0 TO " + pnVisStr + " - 1\n"
-    s = s + "        DIM pnSb" + sfx + " AS STRING = " + qt + "░" + qt + "\n"
-    s = s + "        IF pnRw" + sfx + " = 0 THEN pnSb" + sfx + " = " + qt + "▲" + qt + "\n"
-    s = s + "        IF pnRw" + sfx + " = " + pnVisStr + " - 1 THEN pnSb" + sfx + " = " + qt + "▼" + qt + "\n"
-    s = s + "        IF pnRw" + sfx + " >= 1 AND pnRw" + sfx + " <= " + pnVisStr + " - 2 AND (pnRw" + sfx + " - 1) = pnThumb" + sfx + " THEN pnSb" + sfx + " = " + qt + "█" + qt + "\n"
-    s = s + "        DIM pnLn" + sfx + " AS STRING = " + qt + "│" + qt + " + strings.Repeat(" + qt + " " + qt + ", " + strconv.Itoa(pnContentW) + ") + pnSb" + sfx + " + " + qt + "│" + qt + "\n"
-    s = s + "        DIM pnLy" + sfx + " AS INTEGER = " + ys + " + 1 + pnRw" + sfx + "\n"
-    s = s + "        IF pnLy" + sfx + " >= 0 AND pnLy" + sfx + " < LEN(rows) THEN rows[pnLy" + sfx + "] = overlayRow(rows[pnLy" + sfx + "], " + xs + ", pnLn" + sfx + ")\n"
-    s = s + "    NEXT pnRw" + sfx + "\n"
-    ' Bottom border.
-    s = s + "    DIM pnBot" + sfx + " AS STRING = " + qt + "└" + qt + " + strings.Repeat(" + qt + "─" + qt + ", " + pnInnerStr + ") + " + qt + "┘" + qt + "\n"
-    s = s + "    DIM pnBy" + sfx + " AS INTEGER = " + ys + " + " + strconv.Itoa(wv.H - 1) + "\n"
-    s = s + "    IF pnBy" + sfx + " >= 0 AND pnBy" + sfx + " < LEN(rows) THEN rows[pnBy" + sfx + "] = overlayRow(rows[pnBy" + sfx + "], " + xs + ", pnBot" + sfx + ")\n"
-    ' Children — overlay their (clipped) design rows, shifted by the scroll
-    ' offset, clipped to the content row band.
-    DIM pnCi AS INTEGER
-    FOR pnCi = 0 TO n - 1
-        DIM pnChild AS DesignWidget = f.Widgets[pnCi]
-        IF pnChild.Parent = wv.Name THEN
-            DIM pnAvail AS INTEGER = (wv.X + wv.W - 2) - pnChild.X
-            IF pnAvail > 0 THEN
-                DIM pnCrows AS []STRING = widgetVisibleLines(pnChild)
-                DIM pnCj AS INTEGER
-                FOR pnCj = 0 TO LEN(pnCrows) - 1
-                    DIM pnCrow AS STRING = pnCrows[pnCj]
-                    IF lipgloss.Width(pnCrow) > pnAvail THEN pnCrow = Mid(pnCrow, 1, pnAvail)
-                    DIM pnAbsY AS INTEGER = pnChild.Y + pnCj
-                    DIM pnTag AS STRING = sfx + "c" + strconv.Itoa(pnCi) + "r" + strconv.Itoa(pnCj)
-                    s = s + "    DIM pcY" + pnTag + " AS INTEGER = " + strconv.Itoa(pnAbsY) + " - m." + wv.Name + "_Scroll\n"
-                    s = s + "    IF pcY" + pnTag + " >= " + strconv.Itoa(pnContentTop) + " AND pcY" + pnTag + " <= " + strconv.Itoa(pnContentBot) + " AND pcY" + pnTag + " >= 0 AND pcY" + pnTag + " < LEN(rows) THEN rows[pcY" + pnTag + "] = overlayCells(rows[pcY" + pnTag + "], " + strconv.Itoa(pnChild.X) + ", " + qt + escapeForDBString(pnCrow) + qt + ")\n"
-                NEXT pnCj
-            END IF
-        END IF
-    NEXT pnCi
     RETURN s
 END FUNCTION

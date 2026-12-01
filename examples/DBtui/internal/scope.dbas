@@ -1,0 +1,472 @@
+' -------------------------------------------------------------------------
+' Scope — which names a SUB / FUNCTION declares, for the outline and for
+' Rename Symbol (F2).
+'
+' DBtui has no parser; it does not need one for this. DBasic keeps one
+' statement per line and closes every routine with END SUB / END FUNCTION,
+' so a line scan that skips strings and comments finds each routine's span
+' and the names it declares: its parameters (and a method's receiver), and
+' every DIM / STATIC / CONST / FOR variable in its body. That gives the two
+' rules Rename needs:
+'   a name a routine declares is renamed inside that routine only;
+'   any other name is renamed in the whole file — except inside a routine
+'   that declares a local of the same name, which is a different variable.
+' Names are compared exactly as written. Members (`obj.name`, `pkg.Name`)
+' and TYPE fields are never touched.
+'
+' Why not dbasic-lsp: its rename was tried and is not scope-true — it takes
+' a routine to end where the next one starts (so a global declared between
+' two routines counts as the first one's local), does not skip a shadowing
+' local, matches without regard to case, and answers nothing while the
+' buffer does not parse. The rule here needs no other program.
+' -------------------------------------------------------------------------
+
+' ScopeIdent — one identifier token of a line (outside strings / comments).
+TYPE ScopeIdent
+    DIM Col    AS INTEGER             ' 0-based byte column
+    DIM Text   AS STRING
+    DIM Member AS BOOLEAN             ' written after a "." — a field or method
+END TYPE
+
+' ScopeBlock — a SUB, FUNCTION or TYPE and the names declared inside it.
+TYPE ScopeBlock
+    DIM Kind     AS STRING            ' "SUB" / "FUNCTION" / "TYPE"
+    DIM Name     AS STRING
+    DIM StartRow AS INTEGER           ' its declaration line
+    DIM EndRow   AS INTEGER           ' its END line (the last line if unclosed)
+    DIM Names    AS []STRING          ' parameters, locals; a TYPE's fields
+    DIM NameRows AS []INTEGER         ' where each is declared
+    DIM NameKind AS []STRING          ' "param" / "local" / "field"
+END TYPE
+
+' scopeIdents — the identifier tokens of `line`. A string literal and
+' everything from a ' or a leading REM on is skipped; a number is not an
+' identifier even when it has letters (0x1F, 1e5).
+FUNCTION scopeIdents(line AS STRING) AS []ScopeIdent
+    DIM out AS []ScopeIdent
+    DIM n AS INTEGER = LEN(line)
+    DIM i AS INTEGER = 0
+    DIM afterDot AS BOOLEAN = FALSE
+    DO WHILE i < n
+        DIM ch AS STRING = Mid(line, i + 1, 1)
+        IF ch = "'" THEN EXIT DO
+        IF ch = Chr(34) THEN
+            i = i + 1
+            DO WHILE i < n AND Mid(line, i + 1, 1) <> Chr(34)
+                IF Mid(line, i + 1, 1) = Chr(92) THEN i = i + 1
+                i = i + 1
+            LOOP
+            i = i + 1
+            afterDot = FALSE
+        ELSEIF isPadDigit(ch) THEN
+            DO WHILE i < n AND (padIsWordCh(Mid(line, i + 1, 1)) OR Mid(line, i + 1, 1) = ".")
+                i = i + 1
+            LOOP
+            afterDot = FALSE
+        ELSEIF isPadLetter(ch) THEN
+            DIM st AS INTEGER = i
+            DO WHILE i < n AND padIsWordCh(Mid(line, i + 1, 1))
+                i = i + 1
+            LOOP
+            DIM id AS ScopeIdent
+            id.Col = st
+            id.Text = Mid(line, st + 1, i - st)
+            id.Member = afterDot
+            IF LEN(out) = 0 AND strings.ToUpper(id.Text) = "REM" THEN EXIT DO
+            out = APPEND(out, id)
+            afterDot = FALSE
+        ELSE
+            IF ch = "." THEN
+                afterDot = TRUE
+            ELSEIF ch <> " " AND ch <> Chr(9) THEN
+                afterDot = FALSE
+            END IF
+            i = i + 1
+        END IF
+    LOOP
+    RETURN out
+END FUNCTION
+
+' scopeAdd — record a declared name once (a DIM may be repeated: a rebind).
+SUB scopeAdd(b AS POINTER TO ScopeBlock, name AS STRING, row AS INTEGER, kind AS STRING)
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(b.Names) - 1
+        IF b.Names[i] = name THEN RETURN
+    NEXT i
+    b.Names = APPEND(b.Names, name)
+    b.NameRows = APPEND(b.NameRows, row)
+    b.NameKind = APPEND(b.NameKind, kind)
+END SUB
+
+' scopeParams — the parameter names in a SUB / FUNCTION line: the first
+' identifier of each comma-separated piece of its parenthesised lists (the
+' receiver list of a method too), a BYREF / BYVAL in front skipped. The
+' scan stops at the list's closing bracket, so a return type is not read.
+SUB scopeParams(b AS POINTER TO ScopeBlock, line AS STRING, ids AS []ScopeIdent, row AS INTEGER)
+    DIM depth AS INTEGER = 0
+    DIM lists AS INTEGER = 0            ' bracketed lists closed so far
+    DIM want AS BOOLEAN = FALSE         ' the next identifier is a name
+    DIM k AS INTEGER = 1                ' ids[0] is SUB / FUNCTION
+    DIM method AS BOOLEAN = FALSE
+    DIM i AS INTEGER = ids[0].Col + LEN(ids[0].Text)
+    ' A "(" before any name: a method, whose first list is the receiver.
+    DO WHILE i < LEN(line) AND (Mid(line, i + 1, 1) = " " OR Mid(line, i + 1, 1) = Chr(9))
+        i = i + 1
+    LOOP
+    IF i < LEN(line) AND Mid(line, i + 1, 1) = "(" THEN method = TRUE
+    DIM maxLists AS INTEGER = 1
+    IF method THEN maxLists = 2
+    DO WHILE i < LEN(line)
+        DIM ch AS STRING = Mid(line, i + 1, 1)
+        IF ch = "'" THEN EXIT DO
+        IF ch = "(" THEN
+            depth = depth + 1
+            IF depth = 1 THEN want = TRUE
+        ELSEIF ch = ")" THEN
+            depth = depth - 1
+            IF depth = 0 THEN
+                lists = lists + 1
+                IF lists >= maxLists THEN EXIT DO
+            END IF
+        ELSEIF ch = "," AND depth = 1 THEN
+            want = TRUE
+        ELSEIF isPadLetter(ch) THEN
+            ' Step the token list along with the characters.
+            DO WHILE k < LEN(ids) AND ids[k].Col < i
+                k = k + 1
+            LOOP
+            IF k < LEN(ids) AND ids[k].Col = i THEN
+                DIM up AS STRING = strings.ToUpper(ids[k].Text)
+                IF want AND depth = 1 AND up <> "BYREF" AND up <> "BYVAL" THEN
+                    scopeAdd(b, ids[k].Text, row, "param")
+                    want = FALSE
+                END IF
+                i = i + LEN(ids[k].Text) - 1
+            END IF
+        END IF
+        i = i + 1
+    LOOP
+END SUB
+
+DIM scopeCacheOn  AS BOOLEAN
+DIM scopeCacheKey AS STRING
+DIM scopeCacheVal AS []ScopeBlock
+
+' scopeScan — every SUB, FUNCTION and TYPE of the buffer with its span and
+' the names it declares.
+FUNCTION scopeScan(lines AS []STRING) AS []ScopeBlock
+    ' The outline asks on every frame; rescan only when the text changed.
+    DIM key AS STRING = strings.Join(lines, "\n")
+    IF scopeCacheOn AND key = scopeCacheKey THEN RETURN scopeCacheVal
+    DIM out AS []ScopeBlock
+    DIM cur AS INTEGER = 0 - 1          ' index into out of the open block
+    DIM row AS INTEGER
+    FOR row = 0 TO LEN(lines) - 1
+        DIM ids AS []ScopeIdent = scopeIdents(lines[row])
+        IF LEN(ids) = 0 THEN CONTINUE FOR
+        DIM first AS STRING = strings.ToUpper(ids[0].Text)
+        DIM second AS STRING = ""
+        IF LEN(ids) > 1 THEN second = strings.ToUpper(ids[1].Text)
+        ' A SUB / FUNCTION at the left margin starts a routine — and ends an
+        ' unclosed one above it, so one missing END cannot swallow the file.
+        DIM opens AS BOOLEAN = (first = "SUB" OR first = "FUNCTION") AND (cur < 0 OR ids[0].Col = 0)
+        IF first = "TYPE" AND cur < 0 AND LEN(ids) = 2 AND NOT ids[1].Member THEN opens = TRUE
+        IF opens THEN
+            IF cur >= 0 THEN out[cur].EndRow = row - 1
+            DIM b AS ScopeBlock
+            b.Kind = first
+            b.Name = extractDeclName(Mid(lines[row], ids[0].Col + LEN(first) + 1, LEN(lines[row])))
+            b.StartRow = row
+            b.EndRow = LEN(lines) - 1
+            IF first <> "TYPE" THEN scopeParams(@b, lines[row], ids, row)
+            out = APPEND(out, b)
+            cur = LEN(out) - 1
+            CONTINUE FOR
+        END IF
+        IF cur < 0 THEN CONTINUE FOR
+        IF first = "END" AND second = out[cur].Kind THEN
+            out[cur].EndRow = row
+            cur = 0 - 1
+            CONTINUE FOR
+        END IF
+        ' Declarations anywhere on the line (IF c THEN DIM x ... counts).
+        DIM k AS INTEGER
+        FOR k = 0 TO LEN(ids) - 2
+            DIM kw AS STRING = strings.ToUpper(ids[k].Text)
+            IF ids[k].Member OR ids[k + 1].Member THEN CONTINUE FOR
+            IF out[cur].Kind = "TYPE" THEN
+                IF k = 0 AND kw = "DIM" THEN scopeAdd(@out[cur], ids[1].Text, row, "field")
+            ELSEIF kw = "DIM" OR kw = "STATIC" OR kw = "CONST" THEN
+                scopeAdd(@out[cur], ids[k + 1].Text, row, "local")
+            ELSEIF kw = "FOR" AND strings.ToUpper(ids[k + 1].Text) <> "EACH" THEN
+                DIM prev AS STRING = ""
+                IF k > 0 THEN prev = strings.ToUpper(ids[k - 1].Text)
+                IF prev <> "EXIT" AND prev <> "CONTINUE" THEN scopeAdd(@out[cur], ids[k + 1].Text, row, "local")
+            END IF
+        NEXT k
+    NEXT row
+    scopeCacheKey = key
+    scopeCacheVal = out
+    scopeCacheOn = TRUE
+    RETURN out
+END FUNCTION
+
+' scopeBlockAt — index of the block whose span holds `row`, or -1.
+FUNCTION scopeBlockAt(blocks AS []ScopeBlock, row AS INTEGER) AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(blocks) - 1
+        IF row >= blocks[i].StartRow AND row <= blocks[i].EndRow THEN RETURN i
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
+' scopeDeclares — does block `b` declare `name`?
+FUNCTION scopeDeclares(b AS ScopeBlock, name AS STRING) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(b.Names) - 1
+        IF b.Names[i] = name THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' scopeEnclosing — "SUB Name" for the block the row is inside, or
+' "(top-level)". Between two routines is top-level.
+FUNCTION scopeEnclosing(lines AS []STRING, row AS INTEGER) AS STRING
+    DIM blocks AS []ScopeBlock = scopeScan(lines)
+    DIM bi AS INTEGER = scopeBlockAt(blocks, row)
+    IF bi < 0 THEN RETURN "(top-level)"
+    RETURN blocks[bi].Kind + " " + blocks[bi].Name
+END FUNCTION
+
+' scopeOutline — the outline list: every top-level SUB, FUNCTION, TYPE, DIM
+' and CONST in file order, and under the block the cursor is in, the names
+' that block declares (its parameters and locals, or a TYPE's fields). Each
+' row knows the line it jumps to.
+FUNCTION scopeOutline(lines AS []STRING, cursorRow AS INTEGER) AS []OutlineEntry
+    DIM out AS []OutlineEntry
+    DIM blocks AS []ScopeBlock = scopeScan(lines)
+    DIM bi AS INTEGER = 0               ' next block not yet listed
+    DIM row AS INTEGER = 0
+    DO WHILE row < LEN(lines)
+        IF bi < LEN(blocks) AND blocks[bi].StartRow = row THEN
+            DIM e AS OutlineEntry
+            e.Kind = blocks[bi].Kind
+            e.Name = blocks[bi].Name
+            e.Row = row
+            IF e.Name <> "" THEN out = APPEND(out, e)
+            IF cursorRow >= blocks[bi].StartRow AND cursorRow <= blocks[bi].EndRow THEN
+                DIM j AS INTEGER
+                FOR j = 0 TO LEN(blocks[bi].Names) - 1
+                    DIM c AS OutlineEntry
+                    c.Kind = blocks[bi].NameKind[j]
+                    c.Name = blocks[bi].Names[j]
+                    c.Row = blocks[bi].NameRows[j]
+                    c.Depth = 1
+                    out = APPEND(out, c)
+                NEXT j
+            END IF
+            row = blocks[bi].EndRow + 1
+            bi = bi + 1
+        ELSE
+            DIM ids AS []ScopeIdent = scopeIdents(lines[row])
+            IF LEN(ids) >= 2 AND NOT ids[1].Member THEN
+                DIM kw AS STRING = strings.ToUpper(ids[0].Text)
+                IF kw = "DIM" OR kw = "CONST" THEN
+                    DIM g AS OutlineEntry
+                    g.Kind = kw
+                    g.Name = ids[1].Text
+                    g.Row = row
+                    out = APPEND(out, g)
+                END IF
+            END IF
+            row = row + 1
+        END IF
+    LOOP
+    RETURN out
+END FUNCTION
+
+' outlineRowText — one outline row: a letter for the kind (S F T, V for a
+' top-level DIM, C for a CONST; p / l / f for a parameter, local or field of
+' the block above), then the name. Nested rows are indented.
+FUNCTION outlineRowText(e AS OutlineEntry) AS STRING
+    DIM mark AS STRING = "?"
+    IF e.Kind = "SUB"      THEN mark = "S"
+    IF e.Kind = "FUNCTION" THEN mark = "F"
+    IF e.Kind = "TYPE"     THEN mark = "T"
+    IF e.Kind = "DIM"      THEN mark = "V"
+    IF e.Kind = "CONST"    THEN mark = "C"
+    IF e.Kind = "param"    THEN mark = "p"
+    IF e.Kind = "local"    THEN mark = "l"
+    IF e.Kind = "field"    THEN mark = "f"
+    RETURN " " + strings.Repeat("   ", e.Depth) + mark + "  " + e.Name
+END FUNCTION
+
+' --- Rename Symbol ---------------------------------------------------------
+
+' ScopeRename — what F2 is about to rename and where.
+TYPE ScopeRename
+    DIM Old   AS STRING
+    DIM Block AS INTEGER              ' the routine it is local to, or -1: whole file
+    DIM What  AS STRING               ' for the prompt: "local 'x' of SUB Foo"
+    DIM Err   AS STRING               ' why nothing can be renamed here ("" = fine)
+END TYPE
+
+' scopeRenameAt — the name under the cursor and the scope it belongs to.
+FUNCTION scopeRenameAt(lines AS []STRING, row AS INTEGER, col AS INTEGER) AS ScopeRename
+    DIM r AS ScopeRename
+    r.Block = 0 - 1
+    IF row < 0 OR row >= LEN(lines) THEN
+        r.Err = "no name under the cursor"
+        RETURN r
+    END IF
+    DIM ids AS []ScopeIdent = scopeIdents(lines[row])
+    DIM hit AS INTEGER = 0 - 1
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(ids) - 1
+        ' The cell just past a name counts: that is where typing leaves it.
+        IF col >= ids[i].Col AND col <= ids[i].Col + LEN(ids[i].Text) THEN
+            hit = i
+            EXIT FOR
+        END IF
+    NEXT i
+    IF hit < 0 THEN
+        r.Err = "no name under the cursor"
+        RETURN r
+    END IF
+    r.Old = ids[hit].Text
+    initPadKeywords()
+    IF padKeywords[strings.ToUpper(r.Old)] THEN
+        r.Err = r.Old + " is a keyword"
+        RETURN r
+    END IF
+    IF ids[hit].Member THEN
+        r.Err = "." + r.Old + " is a member: only variables, routines and types are renamed"
+        RETURN r
+    END IF
+    DIM blocks AS []ScopeBlock = scopeScan(lines)
+    DIM bi AS INTEGER = scopeBlockAt(blocks, row)
+    IF bi >= 0 AND scopeDeclares(blocks[bi], r.Old) THEN
+        IF blocks[bi].Kind = "TYPE" THEN
+            r.Err = r.Old + " is a field of " + blocks[bi].Name + ": fields are not renamed"
+            RETURN r
+        END IF
+        r.Block = bi
+        r.What = "'" + r.Old + "', local to " + blocks[bi].Kind + " " + blocks[bi].Name
+        RETURN r
+    END IF
+    r.What = "'" + r.Old + "' in the whole file"
+    RETURN r
+END FUNCTION
+
+' scopeRenameRows — which rows a rename may touch: the routine's own, or
+' every row outside the blocks that declare the name for themselves.
+FUNCTION scopeRenameRows(lines AS []STRING, blocks AS []ScopeBlock, r AS ScopeRename) AS ([]BOOLEAN, INTEGER)
+    DIM rows AS []BOOLEAN
+    DIM shadowed AS INTEGER = 0
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(lines) - 1
+        rows = APPEND(rows, r.Block < 0)
+    NEXT i
+    DIM b AS INTEGER
+    FOR b = 0 TO LEN(blocks) - 1
+        DIM own AS BOOLEAN = scopeDeclares(blocks[b], r.Old)
+        IF r.Block >= 0 THEN own = (b = r.Block)
+        IF r.Block < 0 AND own THEN shadowed = shadowed + 1
+        IF own THEN
+            FOR i = blocks[b].StartRow TO blocks[b].EndRow
+                IF i < LEN(rows) THEN rows[i] = (r.Block >= 0)
+            NEXT i
+        END IF
+    NEXT b
+    RETURN rows, shadowed
+END FUNCTION
+
+' scopeRenameApply — rename in the active buffer; one undo step. Refuses a
+' new name that is not an identifier, is a keyword, or is already written
+' somewhere in the scope (the two names would become one).
+SUB scopeRenameApply(m AS POINTER TO Model, newName AS STRING)
+    IF NOT hasActiveTab(^m) THEN RETURN
+    DIM lines AS []STRING = strings.Split(m.Tabs[m.TabIdx].Editor.Value(), "\n")
+    DIM r AS ScopeRename = scopeRenameAt(lines, m.RenameRow, m.RenameCol)
+    IF r.Err <> "" OR r.Old <> m.RenameOld THEN
+        m.Status = "rename: the text changed, nothing renamed"
+        RETURN
+    END IF
+    DIM chk AS []ScopeIdent = scopeIdents(newName)
+    initPadKeywords()
+    IF LEN(chk) <> 1 OR chk[0].Text <> newName THEN
+        m.Status = "rename: '" + newName + "' is not a name (letters, digits, _)"
+        RETURN
+    END IF
+    IF padKeywords[strings.ToUpper(newName)] THEN
+        m.Status = "rename: " + newName + " is a keyword"
+        RETURN
+    END IF
+    IF newName = r.Old THEN
+        m.Status = "rename: same name, nothing to do"
+        RETURN
+    END IF
+    DIM blocks AS []ScopeBlock = scopeScan(lines)
+    DIM rows AS []BOOLEAN
+    DIM shadowed AS INTEGER
+    rows, shadowed = scopeRenameRows(lines, blocks, r)
+    DIM where AS STRING = "this file"
+    IF r.Block >= 0 THEN where = blocks[r.Block].Kind + " " + blocks[r.Block].Name
+    DIM count AS INTEGER = 0
+    DIM row AS INTEGER
+    ' Pass 1: the new name must not be in use where the old one is.
+    FOR row = 0 TO LEN(lines) - 1
+        IF NOT rows[row] THEN CONTINUE FOR
+        DIM ids AS []ScopeIdent = scopeIdents(lines[row])
+        DIM k AS INTEGER
+        FOR k = 0 TO LEN(ids) - 1
+            IF ids[k].Text = newName AND NOT ids[k].Member THEN
+                m.Status = fmt.Sprintf("rename: %s is already used in %s (line %d)", newName, where, row + 1)
+                RETURN
+            END IF
+        NEXT k
+    NEXT row
+    ' Pass 2: rewrite each row from its last match back, so columns hold.
+    FOR row = 0 TO LEN(lines) - 1
+        IF NOT rows[row] THEN CONTINUE FOR
+        DIM ids2 AS []ScopeIdent = scopeIdents(lines[row])
+        DIM k2 AS INTEGER
+        FOR k2 = LEN(ids2) - 1 TO 0 STEP 0 - 1
+            IF ids2[k2].Text = r.Old AND NOT ids2[k2].Member THEN
+                lines[row] = Mid(lines[row], 1, ids2[k2].Col) + newName + Mid(lines[row], ids2[k2].Col + LEN(r.Old) + 1, LEN(lines[row]))
+                count = count + 1
+            END IF
+        NEXT k2
+    NEXT row
+    DIM keepRow AS INTEGER = m.Tabs[m.TabIdx].Editor.Row
+    padSnap(@m.Tabs[m.TabIdx].Editor)
+    m.Tabs[m.TabIdx].Editor.SetValue(strings.Join(lines, "\n"))
+    m.Tabs[m.TabIdx].Editor.Row = keepRow
+    m.Tabs[m.TabIdx].Editor.Col = 0
+    padEnsureVisible(@m.Tabs[m.TabIdx].Editor)
+    m.Tabs[m.TabIdx].Dirty = TRUE
+    invalidateEditorCache(m)
+    DIM note AS STRING = ""
+    IF shadowed > 0 THEN note = fmt.Sprintf("; %d block(s) keep their own", shadowed)
+    m.Status = fmt.Sprintf("renamed %s to %s: %d in %s%s", r.Old, newName, count, where, note)
+END SUB
+
+' scopeRenameAsk — F2 / Edit > Rename Symbol: say what the name under the
+' cursor is and how far the rename reaches, and ask for the new name.
+SUB scopeRenameAsk(m AS POINTER TO Model)
+    IF NOT hasActiveTab(^m) OR m.ViewMode <> "code" THEN
+        m.Status = "Rename Symbol: put the cursor on a name in the code editor"
+        RETURN
+    END IF
+    DIM row AS INTEGER = m.Tabs[m.TabIdx].Editor.Row
+    DIM col AS INTEGER = m.Tabs[m.TabIdx].Editor.Col
+    DIM r AS ScopeRename = scopeRenameAt(m.Tabs[m.TabIdx].Editor.Lines, row, col)
+    IF r.Err <> "" THEN
+        m.Status = "rename: " + r.Err
+        RETURN
+    END IF
+    m.RenameRow = row
+    m.RenameCol = col
+    m.RenameOld = r.Old
+    showInputModal(m, "Rename Symbol", "Rename " + r.What + "\n(strings, comments and .members are left alone)\nNew name:", r.Old, "rename-symbol")
+END SUB

@@ -41,10 +41,10 @@ SUB toggleBottomPane(m AS POINTER TO Model)
     invalidateEditorCache(m)
 END SUB
 
-' clearBottomOutput — reset the pane to empty. Currently unused but
-' kept on hand for a future "Clear" menu item.
+' clearBottomOutput — reset the pane to empty (Run > Clear Output).
 SUB clearBottomOutput(m AS POINTER TO Model)
     m.BottomBody = ""
+    invalidateEditorCache(m)
 END SUB
 
 ' setBottomOutput — like appendBottomOutput but REPLACES the body
@@ -77,7 +77,8 @@ FUNCTION parseFileLineRef(line AS STRING) AS (STRING, INTEGER, BOOLEAN)
     RETURN pathPart, n, TRUE
 END FUNCTION
 
-' doFindInFiles — case-insensitive substring search across every
+' doFindInFiles — search (by the find prompt's switches; case-insensitive
+' plain text unless they say otherwise) across every
 ' .dbas / .dbproj file under the project root. Writes the results
 ' (one "path:line: snippet" per match) to the bottom output pane.
 SUB doFindInFiles(m AS POINTER TO Model, query AS STRING)
@@ -88,7 +89,14 @@ SUB doFindInFiles(m AS POINTER TO Model, query AS STRING)
     END IF
     DIM files AS []STRING
     scanProjectFiles(m.TreeRoot, @files)
-    DIM lo AS STRING = strings.ToLower(q)
+    DIM re AS POINTER TO regexp.Regexp
+    DIM cerr AS ERROR
+    re, cerr = findCompileOpts(q, m.FifCase, m.FindWord, m.FindRegex)
+    IF cerr <> NIL THEN
+        m.Status = "bad pattern: " + findErrText(cerr)
+        showInputModal(m, "Find in Files", findPrompt(m, "Search:", "findinfiles"), q, "findinfiles")
+        RETURN
+    END IF
     DIM out AS []STRING
     DIM count AS INTEGER = 0
     DIM fi AS INTEGER
@@ -102,7 +110,7 @@ SUB doFindInFiles(m AS POINTER TO Model, query AS STRING)
             DIM lines AS []STRING = strings.Split(string(data), "\n")
             DIM li AS INTEGER
             FOR li = 0 TO LEN(lines) - 1
-                IF strings.Contains(strings.ToLower(lines[li]), lo) THEN
+                IF re.MatchString(lines[li]) THEN
                     out = APPEND(out, fmt.Sprintf("%s:%d: %s", rel, li + 1, strings.TrimSpace(lines[li])))
                     count = count + 1
                 END IF
@@ -122,7 +130,7 @@ END TYPE
 
 ' runFinishedHandler — tea.ExecProcess callback. Wraps the child's
 ' exit error in a RunFinishedMsg so Update can react in the regular
-' message-dispatch flow (status bar, future result panes, etc.).
+' message-dispatch flow (it reports on the status bar).
 FUNCTION runFinishedHandler(err AS ERROR) AS tea.Msg
     DIM msg AS RunFinishedMsg
     msg.Err = err
@@ -176,6 +184,8 @@ FUNCTION runActiveNow(m AS POINTER TO Model) AS tea.Cmd
         m.Status = "save the buffer first (no on-disk path)"
         RETURN NIL
     END IF
+    ' A form file of a multi-form project is built as part of its program.
+    path = programPathFor(path)
     m.Status = "compiling " + path + "..."
     DIM binPath AS STRING
     DIM okb AS BOOLEAN
@@ -207,25 +217,9 @@ FUNCTION doRun(m AS POINTER TO Model) AS tea.Cmd
     RETURN runActiveNow(m)
 END FUNCTION
 
-' truncateOutput — cap compiler output at ~12 lines so the modal
-' stays readable. Appends a "...+N more lines" footer when the
-' source is longer.
-FUNCTION truncateOutput(s AS STRING, maxLines AS INTEGER) AS STRING
-    DIM lines AS []STRING = strings.Split(s, "\n")
-    IF LEN(lines) <= maxLines THEN RETURN s
-    DIM out AS []STRING
-    DIM i AS INTEGER
-    FOR i = 0 TO maxLines - 1
-        out = APPEND(out, lines[i])
-    NEXT i
-    out = APPEND(out, fmt.Sprintf("... +%d more lines", LEN(lines) - maxLines))
-    RETURN strings.Join(out, "\n")
-END FUNCTION
-
 ' parseCheckOutput — scan dbasic check stderr/stdout for "line N"
 ' tokens and produce one DiagLine per match. The full output line
-' becomes the message so users see context in tooltips / hovers
-' (future). Empty / non-matching lines are skipped.
+' becomes that line's message. Empty / non-matching lines are skipped.
 FUNCTION parseCheckOutput(out AS STRING) AS []DiagLine
     DIM result AS []DiagLine
     DIM lines AS []STRING = strings.Split(out, "\n")
@@ -270,7 +264,25 @@ SUB doCheck(m AS POINTER TO Model)
         RETURN
     END IF
     saveCurrent(m)
-    DIM path AS STRING = m.Tabs[m.TabIdx].Path
+    ' A form file of a multi-form project is checked as part of its program.
+    DIM path AS STRING = programPathFor(m.Tabs[m.TabIdx].Path)
+    ' A form is checked through the code generated from it (its path is the
+    ' .dbproj, which is not DBasic).
+    IF m.Tabs[m.TabIdx].Kind = "form" THEN
+        path = programPathFor(partnerDbasForForm(m))
+        IF path = "" OR NOT fileIsRegular(path) THEN
+            m.Status = "nothing to check yet — F5 generates the form's code"
+            RETURN
+        END IF
+    END IF
+    ' The forms of a multi-form program are one namespace: a name declared in
+    ' two of its files is reported with both places (multiform.dbas).
+    DIM clashes AS []STRING = programClashesFor(path)
+    IF LEN(clashes) > 0 THEN
+        showNotes(m, "[check FAIL] " + path, clashes)
+        m.Status = "check failed — see Output pane (F12)"
+        RETURN
+    END IF
     m.Status = "checking " + path + "..."
     DIM cmd AS POINTER TO osexec.Cmd = osexec.Command("dbasic", "check", path)
     DIM outBytes AS BYTES

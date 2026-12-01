@@ -1,17 +1,21 @@
 ' =========================================================================
 ' widgets/propgrid.dbas — PropGrid (two-column key/value grid) widget.
 '
-' Code extracted verbatim from internal/form.dbas during the per-widget
-' refactor (behaviour-preserving; see [[dbtui_widget_refactor]]).
+' Each Items entry is "key=value". At run time the grid is a bubbles table
+' (<Name>_tbl) with a Key and a Value column; the selected row's value is
+' edited in place through a bubbles textinput (<Name>_ed) while
+' <Name>_Editing is set:
 '
-' Each Items entry is "key=value"; the cursor row index lives in <Name>_Val
-' (INTEGER — shared Model group stays in form.dbas). Up/Down (keyboard) or a
-' row click moves the cursor and fires _Change. Uses shared propKey/propVal
-' (split on "=") and overlayRow/escapeForDBString.
+'   Up / Down / PgUp / PgDn / Home / End, the wheel, a click   move the row
+'   Enter or F2, or a click on the selected row                edit its value
+'   Enter (or Tab / a click elsewhere) commits, Esc cancels
 '
-' Owns: A default, B visibleText, C visibleLines, F keyboard, G mouse,
-' H View. Stays inline: Model _Val, seed line, property rows,
-' dispatchChange membership, _Change stub.
+' <Name>_Change fires when the selected row changes and when a committed
+' edit altered the value.
+'
+' Owns: A default, B visibleText, C visibleLines (design render), E Model
+' extras, the edit-mode key / click fragments, and the shared _pg* runtime.
+' The table itself is constructed in form.dbas (compEmitInit).
 ' =========================================================================
 
 ' A — defaults: a 4-row sample grid.
@@ -35,16 +39,28 @@ FUNCTION propGridVisibleText(w AS DesignWidget) AS STRING
     RETURN "(empty grid)"
 END FUNCTION
 
-' C — multi-row design render: one row per pair, ▶ cursor + padded key + │
-' + value, capped at H.
+' propGridColW — width of each of the two columns (the table pads every
+' cell by one space either side, so two columns fill W).
+FUNCTION propGridColW(w AS DesignWidget) AS INTEGER
+    DIM c AS INTEGER = (w.W - 4) / 2
+    IF c < 3 THEN c = 3
+    RETURN c
+END FUNCTION
+
+' C — multi-row design render, laid out like the run-time table: a header
+' row, then one row per pair (▶ marks the selected one), capped at H.
 FUNCTION propGridVisibleLines(w AS DesignWidget) AS []STRING
     DIM lines AS []STRING
     DIM gh AS INTEGER = w.H
     IF gh < 1 THEN gh = 1
-    DIM gcolW AS INTEGER = (w.W - 4) / 2
-    IF gcolW < 3 THEN gcolW = 3
+    DIM gcolW AS INTEGER = propGridColW(w)
+    ' Each line is 2 (marker) + key column + 3 (" │ ") + value cells; the
+    ' value is clipped so the row never runs past W.
+    DIM gvalW AS INTEGER = w.W - gcolW - 5
+    IF gvalW < 0 THEN gvalW = 0
+    lines = APPEND(lines, "  Key" + strings.Repeat(" ", gcolW - 3) + " │ Value")
     DIM gri AS INTEGER
-    FOR gri = 0 TO gh - 1
+    FOR gri = 0 TO gh - 2
         DIM growKey AS STRING = ""
         DIM growVal AS STRING = ""
         IF gri < LEN(w.Items) THEN
@@ -53,6 +69,7 @@ FUNCTION propGridVisibleLines(w AS DesignWidget) AS []STRING
         END IF
         IF LEN(growKey) > gcolW THEN growKey = Mid(growKey, 1, gcolW)
         IF LEN(growKey) < gcolW THEN growKey = growKey + strings.Repeat(" ", gcolW - LEN(growKey))
+        IF LEN(growVal) > gvalW THEN growVal = Mid(growVal, 1, gvalW)
         DIM gmark AS STRING = "  "
         IF gri = w.Selected THEN gmark = "▶ "
         lines = APPEND(lines, gmark + growKey + " │ " + growVal)
@@ -60,69 +77,223 @@ FUNCTION propGridVisibleLines(w AS DesignWidget) AS []STRING
     RETURN lines
 END FUNCTION
 
-' G — mouse: click row N selects it (if it exists), firing _Change.
-FUNCTION propGridEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcYs AS STRING, qt AS STRING) AS STRING
-    DIM mcGridN AS STRING = strconv.Itoa(LEN(mcw.Items))
+' E — Model extras (the table.Model itself is emitted by compEmitModelField):
+' the in-place value editor and whether it is open.
+FUNCTION propGridEmitModel(w AS DesignWidget) AS STRING
     DIM s AS STRING = ""
-    IF LEN(mcw.Items) > 0 THEN
-        s = s + "            DIM mcGRow" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + "\n"
-        s = s + "            IF mcGRow" + mcIStr + " >= 0 AND mcGRow" + mcIStr + " < " + mcGridN + " THEN\n"
-        s = s + "                m." + mcw.Name + "_Val = mcGRow" + mcIStr + "\n"
-        s = s + "                dispatchChange(" + qt + mcw.Name + qt + ")\n"
-        s = s + "            END IF\n"
-    END IF
+    s = s + "    DIM " + w.Name + "_ed AS textinput.Model\n"
+    s = s + "    DIM " + w.Name + "_Editing AS BOOLEAN\n"
     RETURN s
 END FUNCTION
 
-' F — keyboard: Up/Down move the row cursor (firing _Change); Enter/Space
-' activates the current row (also _Change).
-FUNCTION propGridEmitKey(ww AS DesignWidget, qt AS STRING) AS STRING
-    DIM nGridStr AS STRING = strconv.Itoa(LEN(ww.Items))
+' propGridCommitCode — statements (at `ind`) that close the editor and store
+' its text as the selected row's value, firing _Change when it differs. `tag`
+' keeps the local unique per call site (generated DIMs share one scope).
+FUNCTION propGridCommitCode(w AS DesignWidget, tag AS STRING, ind AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
     DIM s AS STRING = ""
-    s = s + "            IF key = " + qt + "up" + qt + " THEN\n"
-    s = s + "                IF m." + ww.Name + "_Val > 0 THEN\n"
-    s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val - 1\n"
-    s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
-    s = s + "                END IF\n"
-    s = s + "            END IF\n"
-    s = s + "            IF key = " + qt + "down" + qt + " THEN\n"
-    s = s + "                IF m." + ww.Name + "_Val < " + nGridStr + " - 1 THEN\n"
-    s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val + 1\n"
-    s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
-    s = s + "                END IF\n"
-    s = s + "            END IF\n"
-    s = s + "            IF key = " + qt + "enter" + qt + " OR key = " + qt + "space" + qt + " THEN dispatchChange(" + qt + ww.Name + qt + ")\n"
+    s = s + ind + "DIM pgOk" + tag + " AS BOOLEAN\n"
+    s = s + ind + "m." + nm + "_tbl, pgOk" + tag + " = _pgSet(m." + nm + "_tbl, m." + nm + "_ed.Value())\n"
+    s = s + ind + "m." + nm + "_Editing = FALSE\n"
+    s = s + ind + "IF pgOk" + tag + " THEN dispatchChange(" + qt + nm + qt + ")\n"
     RETURN s
 END FUNCTION
 
-' H — View paint: two-column rows; cursor row (reading _Val) gets ▶. Keys
-' padded to a half-width column, capped at H rows.
-FUNCTION propGridEmitView(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, qt AS STRING) AS STRING
-    DIM pgHStr AS STRING = strconv.Itoa(wv.H)
-    DIM pgColW AS INTEGER = (wv.W - 4) / 2
-    IF pgColW < 3 THEN pgColW = 3
-    DIM pgColWStr AS STRING = strconv.Itoa(pgColW)
+' propGridEditCode — statements (at `ind`) that open the editor on the
+' selected row's value.
+FUNCTION propGridEditCode(w AS DesignWidget, ind AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
     DIM s AS STRING = ""
-    s = s + "    DIM pgKeys" + sfx + " AS []STRING\n"
-    s = s + "    DIM pgVals" + sfx + " AS []STRING\n"
-    DIM pgItI AS INTEGER
-    FOR pgItI = 0 TO LEN(wv.Items) - 1
-        s = s + "    pgKeys" + sfx + " = APPEND(pgKeys" + sfx + ", " + qt + escapeForDBString(propKey(wv.Items[pgItI])) + qt + ")\n"
-        s = s + "    pgVals" + sfx + " = APPEND(pgVals" + sfx + ", " + qt + escapeForDBString(propVal(wv.Items[pgItI])) + qt + ")\n"
-    NEXT pgItI
-    s = s + "    DIM pgR" + sfx + " AS INTEGER\n"
-    s = s + "    FOR pgR" + sfx + " = 0 TO " + pgHStr + " - 1\n"
-    s = s + "        DIM pgKey" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "        IF pgR" + sfx + " < LEN(pgKeys" + sfx + ") THEN pgKey" + sfx + " = pgKeys" + sfx + "[pgR" + sfx + "]\n"
-    s = s + "        DIM pgVal" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "        IF pgR" + sfx + " < LEN(pgVals" + sfx + ") THEN pgVal" + sfx + " = pgVals" + sfx + "[pgR" + sfx + "]\n"
-    s = s + "        IF LEN(pgKey" + sfx + ") > " + pgColWStr + " THEN pgKey" + sfx + " = Mid(pgKey" + sfx + ", 1, " + pgColWStr + ")\n"
-    s = s + "        IF LEN(pgKey" + sfx + ") < " + pgColWStr + " THEN pgKey" + sfx + " = pgKey" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + pgColWStr + " - LEN(pgKey" + sfx + "))\n"
-    s = s + "        DIM pgMark" + sfx + " AS STRING = " + qt + "  " + qt + "\n"
-    s = s + "        IF pgR" + sfx + " = m." + wv.Name + "_Val THEN pgMark" + sfx + " = " + qt + "▶ " + qt + "\n"
-    s = s + "        DIM pgLine" + sfx + " AS STRING = pgMark" + sfx + " + pgKey" + sfx + " + " + qt + " │ " + qt + " + pgVal" + sfx + "\n"
-    s = s + "        DIM pgY" + sfx + " AS INTEGER = " + ys + " + pgR" + sfx + "\n"
-    s = s + "        IF pgY" + sfx + " >= 0 AND pgY" + sfx + " < LEN(rows) THEN rows[pgY" + sfx + "] = overlayRow(rows[pgY" + sfx + "], " + xs + ", pgLine" + sfx + ")\n"
-    s = s + "    NEXT pgR" + sfx + "\n"
+    s = s + ind + "m." + nm + "_ed = _pgEdit(m." + nm + "_tbl, m." + nm + "_ed)\n"
+    s = s + ind + "m." + nm + "_Editing = TRUE\n"
+    RETURN s
+END FUNCTION
+
+' Editing keys. Emitted in Update's priority key block (`kpdK` is the key),
+' ahead of the quit / focus-cycle handling, so Esc cancels the edit instead
+' of quitting and every other key goes to the editor. Tab commits, then
+' falls through to the focus cycle.
+FUNCTION propGridEmitKeyPriority(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "        IF m." + nm + "_Editing THEN\n"
+    s = s + "            IF kpdK = " + qt + "enter" + qt + " OR kpdK = " + qt + "tab" + qt + " OR kpdK = " + qt + "shift+tab" + qt + " THEN\n"
+    s = s + propGridCommitCode(w, "K" + sfx, "                ", qt)
+    s = s + "            ELSEIF kpdK = " + qt + "esc" + qt + " THEN\n"
+    s = s + "                m." + nm + "_Editing = FALSE\n"
+    s = s + "            ELSE\n"
+    s = s + "                DIM pgKC" + sfx + " AS tea.Cmd\n"
+    s = s + "                m." + nm + "_ed, pgKC" + sfx + " = m." + nm + "_ed.Update(msg)\n"
+    s = s + "                _ = pgKC" + sfx + "\n"
+    s = s + "            END IF\n"
+    s = s + "            IF kpdK <> " + qt + "tab" + qt + " AND kpdK <> " + qt + "shift+tab" + qt + " THEN RETURN m, NIL\n"
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' A click anywhere while editing commits the edit first (then the click is
+' handled as usual). Emitted ahead of the widget hit-tests.
+FUNCTION propGridEmitClickPriority(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "        IF m." + w.Name + "_Editing THEN\n"
+    s = s + propGridCommitCode(w, "C" + sfx, "            ", qt)
+    s = s + "        END IF\n"
+    RETURN s
+END FUNCTION
+
+' F — keyboard, inside the focused-widget block: Enter / F2 open the editor
+' on the selected row (the table's own Update moves the row otherwise).
+FUNCTION propGridEmitKey(w AS DesignWidget, qt AS STRING) AS STRING
+    DIM s AS STRING = ""
+    s = s + "            IF (key = " + qt + "enter" + qt + " OR key = " + qt + "f2" + qt + ") AND LEN(m." + w.Name + "_tbl.Rows()) > 0 THEN\n"
+    s = s + propGridEditCode(w, "                ")
+    s = s + "                RETURN m, NIL\n"
+    s = s + "            END IF\n"
+    RETURN s
+END FUNCTION
+
+' G — mouse, inside the widget's click block (`ys` = its top row): a click
+' on a row selects it; a click on the row already selected edits its value.
+FUNCTION propGridEmitMouse(w AS DesignWidget, sfx AS STRING, ys AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "            DIM pgRow" + sfx + " AS INTEGER = _pgRowAt(m." + nm + "_tbl, mc.Y - " + ys + ")\n"
+    s = s + "            IF pgRow" + sfx + " >= 0 THEN\n"
+    s = s + "                IF pgRow" + sfx + " = m." + nm + "_tbl.Cursor() THEN\n"
+    s = s + propGridEditCode(w, "                    ")
+    s = s + "                ELSE\n"
+    s = s + "                    m." + nm + "_tbl.SetCursor(pgRow" + sfx + ")\n"
+    s = s + "                    dispatchChange(" + qt + nm + qt + ")\n"
+    s = s + "                END IF\n"
+    s = s + "            END IF\n"
+    RETURN s
+END FUNCTION
+
+' Wheel, inside the widget's wheel block: move the selected row by one
+' (bubbles/table ignores wheel messages). Nothing while a value is edited.
+FUNCTION propGridEmitWheel(w AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = w.Name
+    DIM s AS STRING = ""
+    s = s + "            IF NOT m." + nm + "_Editing THEN\n"
+    s = s + "                DIM pgWP" + sfx + " AS INTEGER = m." + nm + "_tbl.Cursor()\n"
+    s = s + "                IF mw.Button = tea.MouseWheelUp THEN\n"
+    s = s + "                    m." + nm + "_tbl.MoveUp(1)\n"
+    s = s + "                ELSE\n"
+    s = s + "                    m." + nm + "_tbl.MoveDown(1)\n"
+    s = s + "                END IF\n"
+    s = s + "                IF m." + nm + "_tbl.Cursor() <> pgWP" + sfx + " THEN dispatchChange(" + qt + nm + qt + ")\n"
+    s = s + "            END IF\n"
+    RETURN s
+END FUNCTION
+
+' Layer view: the table, with the editor shown in the edited cell.
+FUNCTION propGridEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
+    DIM nm AS STRING = wv.Name
+    DIM s AS STRING = ""
+    ' The selected row is highlighted with or without the focus, so the
+    ' focus shows on the header row.
+    s = s + "    DIM vw" + sfx + " AS STRING = _pgHead(_pgView(m." + nm + "_tbl, m." + nm + "_ed, m." + nm + "_Editing), m.Focus = " + sfx + ")\n"
+    s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
+    RETURN s
+END FUNCTION
+
+' propGridEmitRuntime — the shared PropGrid runtime, emitted once per form
+' that has a PropGrid: the _pg* helpers over a table + its value editor.
+FUNCTION propGridEmitRuntime(qt AS STRING) AS STRING
+    DIM mark AS STRING = qt + "⟦" + qt
+    DIM s AS STRING = ""
+    s = s + "' _pgHead — the grid with its header row in the focus style when focused.\n"
+    s = s + "FUNCTION _pgHead(v AS STRING, focused AS BOOLEAN) AS STRING\n"
+    s = s + "    DIM ls AS []STRING = strings.SplitN(v, " + qt + "\\n" + qt + ", 2)\n"
+    s = s + "    IF NOT focused OR LEN(ls) < 2 THEN RETURN v\n"
+    s = s + "    DIM off AS STRING = Chr(27) + " + qt + "[m" + qt + "\n"
+    s = s + "    DIM on AS STRING = Chr(27) + " + qt + "[7m" + qt + "\n"
+    ' Reverse video, switched back on after every reset the header carries.
+    s = s + "    DIM head AS STRING = strings.ReplaceAll(strings.ReplaceAll(ls[0], Chr(27) + " + qt + "[0m" + qt + ", off), off, off + on)\n"
+    s = s + "    RETURN on + head + off + " + qt + "\\n" + qt + " + ls[1]\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _pgCur — the selected row's value (empty when there is no row).\n"
+    s = s + "FUNCTION _pgCur(t AS table.Model) AS STRING\n"
+    s = s + "    DIM r AS table.Row = t.SelectedRow()\n"
+    s = s + "    IF LEN(r) < 2 THEN RETURN " + qt + qt + "\n"
+    s = s + "    RETURN r[1]\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _pgSet — store v as the selected row's value; TRUE when that changed it.\n"
+    s = s + "FUNCTION _pgSet(t AS table.Model, v AS STRING) AS (table.Model, BOOLEAN)\n"
+    s = s + "    DIM rs AS []table.Row = t.Rows()\n"
+    s = s + "    DIM c AS INTEGER = t.Cursor()\n"
+    s = s + "    IF c < 0 OR c >= LEN(rs) THEN RETURN t, FALSE\n"
+    s = s + "    DIM r AS table.Row = rs[c]\n"
+    s = s + "    IF LEN(r) < 2 THEN RETURN t, FALSE\n"
+    s = s + "    IF r[1] = v THEN RETURN t, FALSE\n"
+    s = s + "    r[1] = v\n"
+    s = s + "    t.SetRows(rs)\n"
+    s = s + "    RETURN t, TRUE\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _pgEdit — load the selected row's value into the editor and focus it.\n"
+    s = s + "FUNCTION _pgEdit(t AS table.Model, ed AS textinput.Model) AS textinput.Model\n"
+    s = s + "    ed.SetValue(_pgCur(t))\n"
+    s = s + "    ed.CursorEnd()\n"
+    s = s + "    DIM c AS tea.Cmd = ed.Focus()\n"
+    s = s + "    _ = c\n"
+    s = s + "    RETURN ed\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _pgSwap — a copy of the table whose selected row is replaced by `cells`\n"
+    s = s + "' (the Model's own rows are left alone).\n"
+    s = s + "FUNCTION _pgSwap(t AS table.Model, cells AS table.Row) AS table.Model\n"
+    s = s + "    DIM rs AS []table.Row = t.Rows()\n"
+    s = s + "    DIM c AS INTEGER = t.Cursor()\n"
+    s = s + "    DIM out AS []table.Row\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 0 TO LEN(rs) - 1\n"
+    s = s + "        IF i = c THEN\n"
+    s = s + "            out = APPEND(out, cells)\n"
+    s = s + "        ELSE\n"
+    s = s + "            out = APPEND(out, rs[i])\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "    t.SetRows(out)\n"
+    s = s + "    RETURN t\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    s = s + "' _pgView — the grid as drawn: the table, and while a value is being edited\n"
+    s = s + "' the editor (text + cursor) in that row's Value cell.\n"
+    s = s + "FUNCTION _pgView(t AS table.Model, ed AS textinput.Model, editing AS BOOLEAN) AS STRING\n"
+    s = s + "    DIM r AS table.Row = t.SelectedRow()\n"
+    s = s + "    IF NOT editing OR LEN(r) < 2 THEN RETURN t.View()\n"
+    s = s + "    DIM cells AS table.Row\n"
+    s = s + "    cells = APPEND(cells, r[0])\n"
+    s = s + "    cells = APPEND(cells, ed.View())\n"
+    s = s + "    RETURN _pgSwap(t, cells).View()\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
+    ' bubbles/table keeps its scroll position private, so the row under a
+    ' click cannot be computed from the API. Instead: draw a copy whose
+    ' selected row is a marker, see which line the marker lands on, and
+    ' count from there.
+    s = s + "' _pgRowAt — index of the row drawn on line `line` of the grid (line 0 is the\n"
+    s = s + "' header), or -1. Located relative to where the table draws its selected row.\n"
+    s = s + "FUNCTION _pgRowAt(t AS table.Model, line AS INTEGER) AS INTEGER\n"
+    s = s + "    DIM n AS INTEGER = LEN(t.Rows())\n"
+    s = s + "    DIM c AS INTEGER = t.Cursor()\n"
+    s = s + "    IF line < 1 OR c < 0 OR c >= n THEN RETURN 0 - 1\n"
+    s = s + "    DIM cells AS table.Row\n"
+    s = s + "    cells = APPEND(cells, " + mark + ")\n"
+    s = s + "    DIM ls AS []STRING = strings.Split(_pgSwap(t, cells).View(), " + qt + "\\n" + qt + ")\n"
+    s = s + "    DIM i AS INTEGER\n"
+    s = s + "    FOR i = 1 TO LEN(ls) - 1\n"
+    s = s + "        IF strings.Contains(ls[i], " + mark + ") THEN\n"
+    s = s + "            DIM hit AS INTEGER = c + line - i\n"
+    s = s + "            IF hit < 0 OR hit >= n THEN RETURN 0 - 1\n"
+    s = s + "            RETURN hit\n"
+    s = s + "        END IF\n"
+    s = s + "    NEXT i\n"
+    s = s + "    RETURN 0 - 1\n"
+    s = s + "END FUNCTION\n"
+    s = s + "\n"
     RETURN s
 END FUNCTION

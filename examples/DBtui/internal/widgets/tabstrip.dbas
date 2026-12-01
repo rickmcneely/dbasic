@@ -1,26 +1,22 @@
 ' =========================================================================
-' widgets/tabstrip.dbas — TabStrip widget (per-kind module).
+' widgets/tabstrip.dbas — TabStrip widget.
 '
-' A TabStrip is a row of tabs over a content area. The active tab index is
-' tracked at runtime in <Name>_Val (an INTEGER Model field — declared by the
-' shared multi-kind Model group, which stays in form.dbas). Left/Right keys
-' and tab-row clicks change the active tab and fire _Change.
+' A row of tabs, a rule, and below them the selected tab's PAGE. The active
+' tab index is <Name>_Val (INTEGER). Left / Right and clicks on a tab change
+' it and fire _Change.
 '
-' This is the pilot's complex case — it exercises every emitter shape:
-' multi-row design render (C), and all three codegen emitters (mouse, key,
-' View paint). It calls the shared helper tabStripBar() (kept in form.dbas).
+' Each tab is a page that hosts child widgets: a widget whose Parent names the
+' TabStrip belongs to the page in its Page property. Only the selected page's
+' children are drawn, focusable and hit-testable; they are live widgets, laid
+' out, clipped and focused by the same machinery as a Panel's children
+' (live.dbas: liveEmitChildLayers / liveBox / liveClip / liveStateExpr). A
+' TabStrip that hosts no widget keeps its old look: one row naming the tab.
+' A page scrolls (<Name>_Scroll, the Panel's wheel / keys / reveal) when its
+' widgets reach below the page area, and its widgets are anchored against the
+' TabStrip, which stretches with the form when anchored to both edges.
 '
-' Dispatch points this module owns:
-'   A  tabStripDefault      — defaultWidget() defaults
-'   B  tabStripVisibleText  — single-line preview (just the tab bar)
-'   C  tabStripVisibleLines — multi-row design render (bar + rule + content)
-'   G  tabStripEmitMouse    — Update() mouse-click fragment
-'   F  tabStripEmitKey      — Update() keyboard fragment
-'   H  tabStripEmitView     — View() paint fragment
-'
-' Stays inline in form.dbas (shared with other kinds — can't extract without
-' touching them): the Model _Val decl, the property rows (D, cursor-machine),
-' dispatchChange membership, and the _Change user-stub.
+' Owns: A default, B visibleText, C visibleLines (design render), F keyboard,
+' G mouse, the layer, the framed layer (border + caption) and the paged layer.
 ' =========================================================================
 
 ' A — defaults: three sample tabs, active = first.
@@ -47,13 +43,23 @@ END FUNCTION
 ' Rows 2..H-1: the active tab's content placeholder (the generated program
 ' shows the active label; real page content is the user's to add).
 FUNCTION tabStripVisibleLines(w AS DesignWidget) AS []STRING
+    RETURN tabStripDesignLines(w, FALSE)
+END FUNCTION
+
+' tabStripDesignLines — the design render. `paged` (the TabStrip hosts child
+' widgets) leaves the page area blank for them, as the running program does.
+FUNCTION tabStripDesignLines(w AS DesignWidget, paged AS BOOLEAN) AS []STRING
     IF widgetFramed(w) THEN
         DIM tactive AS STRING = ""
         IF w.Selected >= 0 AND w.Selected < LEN(w.Items) THEN tactive = w.Items[w.Selected]
         DIM tbody AS []STRING
         tbody = APPEND(tbody, tabStripBar(w.Items, w.Selected, w.W - 2))
         tbody = APPEND(tbody, strings.Repeat("─", w.W - 2))
-        tbody = APPEND(tbody, " " + tactive + " tab")
+        IF paged THEN
+            tbody = APPEND(tbody, "")
+        ELSE
+            tbody = APPEND(tbody, " " + tactive + " tab")
+        END IF
         DIM tfi AS INTEGER
         FOR tfi = 3 TO w.H - 3
             tbody = APPEND(tbody, "")
@@ -69,7 +75,7 @@ FUNCTION tabStripVisibleLines(w AS DesignWidget) AS []STRING
     IF w.Selected >= 0 AND w.Selected < LEN(w.Items) THEN activeLbl = w.Items[w.Selected]
     DIM tj AS INTEGER
     FOR tj = 2 TO th - 1
-        IF tj = 2 THEN
+        IF tj = 2 AND NOT paged THEN
             DIM crow AS STRING = " " + activeLbl + " tab"
             IF lipgloss.Width(crow) < w.W THEN crow = crow + strings.Repeat(" ", w.W - lipgloss.Width(crow))
             lines = APPEND(lines, crow)
@@ -80,15 +86,38 @@ FUNCTION tabStripVisibleLines(w AS DesignWidget) AS []STRING
     RETURN lines
 END FUNCTION
 
+' tabStripTabAt — the tab whose caption covers cell (relX, relY) of TabStrip
+' w (relative to its top-left), or -1. Same layout the generated program
+' hit-tests: " label " cells joined by a one-cell "│".
+FUNCTION tabStripTabAt(w AS DesignWidget, relX AS INTEGER, relY AS INTEGER) AS INTEGER
+    IF w.Kind <> "TabStrip" THEN RETURN 0 - 1
+    IF widgetFramed(w) THEN
+        relX = relX - 1
+        relY = relY - 1
+    END IF
+    IF relY <> 0 THEN RETURN 0 - 1
+    DIM col AS INTEGER = 0
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(w.Items) - 1
+        DIM cellW AS INTEGER = lipgloss.Width(w.Items[i]) + 2
+        IF relX >= col AND relX < col + cellW THEN RETURN i
+        col = col + cellW + 1
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
 ' G — mouse: only the tab row (relative Y = 0) is clickable; the click
 ' column is mapped to a tab via the static label widths (" label " =
 ' width+2, "│" separators add 1). Selecting a new tab fires _Change.
 ' Caller supplies the widget, its index string, and the emitted x/y origin
 ' expressions, plus the quote char.
-FUNCTION tabStripEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcXs AS STRING, mcYs AS STRING, qt AS STRING) AS STRING
+FUNCTION tabStripEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcXs AS STRING, mcYs AS STRING, paged AS BOOLEAN, qt AS STRING) AS STRING
     DIM s AS STRING = ""
-    s = s + "            DIM mcTsY" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + "\n"
-    s = s + "            DIM mcTsX" + mcIStr + " AS INTEGER = mc.X - " + mcXs + "\n"
+    ' Inside a frame the tab row sits one cell in from the top-left corner.
+    DIM mcTsOff AS STRING = ""
+    IF widgetFramed(mcw) THEN mcTsOff = " - 1"
+    s = s + "            DIM mcTsY" + mcIStr + " AS INTEGER = mc.Y - " + mcYs + mcTsOff + "\n"
+    s = s + "            DIM mcTsX" + mcIStr + " AS INTEGER = mc.X - " + mcXs + mcTsOff + "\n"
     s = s + "            IF mcTsY" + mcIStr + " = 0 THEN\n"
     DIM mcTsCol AS INTEGER = 0
     DIM mcTsi AS INTEGER
@@ -97,6 +126,8 @@ FUNCTION tabStripEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcXs AS STRING
         s = s + "                IF mcTsX" + mcIStr + " >= " + strconv.Itoa(mcTsCol) + " AND mcTsX" + mcIStr + " < " + strconv.Itoa(mcTsCol + mcTsCellW) + " THEN\n"
         s = s + "                    IF m." + mcw.Name + "_Val <> " + strconv.Itoa(mcTsi) + " THEN\n"
         s = s + "                        m." + mcw.Name + "_Val = " + strconv.Itoa(mcTsi) + "\n"
+        ' Another page starts at its top.
+        IF paged THEN s = s + "                        m." + mcw.Name + "_Scroll = 0\n"
         s = s + "                        dispatchChange(" + qt + mcw.Name + qt + ")\n"
         s = s + "                    END IF\n"
         s = s + "                END IF\n"
@@ -108,19 +139,21 @@ FUNCTION tabStripEmitMouse(mcw AS DesignWidget, mcIStr AS STRING, mcXs AS STRING
 END FUNCTION
 
 ' F — keyboard: Left / Right move between tabs; each move fires _Change so
-' user code can react to the new active page.
-FUNCTION tabStripEmitKey(ww AS DesignWidget, qt AS STRING) AS STRING
+' user code can react to the new active page (which starts at its top).
+FUNCTION tabStripEmitKey(ww AS DesignWidget, paged AS BOOLEAN, qt AS STRING) AS STRING
     DIM nTabsStr AS STRING = strconv.Itoa(LEN(ww.Items))
     DIM s AS STRING = ""
     s = s + "            IF key = " + qt + "left" + qt + " THEN\n"
     s = s + "                IF m." + ww.Name + "_Val > 0 THEN\n"
     s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val - 1\n"
+    IF paged THEN s = s + "                    m." + ww.Name + "_Scroll = 0\n"
     s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
     s = s + "                END IF\n"
     s = s + "            END IF\n"
     s = s + "            IF key = " + qt + "right" + qt + " THEN\n"
     s = s + "                IF m." + ww.Name + "_Val < " + nTabsStr + " - 1 THEN\n"
     s = s + "                    m." + ww.Name + "_Val = m." + ww.Name + "_Val + 1\n"
+    IF paged THEN s = s + "                    m." + ww.Name + "_Scroll = 0\n"
     s = s + "                    dispatchChange(" + qt + ww.Name + qt + ")\n"
     s = s + "                END IF\n"
     s = s + "            END IF\n"
@@ -134,28 +167,17 @@ END FUNCTION
 ' Layer view (Charm path): build the 3-line tab block (caption bar, rule,
 ' content) as a string and place it as a lipgloss layer. Per-tab hover is
 ' embedded; focus reverses the whole block via compFocusView.
-FUNCTION tabStripEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
+FUNCTION tabStripEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
+    ' sfx is the widget's index on the form (also for a child of a container).
+    DIM tsIdx AS INTEGER
+    DIM tsIdxErr AS ERROR
+    tsIdx, tsIdxErr = strconv.Atoi(sfx)
+    IF tsIdxErr = NIL AND tsIdx >= 0 AND tsIdx < n THEN
+        IF liveTabHasPages(f, tsIdx) OR anchorWDelta(wv, f) <> "" OR anchorHDelta(wv, f) <> "" THEN RETURN tabStripEmitPagedLayer(wv, tsIdx, sfx, xs, ys, zStr, f, n, qt)
+    END IF
     IF widgetFramed(wv) THEN RETURN tabStripEmitFramedLayer(wv, sfx, xs, ys, zStr, qt)
     DIM tsWStr AS STRING = strconv.Itoa(wv.W)
-    DIM s AS STRING = ""
-    s = s + "    DIM tsItems" + sfx + " AS []STRING\n"
-    DIM tsvI AS INTEGER
-    FOR tsvI = 0 TO LEN(wv.Items) - 1
-        s = s + "    tsItems" + sfx + " = APPEND(tsItems" + sfx + ", " + qt + escapeForDBString(wv.Items[tsvI]) + qt + ")\n"
-    NEXT tsvI
-    s = s + "    DIM tsBar" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "    DIM tsk" + sfx + " AS INTEGER\n"
-    s = s + "    FOR tsk" + sfx + " = 0 TO LEN(tsItems" + sfx + ") - 1\n"
-    s = s + "        IF tsk" + sfx + " > 0 THEN tsBar" + sfx + " = tsBar" + sfx + " + " + qt + "│" + qt + "\n"
-    s = s + "        DIM tsSeg" + sfx + " AS STRING\n"
-    s = s + "        IF tsk" + sfx + " = m." + wv.Name + "_Val THEN\n"
-    s = s + "            tsSeg" + sfx + " = " + qt + "[" + qt + " + tsItems" + sfx + "[tsk" + sfx + "] + " + qt + "]" + qt + "\n"
-    s = s + "        ELSE\n"
-    s = s + "            tsSeg" + sfx + " = " + qt + " " + qt + " + tsItems" + sfx + "[tsk" + sfx + "] + " + qt + " " + qt + "\n"
-    s = s + "        END IF\n"
-    s = s + "        IF m.Hover = " + sfx + " AND m.HoverTab = tsk" + sfx + " AND m.Focus <> " + sfx + " THEN tsSeg" + sfx + " = hoverStyle.Render(tsSeg" + sfx + ")\n"
-    s = s + "        tsBar" + sfx + " = tsBar" + sfx + " + tsSeg" + sfx + "\n"
-    s = s + "    NEXT tsk" + sfx + "\n"
+    DIM s AS STRING = tabStripEmitBarCode(wv, sfx, qt)
     s = s + "    DIM tsRule" + sfx + " AS STRING = strings.Repeat(" + qt + "─" + qt + ", " + tsWStr + ")\n"
     s = s + "    DIM tsAct" + sfx + " AS STRING = " + qt + qt + "\n"
     s = s + "    IF m." + wv.Name + "_Val >= 0 AND m." + wv.Name + "_Val < LEN(tsItems" + sfx + ") THEN tsAct" + sfx + " = tsItems" + sfx + "[m." + wv.Name + "_Val]\n"
@@ -171,25 +193,7 @@ END FUNCTION
 ' doesn't scroll). Focus still reverses the whole framed block.
 FUNCTION tabStripEmitFramedLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, qt AS STRING) AS STRING
     DIM iwS AS STRING = strconv.Itoa(wv.W - 2)
-    DIM s AS STRING = ""
-    s = s + "    DIM tsItems" + sfx + " AS []STRING\n"
-    DIM tsvI AS INTEGER
-    FOR tsvI = 0 TO LEN(wv.Items) - 1
-        s = s + "    tsItems" + sfx + " = APPEND(tsItems" + sfx + ", " + qt + escapeForDBString(wv.Items[tsvI]) + qt + ")\n"
-    NEXT tsvI
-    s = s + "    DIM tsBar" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "    DIM tsk" + sfx + " AS INTEGER\n"
-    s = s + "    FOR tsk" + sfx + " = 0 TO LEN(tsItems" + sfx + ") - 1\n"
-    s = s + "        IF tsk" + sfx + " > 0 THEN tsBar" + sfx + " = tsBar" + sfx + " + " + qt + "│" + qt + "\n"
-    s = s + "        DIM tsSeg" + sfx + " AS STRING\n"
-    s = s + "        IF tsk" + sfx + " = m." + wv.Name + "_Val THEN\n"
-    s = s + "            tsSeg" + sfx + " = " + qt + "[" + qt + " + tsItems" + sfx + "[tsk" + sfx + "] + " + qt + "]" + qt + "\n"
-    s = s + "        ELSE\n"
-    s = s + "            tsSeg" + sfx + " = " + qt + " " + qt + " + tsItems" + sfx + "[tsk" + sfx + "] + " + qt + " " + qt + "\n"
-    s = s + "        END IF\n"
-    s = s + "        IF m.Hover = " + sfx + " AND m.HoverTab = tsk" + sfx + " AND m.Focus <> " + sfx + " THEN tsSeg" + sfx + " = hoverStyle.Render(tsSeg" + sfx + ")\n"
-    s = s + "        tsBar" + sfx + " = tsBar" + sfx + " + tsSeg" + sfx + "\n"
-    s = s + "    NEXT tsk" + sfx + "\n"
+    DIM s AS STRING = tabStripEmitBarCode(wv, sfx, qt)
     s = s + "    IF lipgloss.Width(tsBar" + sfx + ") < " + iwS + " THEN tsBar" + sfx + " = tsBar" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + iwS + " - lipgloss.Width(tsBar" + sfx + "))\n"
     s = s + "    DIM tsRule" + sfx + " AS STRING = strings.Repeat(" + qt + "─" + qt + ", " + iwS + ")\n"
     s = s + "    DIM tsAct" + sfx + " AS STRING = " + qt + qt + "\n"
@@ -205,19 +209,15 @@ FUNCTION tabStripEmitFramedLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING
     RETURN s
 END FUNCTION
 
-FUNCTION tabStripEmitView(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, qt AS STRING) AS STRING
-    DIM tsWStr AS STRING = strconv.Itoa(wv.W)
+' tabStripEmitBarCode — the View code building tsBar<sfx>, the tab row: the
+' active tab in [brackets], the hovered one highlighted.
+FUNCTION tabStripEmitBarCode(wv AS DesignWidget, sfx AS STRING, qt AS STRING) AS STRING
     DIM s AS STRING = ""
     s = s + "    DIM tsItems" + sfx + " AS []STRING\n"
     DIM tsvI AS INTEGER
     FOR tsvI = 0 TO LEN(wv.Items) - 1
         s = s + "    tsItems" + sfx + " = APPEND(tsItems" + sfx + ", " + qt + escapeForDBString(wv.Items[tsvI]) + qt + ")\n"
     NEXT tsvI
-    ' Build the bar segment-by-segment so the hovered tab can highlight on
-    ' its own. Each segment is "[label]" (active) or " label " (inactive);
-    ' when this strip is hovered (and not focused) the segment matching
-    ' m.HoverTab is wrapped in hoverStyle. overlayRow's ANSI-aware splice
-    ' carries the embedded escapes onto the row safely.
     s = s + "    DIM tsBar" + sfx + " AS STRING = " + qt + qt + "\n"
     s = s + "    DIM tsk" + sfx + " AS INTEGER\n"
     s = s + "    FOR tsk" + sfx + " = 0 TO LEN(tsItems" + sfx + ") - 1\n"
@@ -231,18 +231,149 @@ FUNCTION tabStripEmitView(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS
     s = s + "        IF m.Hover = " + sfx + " AND m.HoverTab = tsk" + sfx + " AND m.Focus <> " + sfx + " THEN tsSeg" + sfx + " = hoverStyle.Render(tsSeg" + sfx + ")\n"
     s = s + "        tsBar" + sfx + " = tsBar" + sfx + " + tsSeg" + sfx + "\n"
     s = s + "    NEXT tsk" + sfx + "\n"
-    ' Focus highlights the whole bar (reverse); per-tab hover is embedded
-    ' above, so the bar overlay passes FALSE for the hovered flag.
-    s = s + "    IF " + ys + " >= 0 AND " + ys + " < LEN(rows) THEN rows[" + ys + "] = overlayFocus(rows[" + ys + "], " + xs + ", tsBar" + sfx + ", m.Focus = " + sfx + ", FALSE)\n"
-    s = s + "    DIM tsRule" + sfx + " AS STRING = strings.Repeat(" + qt + "─" + qt + ", " + tsWStr + ")\n"
-    s = s + "    DIM tsRuleY" + sfx + " AS INTEGER = " + ys + " + 1\n"
-    ' Rule + content highlight on focus only — hover is scoped to the
-    ' caption bar (tsBar) so mousing the tab body doesn't light the strip.
-    s = s + "    IF tsRuleY" + sfx + " >= 0 AND tsRuleY" + sfx + " < LEN(rows) THEN rows[tsRuleY" + sfx + "] = overlayFocus(rows[tsRuleY" + sfx + "], " + xs + ", tsRule" + sfx + ", m.Focus = " + sfx + ", FALSE)\n"
-    s = s + "    DIM tsAct" + sfx + " AS STRING = " + qt + qt + "\n"
-    s = s + "    IF m." + wv.Name + "_Val >= 0 AND m." + wv.Name + "_Val < LEN(tsItems" + sfx + ") THEN tsAct" + sfx + " = tsItems" + sfx + "[m." + wv.Name + "_Val]\n"
-    s = s + "    DIM tsContent" + sfx + " AS STRING = " + qt + " " + qt + " + tsAct" + sfx + " + " + qt + " tab" + qt + "\n"
-    s = s + "    DIM tsContentY" + sfx + " AS INTEGER = " + ys + " + 2\n"
-    s = s + "    IF tsContentY" + sfx + " >= 0 AND tsContentY" + sfx + " < LEN(rows) THEN rows[tsContentY" + sfx + "] = overlayFocus(rows[tsContentY" + sfx + "], " + xs + ", tsContent" + sfx + ", m.Focus = " + sfx + ", FALSE)\n"
+    RETURN s
+END FUNCTION
+
+' Paged layer — a TabStrip that hosts child widgets. Below the tab row and
+' rule comes the page area (the rest of the widget's W x H box): a blank
+' canvas with the children of every page composed onto it, all but the
+' selected page's dropped (liveEmitChildLayers). Focus highlights the tab row
+' only, so the page's own widgets keep their look.
+FUNCTION tabStripEmitPagedLayer(wv AS DesignWidget, idx AS INTEGER, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm, n AS INTEGER, qt AS STRING) AS STRING
+    DIM framed AS BOOLEAN = widgetFramed(wv)
+    DIM il AS INTEGER
+    DIM it AS INTEGER
+    DIM ir AS INTEGER
+    DIM ib AS INTEGER
+    il, it, ir, ib = liveInsets(wv)
+    DIM pgW AS INTEGER = wv.W - il - ir
+    DIM pgH AS INTEGER = wv.H - it - ib
+    IF pgW < 1 THEN pgW = 1
+    IF pgH < 1 THEN pgH = 1
+    ' A stretched TabStrip grows its page area with the form (constant
+    ' otherwise), as a Panel grows its interior.
+    DIM pgWS AS STRING = strconv.Itoa(pgW) + anchorWDelta(wv, f)
+    DIM pgHS AS STRING = strconv.Itoa(pgH) + anchorHDelta(wv, f)
+    DIM s AS STRING = tabStripEmitBarCode(wv, sfx, qt)
+    IF framed THEN s = s + "    IF lipgloss.Width(tsBar" + sfx + ") < " + pgWS + " THEN tsBar" + sfx + " = tsBar" + sfx + " + strings.Repeat(" + qt + " " + qt + ", " + pgWS + " - lipgloss.Width(tsBar" + sfx + "))\n"
+    s = s + "    tsBar" + sfx + " = compFocusView(tsBar" + sfx + ", m.Focus = " + sfx + ", FALSE)\n"
+    s = s + "    DIM tsRule" + sfx + " AS STRING = strings.Repeat(" + qt + "─" + qt + ", " + pgWS + ")\n"
+    s = s + "    DIM tsPgL" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(_blankCanvas(" + pgWS + ", " + pgHS + "))\n"
+    ' No widget on any page (a TabStrip that only stretches): the page area
+    ' keeps the one row naming the tab.
+    IF NOT liveTabHasPages(f, idx) THEN
+        s = s + "    IF m." + wv.Name + "_Val >= 0 AND m." + wv.Name + "_Val < LEN(tsItems" + sfx + ") THEN tsPgL" + sfx + " = lipgloss.NewLayer(" + qt + " " + qt + " + tsItems" + sfx + "[m." + wv.Name + "_Val] + " + qt + " tab" + qt + ")\n"
+    END IF
+    DIM childCode AS STRING
+    DIM childLayers AS STRING
+    childCode, childLayers = liveEmitChildLayers(f, idx, n, pgWS, pgHS, qt)
+    s = s + childCode
+    s = s + "    DIM tsCmp" + sfx + " AS POINTER TO lipgloss.Compositor = lipgloss.NewCompositor(tsPgL" + sfx + childLayers + ")\n"
+    s = s + "    DIM tsPage" + sfx + " AS STRING = tsCmp" + sfx + ".Render()\n"
+    IF framed THEN
+        s = s + "    DIM tsfin" + sfx + " AS []STRING\n"
+        s = s + "    tsfin" + sfx + " = APPEND(tsfin" + sfx + ", tsBar" + sfx + ")\n"
+        s = s + "    tsfin" + sfx + " = APPEND(tsfin" + sfx + ", tsRule" + sfx + ")\n"
+        s = s + "    DIM tsPgRows" + sfx + " AS []STRING = strings.Split(tsPage" + sfx + ", " + qt + "\\n" + qt + ")\n"
+        s = s + "    DIM tsPr" + sfx + " AS INTEGER\n"
+        s = s + "    FOR tsPr" + sfx + " = 0 TO LEN(tsPgRows" + sfx + ") - 1\n"
+        s = s + "        tsfin" + sfx + " = APPEND(tsfin" + sfx + ", tsPgRows" + sfx + "[tsPr" + sfx + "])\n"
+        s = s + "    NEXT tsPr" + sfx + "\n"
+        s = s + "    DIM vw" + sfx + " AS STRING = _frame(tsfin" + sfx + ", " + pgWS + ", " + frameCallArgs(wv, qt) + ")\n"
+    ELSE
+        s = s + "    DIM vw" + sfx + " AS STRING = tsBar" + sfx + " + " + qt + "\\n" + qt + " + tsRule" + sfx + " + " + qt + "\\n" + qt + " + tsPage" + sfx + "\n"
+    END IF
+    s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(vw" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
+    RETURN s
+END FUNCTION
+
+' tabStripScrollMax — the furthest the page showing scrolls, as a source
+' expression (panelScrollMax for a TabStrip): the rows of that page's content
+' less the rows of the page area. "0" when the TabStrip keeps its height and
+' every page fits; otherwise worked out at run time, because the content
+' depends on the tab selected (<Name>_pgRows) and, for a TabStrip that
+' stretches, the page area on the form.
+FUNCTION tabStripScrollMax(f AS DesignForm, pw AS DesignWidget, hs AS STRING) AS STRING
+    DIM il AS INTEGER
+    DIM it AS INTEGER
+    DIM ir AS INTEGER
+    DIM ib AS INTEGER
+    il, it, ir, ib = liveInsets(pw)
+    _ = il
+    _ = ir
+    DIM vis AS INTEGER = pw.H - it - ib
+    IF vis < 1 THEN vis = 1
+    DIM fixed AS BOOLEAN = (hs = strconv.Itoa(pw.H))
+    ' Widgets created at run time may be put on a page (dynamic.dbas): its
+    ' content is then only known while the program runs.
+    IF dynUsed() THEN
+        DIM dynGrow AS STRING = "(" + hs + " - " + strconv.Itoa(pw.H) + ")"
+        RETURN "_pnMax(_dynRows(" + Chr(34) + pw.Name + Chr(34) + ", m." + pw.Name + "_Val, " + pw.Name + "_pgRows(m." + pw.Name + "_Val, " + dynGrow + "), " + strconv.Itoa(pw.Y + it) + ", " + dynGrow + "), " + hs + " - " + strconv.Itoa(it + ib) + ")"
+    END IF
+    IF fixed THEN
+        DIM over AS BOOLEAN = FALSE
+        DIM i AS INTEGER
+        FOR i = 0 TO LEN(f.Widgets) - 1
+            IF f.Widgets[i].Parent = pw.Name AND f.Widgets[i].Kind <> "Dialog" THEN
+                IF f.Widgets[i].Y + f.Widgets[i].H - (pw.Y + it) > vis THEN over = TRUE
+            END IF
+        NEXT i
+        IF NOT over THEN RETURN "0"
+        RETURN "_pnMax(" + pw.Name + "_pgRows(m." + pw.Name + "_Val, 0), " + strconv.Itoa(vis) + ")"
+    END IF
+    RETURN "_pnMax(" + pw.Name + "_pgRows(m." + pw.Name + "_Val, " + hs + " - " + strconv.Itoa(pw.H) + "), " + hs + " - " + strconv.Itoa(it + ib) + ")"
+END FUNCTION
+
+' tabStripEmitPgRows — the generated <Name>_pgRows(pg, grow): rows of content
+' on page pg (down to its lowest widget). `grow` is how much taller than
+' designed the TabStrip is; a page with a widget that follows the bottom edge
+' is that much longer.
+FUNCTION tabStripEmitPgRows(f AS DesignForm, ti AS INTEGER) AS STRING
+    DIM pw AS DesignWidget = f.Widgets[ti]
+    DIM il AS INTEGER
+    DIM it AS INTEGER
+    DIM ir AS INTEGER
+    DIM ib AS INTEGER
+    il, it, ir, ib = liveInsets(pw)
+    _ = il
+    _ = ir
+    _ = ib
+    DIM s AS STRING = "\n"
+    s = s + "' " + pw.Name + "_pgRows — rows of content on page pg of " + pw.Name + " (grow: rows the\n"
+    s = s + "' TabStrip is taller than designed).\n"
+    s = s + "FUNCTION " + pw.Name + "_pgRows(pg AS INTEGER, grow AS INTEGER) AS INTEGER\n"
+    DIM pg AS INTEGER
+    FOR pg = 0 TO LEN(pw.Items) - 1
+        DIM rows AS INTEGER = 0
+        DIM follows AS BOOLEAN = FALSE
+        DIM i AS INTEGER
+        FOR i = 0 TO LEN(f.Widgets) - 1
+            IF i <> ti AND f.Widgets[i].Parent = pw.Name AND f.Widgets[i].Kind <> "Dialog" THEN
+                IF livePage(f, i, ti) = pg THEN
+                    DIM b AS INTEGER = f.Widgets[i].Y + f.Widgets[i].H - (pw.Y + it)
+                    IF b > rows THEN rows = b
+                    DIM et AS BOOLEAN
+                    DIM eb AS BOOLEAN
+                    DIM el AS BOOLEAN
+                    DIM er AS BOOLEAN
+                    et, eb, el, er = anchorEdges(f.Widgets[i].Anchors)
+                    _ = et
+                    _ = el
+                    _ = er
+                    IF eb THEN follows = TRUE
+                END IF
+            END IF
+        NEXT i
+        IF rows > 0 THEN
+            IF follows THEN
+                s = s + "    IF pg = " + strconv.Itoa(pg) + " THEN RETURN " + strconv.Itoa(rows) + " + grow\n"
+            ELSE
+                s = s + "    IF pg = " + strconv.Itoa(pg) + " THEN RETURN " + strconv.Itoa(rows) + "\n"
+            END IF
+        END IF
+    NEXT pg
+    s = s + "    _ = grow\n"
+    s = s + "    RETURN 0\n"
+    s = s + "END FUNCTION\n"
     RETURN s
 END FUNCTION

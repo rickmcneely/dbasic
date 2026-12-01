@@ -19,7 +19,7 @@
 ' branch needs — the widget and the quote char qt — is passed in, so the
 ' fragment is self-contained.
 '
-' Deferred (still inline in form.dbas, need a non-emitter signature shape):
+' Inline in form.dbas (they need a non-emitter signature shape):
 '   D  the OnClickDialog property row (cursor-machine in propRowEditContext)
 '   I  the _Click stub metadata (name/label in generateUserStubs)
 ' =========================================================================
@@ -31,9 +31,24 @@ FUNCTION buttonDefault(w AS DesignWidget) AS DesignWidget
     RETURN w
 END FUNCTION
 
-' B — single-line preview: the label in brackets.
+' B — single-line preview: the label in brackets. Anchored left + right the
+' Button stretches, so its brackets sit W cells apart with the label centred
+' (cut by characters when it does not fit) — what _rtBtn draws at run time.
 FUNCTION buttonVisibleText(w AS DesignWidget) AS STRING
-    RETURN "[ " + w.Text + " ]"
+    DIM t AS BOOLEAN
+    DIM b AS BOOLEAN
+    DIM l AS BOOLEAN
+    DIM r AS BOOLEAN
+    t, b, l, r = anchorEdges(w.Anchors)
+    _ = t
+    _ = b
+    IF NOT (l AND r) THEN RETURN "[ " + w.Text + " ]"
+    DIM room AS INTEGER = w.W - 4
+    IF room < 0 THEN room = 0
+    DIM cap AS STRING = w.Text
+    IF LEN(cap) > room THEN cap = Mid(cap, 1, room)
+    DIM pad AS INTEGER = room - LEN(cap)
+    RETURN "[ " + strings.Repeat(" ", pad / 2) + cap + strings.Repeat(" ", pad - pad / 2) + " ]"
 END FUNCTION
 
 ' F — keyboard: Enter / Space on a focused Button fires its _Click handler
@@ -55,7 +70,7 @@ FUNCTION buttonEmitClickDispatch(w AS DesignWidget, qt AS STRING) AS STRING
     DIM s AS STRING = ""
     IF w.OnClickDialog <> "" THEN
         s = s + "    IF id = " + qt + w.Name + qt + " THEN\n"
-        s = s + "        Show" + w.OnClickDialog + "()\n"
+        s = s + "        " + dialogShowName(w.OnClickDialog) + "()\n"
         s = s + "        " + w.Name + "_Click()\n"
         s = s + "    END IF\n"
     ELSE
