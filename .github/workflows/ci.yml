@@ -55,3 +55,50 @@ jobs:
       - name: Build DBtui and check its generated code
         working-directory: examples/DBtui
         run: bash test/codegen_golden.sh
+
+  # DBtui's interactive suites: every generated program and the IDE itself
+  # are driven through a pseudo-terminal and their screens checked.
+  dbtui-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyte
+      - name: Build the compiler
+        run: |
+          go build -o "$RUNNER_TEMP/dbasic" ./cmd/dbasic
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Generated programs
+        working-directory: examples/DBtui
+        run: bash test/smoke_widgets.sh
+      - name: The IDE
+        working-directory: examples/DBtui
+        run: bash test/smoke_ide.sh
+
+  # The KeyUp event in a real kitty-protocol terminal (kitty itself, on a
+  # virtual display), with a real key press.
+  dbtui-kitty:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y kitty xvfb xdotool
+      - name: Build the compiler
+        run: |
+          go build -o "$RUNNER_TEMP/dbasic" ./cmd/dbasic
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: KeyUp in kitty
+        working-directory: examples/DBtui
+        run: REQUIRE=1 bash test/real_kitty.sh

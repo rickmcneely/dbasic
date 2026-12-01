@@ -3208,6 +3208,7 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
         ELSE
             s = s + "        _ = _sgMsg\n"
         END IF
+        s = s + "        _dbtuiSigQuit = TRUE\n"
         s = s + "        _dbtuiClosed = TRUE\n"
         s = s + "        Form_Close()\n"
         s = s + "        RETURN m, tea.Quit\n"
@@ -5030,6 +5031,8 @@ FUNCTION sigEmitWatcher(qt AS STRING) AS STRING
     s = s + "' A termination signal, as the program's Update receives it: name is\n"
     s = s + "' " + qt + "int" + qt + " (SIGINT), " + qt + "term" + qt + " (SIGTERM; on Windows the console being closed, a\n"
     s = s + "' logoff or a shutdown) or " + qt + "hup" + qt + " (SIGHUP: the terminal went away).\n"
+    s = s + "' Set once a signal has been accepted and the program is on its way out.\n"
+    s = s + "DIM _dbtuiSigQuit AS BOOLEAN\n"
     s = s + "TYPE _dbtuiSignalMsg\n"
     s = s + "    DIM name AS STRING\n"
     s = s + "END TYPE\n"
@@ -5046,6 +5049,13 @@ FUNCTION sigEmitWatcher(qt AS STRING) AS STRING
     s = s + "        IF got = syscall.SIGINT THEN sm.name = " + qt + "int" + qt + "\n"
     s = s + "        IF got = syscall.SIGHUP THEN sm.name = " + qt + "hup" + qt + "\n"
     s = s + "        prog.Send(sm)\n"
+    ' Bubble Tea ends by stopping its input reader, and a reader on input
+    ' that is not a terminal (redirected, or a console that has gone) cannot
+    ' be stopped: the program would hang with its hooks already run.
+    s = s + "        ' The hooks have run by now. If the program is still here after\n"
+    s = s + "        ' three seconds, its input could not be shut down: end it anyway.\n"
+    s = s + "        Sleep(3000)\n"
+    s = s + "        IF _dbtuiSigQuit THEN os.Exit(0)\n"
     s = s + "    LOOP\n"
     s = s + "END SUB\n"
     RETURN s

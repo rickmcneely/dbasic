@@ -31,6 +31,8 @@ DIM _dbtuiQuitAll AS BOOLEAN
 ' A termination signal, as the program's Update receives it: name is
 ' "int" (SIGINT), "term" (SIGTERM; on Windows the console being closed, a
 ' logoff or a shutdown) or "hup" (SIGHUP: the terminal went away).
+' Set once a signal has been accepted and the program is on its way out.
+DIM _dbtuiSigQuit AS BOOLEAN
 TYPE _dbtuiSignalMsg
     DIM name AS STRING
 END TYPE
@@ -47,6 +49,10 @@ SUB _dbtuiWatchSignals(prog AS POINTER TO tea.Program)
         IF got = syscall.SIGINT THEN sm.name = "int"
         IF got = syscall.SIGHUP THEN sm.name = "hup"
         prog.Send(sm)
+        ' The hooks have run by now. If the program is still here after
+        ' three seconds, its input could not be shut down: end it anyway.
+        Sleep(3000)
+        IF _dbtuiSigQuit THEN os.Exit(0)
     LOOP
 END SUB
 ' Form frmMain: its Model while it is open, and how often it has been opened.
@@ -466,6 +472,7 @@ FUNCTION (r AS _dbtuiRoot) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 ai = ai - 1
             LOOP
         END IF
+        _dbtuiSigQuit = TRUE
         QuitProgram()
         RETURN r, tea.Quit
     END IF

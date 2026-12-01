@@ -146,6 +146,25 @@ if [ $NATIVE = 1 ] && command -v cmd.exe > /dev/null; then
     native_case examples/go_power.dbas $T/example_go_power
     echo "   $n_ok programs match on real Windows"
 
+    # A generated TUI program must run its close hooks and end when Windows
+    # interrupts it — also when its input is not a console, where Bubble Tea
+    # cannot stop its reader and the program has to end itself. (Console
+    # programs only: nothing here opens a window.)
+    if GOOS=windows GOARCH=amd64 go build -o "$WTMP/winsig.exe" ./tools/winsig; then
+        (cd examples/DBtui/examples/signal_demo && dbasic build signal_demo.dbas --target windows/amd64 -o "$WTMP/signal_demo.exe" > "$OUT/n_sig.log" 2>&1) || bad "signal_demo for windows"
+        for mode in "" -noconsole; do
+            rm -f "$WTMP/signal_demo.log"
+            got="$(cd "$WTMP" && WT_SESSION=x WSLENV=WT_SESSION timeout 60 ./winsig.exe $mode ./signal_demo.exe signal_demo.log 2>/dev/null | tr -d '\r' | grep -a 'exited after\|STILL\|signal_demo.log')"
+            case "$got" in
+                *'exited after the signal'*'asked signal\nclosed'*) ;;
+                *) bad "close hooks on a Windows interrupt (${mode:-console}): $got" ;;
+            esac
+        done
+        echo "   close hooks run and the program ends on a Windows interrupt"
+    else
+        bad "building tools/winsig"
+    fi
+
     # (The Windows Terminal relaunch is checked under Wine with a stand-in
     # wt.exe. It is deliberately NOT started here against the real Windows
     # Terminal: that opens a window on the desktop of whoever is using the
