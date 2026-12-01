@@ -27,9 +27,7 @@ cd "$ROOT" || { echo "FATAL: cannot cd to DBtui root"; exit 2; }
 
 DBASIC="${DBASIC:-dbasic}"
 DRIVE="$TEST_DIR/vtdrive.py"
-# (The real path: on macOS the temp folder is reached through a symlink,
-# and a program reports its own location without it.)
-WORK="$(cd "$(mktemp -d)" && pwd -P)"
+WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/dbtui_ide"
 
