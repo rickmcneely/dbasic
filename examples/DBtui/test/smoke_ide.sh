@@ -27,7 +27,9 @@ cd "$ROOT" || { echo "FATAL: cannot cd to DBtui root"; exit 2; }
 
 DBASIC="${DBASIC:-dbasic}"
 DRIVE="$TEST_DIR/vtdrive.py"
-WORK="$(mktemp -d)"
+# (Under /tmp by name: macOS's own temp folder has a path so long that the
+# file names the IDE prints no longer fit on a line of the test screen.)
+WORK="$(mktemp -d /tmp/dbtui.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/dbtui_ide"
 
