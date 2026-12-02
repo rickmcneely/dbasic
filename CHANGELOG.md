@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 The Go side of the language is filled in: of the 148 rows of the Go table in
 `docs/CONFORMANCE.md`, three are left at *No* (writing a package of your
