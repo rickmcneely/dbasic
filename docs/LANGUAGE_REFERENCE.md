@@ -20,11 +20,14 @@ DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC
 10. [Maps](#maps) — and map literals
     - [Screen and Keyboard](#screen-and-keyboard) — PRINT, PRINT USING, INPUT, CLS/LOCATE/COLOR
     - [Files](#files) — OPEN, PRINT #, INPUT #, LINE INPUT #, CLOSE
+    - [Record Files](#record-files) — RANDOM and BINARY, GET, PUT, FIELD, SEEK, LOF, LOC; NAME, KILL, CHDIR, FILES
+    - [Classic Declarations](#classic-declarations) — DEFINT, COMMON, `STRING * n`, `DIM a(1 TO 10)`, the `&` suffix, SUB … STATIC, DEF FN … END DEF
+    - [Run-time Errors](#run-time-errors-on-error-goto-and-resume) — ON ERROR GOTO, RESUME, ERR, ERL, ERROR
     - [DATA, READ and RESTORE](#data-read-and-restore)
     - [Coming from Classic BASIC](#coming-from-classic-basic) — what carries over and what differs
 11. [Deferred Calls](#deferred-calls)
 12. [Pointers](#pointers)
-13. [Error Handling](#error-handling) — explicit checks; `ONERR GOTO`/`GOFUNC` sugar (no try/catch)
+13. [Error Handling](#error-handling) — explicit checks; `ONERR GOTO`/`GOFUNC` sugar (no try/catch); classic `ON ERROR GOTO` … `RESUME`
 14. [Concurrency](#concurrency)
 15. [Go Package Integration](#go-package-integration) — IMPORT (alias, blank, dot, pinned), generic instantiation
 16. [Built-in Functions](#built-in-functions)
@@ -400,7 +403,7 @@ REDIM PRESERVE xs(8) AS INTEGER ' grow to 8, keep first 5 values
 | `/` | Division | `a / b` |
 | `\` | Integer division | `a \ b` |
 | `^` | Exponentiation (the result is a `DOUBLE`) | `a ^ b` |
-| `MOD` | Remainder | `a MOD b` |
+| `MOD` | Remainder. A fractional operand is rounded to a whole number first, as in classic BASIC: `7.5 MOD 2` is 0. | `a MOD b` |
 | `<<` `>>` | Shift bits left / right | `flags << 2` |
 
 **Division.** `/` between two whole numbers gives a whole number, as in Go:
@@ -459,8 +462,10 @@ Go's `flags |= bit` is written `flags = BitOr(flags, bit)`.
 | `OR` | Logical OR | `a OR b` |
 | `XOR` | Logical XOR | `a XOR b` |
 | `NOT` | Logical NOT | `NOT a` |
+| `EQV` | True when both sides are true or both are false | `a EQV b` |
+| `IMP` | "If a then b": false only for true `IMP` false | `a IMP b` |
 
-`AND`, `OR`, `XOR`, and `NOT` accept booleans (canonical) or numeric
+`AND`, `OR`, `XOR`, `EQV`, `IMP` and `NOT` accept booleans (canonical) or numeric
 operands. With numeric operands, `0` is false and any non-zero value is
 true:
 
@@ -509,6 +514,8 @@ it, so `"Next: " & n + 1` shows n + 1.
 11. `NOT`  — so `NOT a = b` is `NOT (a = b)`
 12. `AND`
 13. `OR`, `XOR`
+14. `EQV`
+15. `IMP`
 
 ---
 
@@ -1715,6 +1722,20 @@ that takes a `[]INTEGER`. (`Len(scores)` above is 11.)
 With `OPTION BASE 1`, `DIM a(10)` has subscripts 1 to 10 and every index
 anywhere in the program counts from 1.
 
+An array can also be given its bounds outright, whatever the OPTION BASE:
+
+```basic
+DIM month(1 TO 12) AS STRING       ' subscripts 1 to 12
+DIM offset(-5 TO 5) AS DOUBLE      ' eleven elements around zero
+DIM grid(1 TO 3, 0 TO 4) AS INTEGER
+PRINT LBOUND(month); UBOUND(month)         ' 1 and 12
+PRINT LBOUND(grid, 2); UBOUND(grid, 2)     ' 0 and 4: the second subscript
+REDIM month(1 TO 24)
+```
+
+The lower bound is a number or a CONST; the upper one may be anything. See
+[Classic Declarations](#classic-declarations) for the rules.
+
 ### Fixed-Size Go Arrays
 
 `[N]T` is Go's fixed-size array type, for the Go APIs that need one. It has
@@ -1919,6 +1940,11 @@ returned alongside other values from a function. The two acceptable
 patterns are the canonical Go-style explicit check, and the `ONERR`
 sugar that auto-emits the same boilerplate.
 
+Programs written for classic BASIC have a third thing to lean on: the
+run-time errors of the classic statements, trapped with `ON ERROR GOTO` and
+left with `RESUME` — see [Run-time Errors](#run-time-errors-on-error-goto-and-resume).
+It is there so that those programs run, not as a way to write new ones.
+
 ### The Error Type
 
 ```basic
@@ -2083,6 +2109,83 @@ data, err = os.ReadFile("x")
 ```
 
 A full demo lives at `examples/onerr.dbas`.
+
+### Run-time errors: ON ERROR GOTO and RESUME
+
+Classic BASIC has run-time errors with numbers — 11 for a division by zero,
+53 for a file that is not there — and a way to catch them:
+
+```basic
+10 ON ERROR GOTO Handler
+20 OPEN "settings.txt" FOR INPUT AS #1      ' error 53 if it is missing
+30 PRINT "carried on at the statement after"
+40 PRINT 10 \ zero                           ' error 11
+50 END
+
+Handler:
+    PRINT "error"; ERR; "at line"; ERL
+    RESUME NEXT
+```
+
+| Statement | Effect |
+|-----------|--------|
+| `ON ERROR GOTO label` | From here on, a run-time error runs the handler at that label |
+| `ON ERROR GOTO 0` | Switch trapping off: an error stops the program again |
+| `ON ERROR RESUME NEXT` | From here on, carry on after any statement that fails (`ERR` says what went wrong) |
+| `RESUME` | End the handler and run the statement that failed again |
+| `RESUME NEXT` | End the handler and carry on with the statement after it |
+| `RESUME label` | End the handler and carry on from a label or line number |
+| `ERR` | The number of the error being handled (0 once a `RESUME` has ended it) |
+| `ERL` | The last numbered line the program passed before the error (0 if the routine has no line numbers) |
+| `ERROR n` | Raise error n yourself |
+
+What is trapped:
+
+- every error the classic statements raise: `OPEN` (53 File not found, 70
+  Permission denied, 55 File already open), `READ` with no DATA left (4),
+  `KILL`, `NAME`, `CHDIR`, `GET` and `PUT`, `MID$ =`, `ERROR n`, and the rest;
+- a whole-number division by zero (11) and a subscript out of range (9);
+- an `ERROR` value handed back by a call — the same calls `ONERR` checks.
+  A missing file is 53 and a refusal 70; anything else is 51;
+- any of these inside a SUB or FUNCTION the statement calls, if that
+  routine has no handler of its own. `RESUME NEXT` then carries on after the
+  call.
+
+The handler runs where the statement stands, so `RESUME NEXT` works inside
+a loop or an IF block: the loop goes on round.
+
+The limits, which come from how this is built — each *statement* of a
+routine that uses `ON ERROR GOTO` is run under guard, and the handler is
+lifted out of the routine as a GOSUB subroutine is:
+
+- Only whole statements are guarded: assignments, `PRINT`, `INPUT`, calls,
+  the file statements, `RETURN value` and the like. An error in the
+  *condition* of an `IF`, `WHILE` or `DO`, in the bounds of a `FOR` or in
+  the value of a `SELECT CASE` stops the program as if there were no
+  handler. Work the value out in a statement of its own first. The same
+  goes for a statement that creates a variable from its value (`LET x = …`
+  for a new `x`, `DIM x = …`): declare the variable with its type first.
+- A fractional division by zero is not an error: the result is infinity, as
+  in Go. Nor is overflow: whole numbers wrap round.
+- The handler's label must be at the outer level of its routine, not inside
+  an IF or a loop. The handler runs from its label to the first `RESUME` at
+  that level (or, with none, to the end of the routine or the next handler
+  or GOSUB subroutine). A handler that ends without a `RESUME` ends the
+  routine.
+- A handler is entered by an error, or from its top (by falling into it or
+  a `GOTO` to its label, when it runs as ordinary code — a `RESUME` reached
+  that way is error 20). A `GOTO` to a label *inside* a handler from outside
+  it does not work. A `GOTO` out of a handler ends it, as `RESUME label` does.
+- `RESUME label` cannot leave a GOSUB subroutine.
+- An error inside a handler is not trapped by that handler.
+- A panic that is not a BASIC error — one raised with `PANIC(...)` or by Go
+  code — is not trapped. There is still no TRY/CATCH.
+- `ERR` and `ERL` belong to the program, not to each goroutine.
+
+`ONERR GOTO` (above) is unchanged and involves none of this: it is a test and
+a jump after a call, written out for you. A routine becomes one that traps
+only by spelling it `ON ERROR GOTO` (or `ON ERROR RESUME NEXT`), or by using
+`RESUME`; in such a routine `ONERR GOTO label` is treated the same way.
 
 ---
 
@@ -2386,7 +2489,7 @@ practice and is not currently part of the DBasic surface.
 | `Min(a, b)` | Minimum (of whole numbers, a whole number) |
 | `Max(a, b)` | Maximum (likewise) |
 | `IIf(cond, a, b)` | `a` if the condition is true, otherwise `b` |
-| `UBound(xs)` / `LBound(xs)` | Highest / lowest subscript of an array |
+| `UBound(xs)` / `LBound(xs)` | Highest / lowest subscript of an array; `UBound(grid, 2)` for its second subscript |
 | `Clamp(x, min, max)` | Clamp to range |
 | `PI()` | Value of pi |
 
@@ -2548,6 +2651,25 @@ back an `ERROR`, so they work with `ONERR`.
 | `Exit(code)` | stops the program |
 | `Weekday()` | `INTEGER` — 0 for Sunday to 6 for Saturday |
 
+The classic statements are built on functions of their own, which may be
+called by name like any other. They raise a run-time error when they fail
+(see [Run-time Errors](#run-time-errors-on-error-goto-and-resume)) rather
+than handing back an `ERROR`.
+
+| Function | What it is |
+|----------|------------|
+| `Err`, `Erl` | `ERR`, `ERL` |
+| `RaiseError(n)` | `ERROR n` |
+| `LOF(n)`, `LOC(n)`, `Seek(n)` | the length of file #n, and where the program is in it |
+| `SeekFile(n, position)` | `SEEK #n, position` |
+| `InputChars(count)`, `InputChars(count, n)` | `INPUT$(count)`, `INPUT$(count, #n)` |
+| `MKI(n)` `MKL(n)` `MKS(x)` `MKD(x)`, `CVI(s)` `CVL(s)` `CVS(s)` `CVD(s)` | `MKI$` … `CVD` |
+| `LSetStr(target, text)`, `RSetStr(target, text)` | what `LSET` and `RSET` assign |
+| `Kill(pattern)`, `RenameFile(old, new)`, `ChDir(path)`, `Files(pattern)` | `KILL`, `NAME … AS`, `CHDIR`, `FILES` |
+| `ShellRun(command)`, `SetEnvPair("NAME=value")`, `Command`, `Fre(x)` | `SHELL`, `ENVIRON`, `COMMAND$`, `FRE` |
+| `Chain(program)`, `Run(program)` | `CHAIN`, `RUN "program"` |
+| `Pos(x)`, `CsrLin`, `Width(columns, rows)`, `ViewPrint(top, bottom)`, `SleepKey()` | `POS(0)`, `CSRLIN`, `WIDTH`, `VIEW PRINT`, `SLEEP` alone |
+
 ```basic
 DIM names AS []STRING
 DIM err AS ERROR
@@ -2663,7 +2785,19 @@ does not make sense it says `?Redo from start` and asks again.
 | `COLOR fg[, bg]` | Text colours 0–15: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 white; 8–15 are the bright versions |
 | `BEEP` | Sound the terminal bell |
 | `SLEEP n` | Pause for n seconds (the *function* `Sleep(ms)` takes milliseconds) |
+| `SLEEP` | Wait for a key. A terminal hands over nothing until Enter is pressed, so Enter is the key. |
 | `RANDOMIZE [seed]` | Seed the random numbers; `RANDOMIZE TIMER` is the usual form |
+| `WRITE a, b, ...` | Print values separated by commas, strings in quotes (as `WRITE #n` writes them to a file) |
+| `LPRINT ...`, `LPRINT USING ...` | As `PRINT`, to standard error. There is no printer; `program 2> listing.txt` collects what LPRINT wrote, apart from what PRINT showed. |
+| `POS(0)`, `CSRLIN` | The column and row of the cursor, counted from 1 — as the program's own `PRINT`, `LOCATE` and `CLS` have left it. The terminal is not asked, so anything else that moves the cursor is not seen; rows stop counting at the screen height (25, or what `WIDTH` set). Inside a `PRINT`, they report where the cursor was before that `PRINT` began. |
+| `WIDTH columns[, rows]` | Ask the terminal to be that size (the xterm request; a terminal that does not know it does nothing). `WIDTH LPRINT n` and `WIDTH #n, w` are read and do nothing: lines are never wrapped. |
+| `VIEW PRINT top TO bottom` | Text scrolls between those rows only; `VIEW PRINT` alone gives the whole screen back |
+| `INPUT$(n)` | The next n characters typed, without waiting for anything else — except that a terminal sends a line at a time, so they arrive when Enter is pressed (Enter itself is `CHR$(13)`); the rest of the line waits for the next `INPUT$` |
+| `SHELL "command"` | Run a command, on the program's own screen and keyboard, and wait for it. `SHELL` alone starts the system's shell. (With brackets it is the function `Shell(...)`, which hands the output back instead of showing it.) |
+| `ENVIRON "NAME=value"` | Set an environment variable; `ENVIRON$("NAME")` reads one |
+| `COMMAND$` | What was typed after the program's name, as typed |
+| `CHAIN "program"`, `RUN "program"` | End this program and run another in its place. The other is a program that has been built — an executable file — since there is no interpreter to load a source file. `COMMON` variables are not handed over. |
+| `CLEAR`, `TRON`, `TROFF` | Accepted, and do nothing: there are no memory areas to set aside (and variables keep their values), and no trace (use Delve — see [Debugging](#debugging)). `FRE(x)` gives the memory the Go runtime holds and is not using. |
 
 These work in any terminal that understands ANSI escape codes, which today
 is nearly all of them. For full-screen programs with windows, menus and
@@ -2711,11 +2845,76 @@ CLOSE #1
 | `CLOSE #n, ...` | Close those files; `CLOSE` alone closes them all |
 | `FreeFile` | The lowest file number not in use |
 
-`OPEN` on a file that cannot be opened stops the program with a message
-saying why, as it does in classic BASIC. Check `FileExists(path)` first if
-the file may be missing — or, when you want to handle the failure yourself,
-use the [File Functions](#file-functions) or Go's `os` package, which hand
-back an `ERROR` you can test.
+`OPEN` on a file that cannot be opened is run-time error 53 (File not
+found; 70 if permission was refused). With no handler that stops the program
+with a message saying why, as it does in classic BASIC; `ON ERROR GOTO`
+catches it (see [Run-time Errors](#run-time-errors-on-error-goto-and-resume)).
+Or check `FileExists(path)` first, or use the [File Functions](#file-functions)
+or Go's `os` package, which hand back an `ERROR` you can test.
+
+The oldest form of `OPEN` is accepted too: `OPEN "I", #1, "scores.txt"`,
+with the mode as a letter — `"I"` input, `"O"` output, `"A"` append, `"R"`
+random, `"B"` binary — and, for a RANDOM file, the record length as a fourth
+value.
+
+### Record Files
+
+A file opened `FOR RANDOM` is a row of records, all the same length, any of
+which can be read or written by its number. A file opened `FOR BINARY` is
+simply its bytes.
+
+```basic
+TYPE Account
+    id AS INTEGER
+    owner AS STRING * 8          ' always 8 characters
+    balance AS DOUBLE
+    marks(1 TO 3) AS INTEGER     ' an array inside the record
+END TYPE
+DIM acct AS Account
+
+OPEN "accounts.dat" FOR RANDOM AS #1 LEN = 24
+acct.id = 10 : acct.owner = "Ada" : acct.balance = 99.5
+PUT #1, 3, acct                  ' write record 3
+GET #1, 3, acct                  ' read it back
+GET #1, , acct                   ' the next record (4)
+PRINT LOF(1) \ 24; " records"
+CLOSE #1
+```
+
+| Statement | Effect |
+|-----------|--------|
+| `OPEN path FOR RANDOM AS #n LEN = length` | Open (creating if need be) for reading and writing records of that length; 128 if `LEN` is left off. `OPEN path AS #n` means the same. |
+| `OPEN path FOR BINARY AS #n` | Open (creating if need be) for reading and writing bytes anywhere |
+| `PUT #n, position, variable` | Write the variable. The position is a record number (RANDOM) or a byte number (BINARY), counted from 1; left out (`PUT #n, , v`), it is wherever the last GET or PUT stopped. |
+| `GET #n, position, variable` | Read into the variable. Past the end of the file it reads zeros, and `EOF(n)` then says `TRUE`. |
+| `FIELD #n, 20 AS name$, 4 AS amt$` | The oldest way: lay the record out over STRING variables. `LSET name$ = ...` / `RSET` fill them, `PUT #n, r` writes them and `GET #n, r` reads them. |
+| `SEEK #n, position` | Move to a record (RANDOM) or byte (the others) |
+| `SEEK(n)` | Where the next read or write will be |
+| `LOC(n)` | The last record read or written (RANDOM), the last byte (BINARY), or the number of 128-byte blocks passed (the others) |
+| `LOF(n)` | The length of the file in bytes |
+| `INPUT$(count, #n)` | The next count characters of the file, whatever they are |
+| `MKI$ MKL$ MKS$ MKD$` | A number as the 2, 4, 4 or 8 bytes a record holds it in; `CVI CVL CVS CVD` turn them back |
+
+**How a record is laid out.** As QuickBASIC laid it out, so that its files
+can be read and written: an `INTEGER` takes 2 bytes and a `LONG` 4, low byte
+first; a `SINGLE` 4 and a `DOUBLE` 8 (IEEE); a `STRING * n` its n bytes; a
+`BOOLEAN` 2 (−1 or 0); a TYPE its fields one after another; an array inside
+a TYPE its elements. DBasic's own INTEGER and LONG are 64-bit, so a value
+that does not fit in its 2 or 4 bytes is run-time error 6 (Overflow) rather
+than being cut short — use a `DOUBLE` field for bigger numbers. A plain
+`STRING` variable writes just its characters and reads back as many as it
+holds at the time, as in a BINARY file. `ACCESS` and `LOCK` clauses on
+`OPEN` are read and passed over.
+
+Files and folders by name:
+
+| Statement | Effect |
+|-----------|--------|
+| `NAME old$ AS new$` | Rename (or move) a file. Error 53 if it is not there, 58 if the new name is taken. |
+| `KILL pattern$` | Delete a file, or every file a pattern such as `"*.tmp"` matches. Error 53 if nothing matches. |
+| `MKDIR path$`, `RMDIR path$` | Make a folder (and any above it); remove one and all that is in it |
+| `CHDIR path$` | Move to another folder. Error 76 if it is not there. |
+| `FILES [pattern$]` | List the names in the folder, or those the pattern matches, one to a line in alphabetical order |
 
 ---
 
@@ -2963,7 +3162,7 @@ pid, err = ShellStart("python -m http.server 8080")
 `SUB`, `FUNCTION`, `BYREF`, `BYVAL`, `DECLARE`, `CALL`
 
 ### Error-Handling Keywords
-`ONERR`, `GOFUNC` — see [Error Handling → ONERR](#onerr--automatic-err-checks). `ON ERROR GOTO label` is accepted as another spelling of `ONERR GOTO label`. DBasic has no `TRY`/`CATCH`/`FINALLY`, and no `ON ERROR RESUME NEXT`.
+`ONERR`, `GOFUNC` — see [Error Handling → ONERR](#onerr--automatic-err-checks). `ON ERROR GOTO label`, `ON ERROR RESUME NEXT`, `RESUME`, `ERR`, `ERL` and `ERROR n` are the classic run-time error trap — see [Run-time Errors](#run-time-errors-on-error-goto-and-resume); their words are not reserved. DBasic has no `TRY`/`CATCH`/`FINALLY`.
 
 ### Logical Keywords
 `AND`, `OR`, `NOT`, `XOR`, `MOD`
@@ -2983,6 +3182,93 @@ and otherwise free to use as a name. See
 
 ---
 
+## Classic Declarations
+
+The ways classic BASIC declared things, which DBasic reads alongside its own.
+
+**Suffixes.** A name may end in a character that says its type: `name$` a
+STRING, `count%` an INTEGER, `total&` a LONG, `ratio!` a SINGLE, `sum#` a
+DOUBLE. The suffix is part of the name. Numbers take them too — `10%`,
+`100000&`, `2.5!`, `3#` — and `!` or `#` makes the number a fraction, so
+`7# / 2` is 3.5. A DOUBLE may be written with a `D` exponent: `1D+2`.
+
+`&` also joins strings. It is the suffix where nothing that could be joined
+on follows it — `c& = 5`, `c& + 1`, `f(c&)` — and the operator where
+something does: `a&b`, `n&"x"`. Once a name has been declared with the
+suffix (`DIM c&`, `FUNCTION Big&(...)`) it is that name wherever it is met.
+
+**DEFINT and its relatives** give a type to names that are declared without
+one, by their first letter, from that statement on:
+
+```basic
+DEFINT I-N              ' also DEFLNG, DEFSNG, DEFDBL, DEFSTR
+DEFSTR S, T-V
+DIM i, n, s             ' two INTEGERs and a STRING
+SUB Show(k, text$)      ' k is an INTEGER
+```
+
+They cover `DIM` (and `STATIC`, `COMMON`), parameters, the result of a
+`FUNCTION` or `DEF FN`, and arrays in a TYPE. A variable must still be
+declared; and a name no DEF statement covers still needs its type written,
+since there is no default of SINGLE.
+
+**COMMON** declares variables shared with every SUB — which is what
+`DIM SHARED` does, one program being the whole of it here:
+`COMMON SHARED total AS INTEGER, title$`.
+
+**Fixed-length strings.** `DIM code AS STRING * 5` is a string that always
+holds exactly five characters: assigning to it pads with spaces or cuts.
+The length is a number or a CONST and is counted in bytes. It works as a
+variable, as the element type of an array, and as a field of a TYPE, where
+it gives the record a fixed layout (see [Record Files](#record-files)). It
+starts out as that many spaces. (A field given its value inside a struct
+literal — `Rec{nm: "ab"}` — is taken as written; assign to it to have it
+padded.)
+
+**Array bounds.** `DIM a(1 TO 10)` has subscripts 1 to 10; `DIM t(-5 TO 5)`
+eleven of them around zero; `DIM g(1 TO 3, 0 TO 4)` gives each subscript its
+own. `LBOUND(a)` and `UBOUND(a)` report them, and `UBOUND(g, 2)` the bound
+of the second subscript. The lower bound must be known when compiling (a
+number or a CONST); the upper one may be worked out. `REDIM a(1 TO n)`
+resizes, and an array keeps the lower bound it was first given. The bounds
+belong to the variable: handed to a SUB as `a AS []INTEGER`, the same
+elements count from 0 (or the OPTION BASE) there.
+
+**Arrays in a TYPE.** `scores(1 TO 5) AS INTEGER` inside a `TYPE` is an
+array stored in the record and copied with it; its bounds are numbers or
+CONSTs. (A field written `scores AS []INTEGER` is a Go slice, which the
+record only refers to.)
+
+**SUB and FUNCTION.** `SUB Banner` with no brackets takes no parameters;
+so does `FUNCTION Answer%` (called as `Answer%()`). `SUB Counter STATIC`
+makes every variable the routine DIMs keep its value from one call to the
+next — except one whose size or starting value is worked out when the
+routine runs, which stays an ordinary local.
+
+**DEF FN** has a long form, for a function that does not fit on a line. It
+sets its result by assigning to its name and may leave early with
+`EXIT DEF`:
+
+```basic
+DEF FNclamp (v, lo, hi)
+    IF v < lo THEN
+        FNclamp = lo
+        EXIT DEF
+    END IF
+    IF v > hi THEN FNclamp = hi ELSE FNclamp = v
+END DEF
+```
+
+**Statements on strings.** `MID$(s$, start, count) = text$` writes text over
+part of a string without changing its length. `LSET s$ = text$` and
+`RSET s$ = text$` put text at the left or the right of the space the string
+already takes up.
+
+**Metacommands.** `'$INCLUDE: 'file'` (or `REM $INCLUDE: 'file'`) is
+[`INCLUDE "file"`](#program-structure), confined to the project directory in
+the same way. `'$DYNAMIC` and `'$STATIC` are read and change nothing: every
+array can be REDIMmed.
+
 ## Coming from Classic BASIC
 
 Programs written for QBasic, GW-BASIC and their relatives mostly read as
@@ -2994,13 +3280,23 @@ DBasic already. What carries over:
 - `PRINT` with `;` and `,`, `TAB`, `SPC`, `PRINT USING`
 - `INPUT` of several values, `LINE INPUT`
 - `DATA`, `READ`, `RESTORE`
-- `DIM a(10)` with subscripts 0 to 10, grids, `REDIM`, `ERASE`, `UBOUND`
-- `OPEN`/`PRINT #`/`INPUT #`/`LINE INPUT #`/`EOF`/`CLOSE`
-- `name$`, `count%`, `total#` type suffixes; `LEFT$`, `MID$`, `CHR$` and friends
-- `DEF FN`, `SWAP`, `RANDOMIZE TIMER`, `RND`, `TIMER`, `CLS`, `LOCATE`, `COLOR`, `BEEP`, `SLEEP`
+- `DIM a(10)` with subscripts 0 to 10, `DIM a(1 TO 10)`, grids, `REDIM`, `ERASE`, `LBOUND`/`UBOUND` (of any subscript)
+- `OPEN`/`PRINT #`/`INPUT #`/`LINE INPUT #`/`EOF`/`CLOSE`, and the old `OPEN "I", #1, name$`
+- RANDOM and BINARY files: `GET`, `PUT`, `FIELD`, `LSET`/`RSET`, `MKI$`/`CVI` and family, `SEEK`, `LOF`, `LOC`, `INPUT$(n, #f)`
+- `NAME`, `KILL`, `MKDIR`, `RMDIR`, `CHDIR`, `FILES`
+- `name$`, `count%`, `total&`, `ratio!`, `sum#` type suffixes, on names and on numbers; `1D+2`; `LEFT$`, `MID$`, `CHR$` and friends
+- `DEFINT` / `DEFLNG` / `DEFSNG` / `DEFDBL` / `DEFSTR`, `COMMON`, `STRING * n`, arrays inside a `TYPE`
+- `DEF FN` on one line or up to `END DEF`, `SWAP`, `RANDOMIZE TIMER`, `RND`, `TIMER`, `CLS`, `LOCATE`, `COLOR`, `BEEP`, `SLEEP`
+- `WRITE`, `LPRINT`, `POS(0)`, `CSRLIN`, `WIDTH`, `VIEW PRINT`, `INPUT$(n)`
+- `ON ERROR GOTO`, `RESUME`, `RESUME NEXT`, `RESUME label`, `ERR`, `ERL`, `ERROR n`
+- `MOD` on fractions, `EQV`, `IMP`, the `MID$(...) =` statement, `NEXT j, i`
+- `SHELL`, `ENVIRON`, `COMMAND$`, `CHAIN`; `CLEAR`, `TRON`, `TROFF` and `FRE` (accepted)
+- `'$INCLUDE: 'file'`, `'$DYNAMIC`, `'$STATIC`
 - Returning a value by assigning to the function's name
-- Calling a `SUB` without brackets; `CALL`; `DECLARE`
+- Calling a `SUB` without brackets; `SUB name` and `SUB name STATIC`; `CALL`; `DECLARE`
 - Names in any mixture of upper and lower case
+
+The measured, feature-by-feature account is [CONFORMANCE.md](CONFORMANCE.md).
 
 What is different, and why:
 
@@ -3008,14 +3304,19 @@ What is different, and why:
 |---------------|--------|
 | A variable springs into being when first mentioned | Every variable is declared with `DIM` (or `LET`). A misspelt name is an error, not a new variable holding zero. |
 | `/` always gives a fraction | `/` between two whole numbers gives a whole number (`7 / 2` is 3). Write a fraction on either side — `7 / 2.0`, `n / 2.0` — or `DOUBLE(a) / b`. |
-| `AND`, `OR`, `NOT` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitAndNot`. |
+| `AND`, `OR`, `NOT`, `EQV`, `IMP` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitAndNot`. |
 | `PRINT 5` shows ` 5 ` with spaces around it | Numbers print with no padding; put the spaces in your strings. |
 | `GOSUB` routines can sit anywhere | A subroutine's label must be at the outer level of its routine (see [GOTO, GOSUB and line numbers](#goto-gosub-and-line-numbers)). |
 | `GOTO` can jump into a loop | `GOTO` can leave a block but not enter one. |
-| `ON ERROR GOTO` traps any run-time error | Errors are values handed back by the call that failed. `ON ERROR GOTO label` jumps when such a call fails; it does not trap things like dividing by zero. |
+| `ON ERROR GOTO` traps any run-time error | It traps the errors of whole statements — a missing file, a division by zero, a subscript out of range, `ERROR n` — but not one in the condition of an IF or a loop; and the handler's label sits at the outer level of its routine. See [Run-time Errors](#run-time-errors-on-error-goto-and-resume). New code checks the `ERROR` a call hands back instead. |
 | `INKEY$`, `SCREEN`, `PSET`, `LINE`, `PLAY` | Not built in. For single keypresses and full-screen text use the Charm packages (`examples/DBtui`); for graphics and sound, Ebitengine (`examples/games`). |
-| `DIM a(1 TO 10)` | Not supported; use `DIM a(10)` or `OPTION BASE 1`. |
-| Fixed-length strings, `TYPE` records written to random-access files | Not supported; use `encoding/json`, `encoding/binary` or a database package. |
+| `ON TIMER`, `ON KEY` and the other event traps | Not supported: there is no interpreter looking for events between statements. Start a goroutine with `SPAWN` and wait in it with `time.Sleep` or a `time.Ticker`. |
+| `PEEK`, `POKE`, `DEF SEG`, `VARPTR`, `CALL ABSOLUTE` | Not supported: a Go program has no flat memory to address. Use `BYTES` for bytes and `@x` / `POINTER TO` for pointers. |
+| `LPRINT` prints on the printer | It writes to standard error. |
+| `SLEEP` and `INPUT$(1)` take a single keypress | They wait for Enter, since a terminal sends a line at a time. |
+| `INTEGER` is 16 bits and `LONG` 32 | Both are 64-bit. In a record file they are still written as 2 and 4 bytes, and a value that does not fit is error 6. |
+| An array handed to a SUB keeps its bounds | `DIM a(1 TO 10)` counts from 1 where it is declared; inside a SUB that receives it as `a AS []INTEGER` it counts from 0 (or the OPTION BASE). |
+| `CHAIN "PROG.BAS"` loads and runs a source file | `CHAIN` runs a program that has been built. `RUN` on its own is refused. |
 
 ---
 

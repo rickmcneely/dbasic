@@ -307,3 +307,91 @@ func TestFormatGoNotationNormalises(t *testing.T) {
 		}
 	}
 }
+
+// The classic statements added for QBasic programs come through the
+// formatter meaning what they meant, and formatting them twice changes
+// nothing more.
+const classicForms = `'$INCLUDE: 'decls.bi'
+DEFINT A-Z
+DEFSTR S, T-V
+COMMON SHARED total AS INTEGER, label$
+DIM a(1 TO 10) AS INTEGER, g(-2 TO 2, 5) AS DOUBLE, s AS STRING * 8
+DIM big&, d AS DOUBLE
+big& = 100000& * 2
+d = 1D+2 + 2.5! + 3# + 10%
+ON ERROR GOTO Handler
+OPEN "f.dat" FOR RANDOM AS #1 LEN = 20
+OPEN "R", #2, "g.dat", 12
+FIELD #2, 8 AS label$, 4 AS s
+GET #1, 5, total
+PUT #1,, total
+SEEK #1, 3
+LSET label$ = "x"
+MID$(label$, 2, 1) = "y"
+NAME "a" AS "b"
+VIEW PRINT 2 TO 20
+LPRINT "x"; total
+WRITE "x", total
+PRINT a EQV b IMP c; 7.5 MOD 2; UBOUND(g, 2); INPUT$(1, #1)
+FOR i = 1 TO 2
+    FOR j = 1 TO 2
+        total = total + 1
+NEXT j, i
+DEF FNdouble(x)
+    FNdouble = x * 2
+    EXIT DEF
+END DEF
+END
+Handler:
+RESUME NEXT
+
+SUB Quiet STATIC
+    DIM calls AS INTEGER
+END SUB
+
+TYPE Rec
+    nm AS STRING * 4
+    marks(1 TO 3) AS INTEGER
+END TYPE
+`
+
+func TestFormatClassicFormsSurvive(t *testing.T) {
+	got, err := Format(classicForms)
+	if err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	if got != classicForms {
+		gl, wl := strings.Split(got, "\n"), strings.Split(classicForms, "\n")
+		for i := 0; i < len(gl) && i < len(wl); i++ {
+			if gl[i] != wl[i] {
+				t.Errorf("line %d:\n got: %q\nwant: %q", i+1, gl[i], wl[i])
+			}
+		}
+		if len(gl) != len(wl) {
+			t.Errorf("got %d lines, want %d", len(gl), len(wl))
+		}
+	}
+	again, _ := Format(got)
+	if again != got {
+		t.Errorf("not idempotent:\nonce:\n%s\ntwice:\n%s", got, again)
+	}
+}
+
+func TestFormatClassicFormsNormalise(t *testing.T) {
+	for in, want := range map[string]string{
+		"defint a - z":                "defint a-z",
+		"dim a ( 1 to 10 ) as long":   "DIM a(1 TO 10) AS LONG",
+		"dim s as string*8":           "DIM s AS STRING * 8",
+		"ON error RESUME next":        "ON ERROR RESUME NEXT",
+		"GET #1 , 5 , rec":            "GET #1, 5, rec",
+		"REM $DYNAMIC":                "'$DYNAMIC",
+		"x&=1":                        "x &= 1",
+		"c& = c&+1":                   "c& = c& + 1",
+		"open \"I\" , #1 , \"f.txt\"": "open \"I\", #1, \"f.txt\"",
+	} {
+		got, _ := Format(in + "\n")
+		if strings.TrimRight(got, "\n") != want {
+			t.Errorf("Format(%q) = %q, want %q", in, strings.TrimRight(got, "\n"), want)
+		}
+	}
+}

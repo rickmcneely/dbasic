@@ -16,6 +16,15 @@ func init() {
 	for name, deps := range extRuntimeFuncDeps {
 		runtimeFuncDeps[name] = deps
 	}
+	for name, def := range classicRuntimeFuncDefs {
+		runtimeFuncDefs[name] = def
+	}
+	for name, imports := range classicRuntimeFuncImports {
+		runtimeFuncImports[name] = imports
+	}
+	for name, deps := range classicRuntimeFuncDeps {
+		runtimeFuncDeps[name] = deps
+	}
 }
 
 var extRuntimeFuncImports = map[string][]string{
@@ -26,11 +35,13 @@ var extRuntimeFuncImports = map[string][]string{
 	"Min":         {},
 	"Max":         {},
 	"dbPrint":     {"io", "os", "strings", "sync", "unicode/utf8"},
+	"dbCursor":    {},
 	"dbUsing":     {"fmt", "math", "strconv", "strings"},
 	"dbWrite":     {"fmt", "io", "strconv", "strings"},
 	"dbInput":     {"fmt", "strconv", "strings"},
 	"dbFileInput": {},
 	"dbOpen":      {"bufio", "fmt", "io", "os", "sort", "strings"},
+	"dbErr":       {"errors", "io/fs"},
 	"dbRead":      {"fmt", "strconv"},
 	"EOF":         {},
 	"FreeFile":    {},
@@ -55,12 +66,15 @@ var extRuntimeFuncImports = map[string][]string{
 var extRuntimeFuncDeps = map[string][]string{
 	"Shell":       {"dbShell"},
 	"ShellStart":  {"dbShell"},
-	"dbPrint":     {"Str"},
+	"dbPrint":     {"Str", "dbCursor"},
+	"dbOpen":      {"dbErr"},
+	"Cls":         {"dbCursor"},
+	"Locate":      {"dbCursor"},
 	"dbUsing":     {"Str"},
 	"dbWrite":     {"Str"},
 	"dbInput":     {"LineInput"},
 	"dbFileInput": {"dbInput", "dbOpen"},
-	"dbRead":      {"dbInput"},
+	"dbRead":      {"dbInput", "dbErr"},
 	"EOF":         {"dbOpen"},
 	"FreeFile":    {"dbOpen"},
 	"CInt":        {"Dbl"},
@@ -136,10 +150,7 @@ type (
 	dbSpc     int      // SPC(n)
 )
 
-var (
-	dbPrintCol int // column the screen cursor is in, counting from 0
-	dbPrintMu  sync.Mutex
-)
+var dbPrintMu sync.Mutex
 
 func dbPrint(w io.Writer, items ...interface{}) {
 	dbPrintMu.Lock()
@@ -179,8 +190,17 @@ func dbPrint(w io.Writer, items ...interface{}) {
 	io.WriteString(w, sb.String())
 	if w == io.Writer(os.Stdout) {
 		dbPrintCol = col
+		dbPrintRow += strings.Count(sb.String(), "\n")
 	}
 }`,
+
+	"dbCursor": `// Where PRINT has left the screen cursor: the column, counting from 0, and
+// the row, counting from 1. LOCATE and CLS move it; POS and CSRLIN report it.
+var (
+	dbPrintCol   int
+	dbPrintRow   = 1
+	dbScreenRows = 25 // WIDTH , rows changes it; CSRLIN never reports more
+)`,
 
 	"Tab": `// Tab, outside a PRINT statement, is simply that many spaces
 func Tab(n int) string {
@@ -476,16 +496,46 @@ type dbFileEntry struct {
 	f    *os.File
 	r    *bufio.Reader
 	path string
-	mode string
+	mode string // INPUT, OUTPUT, APPEND, RANDOM or BINARY
+
+	// RANDOM and BINARY files (see GET and PUT).
+	reclen int          // the length of a record of a RANDOM file
+	pos    int64        // where the next GET or PUT happens, in bytes from 0
+	fields []dbFieldVar // the variables FIELD laid the record out over
+	// read counts the bytes taken from a sequential file so far.
+	read int64
+	// short is set when the last GET could not read all it asked for,
+	// which is what EOF reports for a RANDOM or BINARY file.
+	short bool
+}
+
+// dbFieldVar is one variable of a FIELD statement and its width.
+type dbFieldVar struct {
+	width int
+	v     *string
 }
 
 var dbFiles = map[int]*dbFileEntry{}
 
-// dbOpen is OPEN. A file that cannot be opened stops the program with a
-// message saying why; use FileExists first if that might happen.
-func dbOpen(path string, mode string, n int) {
+// dbOpen is OPEN. A file that cannot be opened is a run-time error (53,
+// File not found, and its relatives), which stops the program with a message
+// saying why unless ON ERROR GOTO is there to catch it.
+func dbOpen(path string, mode string, n int, reclen int) {
+	// The oldest form of OPEN gives the mode as a letter.
+	switch strings.ToUpper(mode) {
+	case "I":
+		mode = "INPUT"
+	case "O":
+		mode = "OUTPUT"
+	case "A":
+		mode = "APPEND"
+	case "R":
+		mode = "RANDOM"
+	case "B":
+		mode = "BINARY"
+	}
 	if _, busy := dbFiles[n]; busy {
-		panic(fmt.Sprintf("OPEN: file #%d is already open", n))
+		panic(dbFail(55, fmt.Sprintf("OPEN: file #%d is already open", n)))
 	}
 	var f *os.File
 	var err error
@@ -494,15 +544,29 @@ func dbOpen(path string, mode string, n int) {
 		f, err = os.Open(path)
 	case "APPEND":
 		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
-	default:
+	case "OUTPUT":
 		f, err = os.Create(path)
+	case "RANDOM", "BINARY":
+		f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	default:
+		panic(dbFail(54, fmt.Sprintf("OPEN %q: %q is not a file mode", path, mode)))
 	}
 	if err != nil {
-		panic(fmt.Sprintf("OPEN %q FOR %s: %v", path, mode, err))
+		e := dbFromError(err)
+		if e.Code == 51 {
+			e.Code = 75 // Path/File access error
+		}
+		e.Msg = fmt.Sprintf("OPEN %q FOR %s: %v", path, mode, err)
+		panic(e)
 	}
 	e := &dbFileEntry{f: f, path: path, mode: mode}
-	if mode == "INPUT" {
+	switch mode {
+	case "INPUT":
 		e.r = bufio.NewReader(f)
+	case "RANDOM":
+		if e.reclen = reclen; reclen <= 0 {
+			e.reclen = 128
+		}
 	}
 	dbFiles[n] = e
 }
@@ -526,7 +590,7 @@ func dbClose(nums ...int) {
 func dbFileEntryFor(n int, verb string) *dbFileEntry {
 	e, ok := dbFiles[n]
 	if !ok {
-		panic(fmt.Sprintf("%s #%d: no file is open with that number", verb, n))
+		panic(dbFail(52, fmt.Sprintf("%s #%d: no file is open with that number", verb, n)))
 	}
 	return e
 }
@@ -534,8 +598,8 @@ func dbFileEntryFor(n int, verb string) *dbFileEntry {
 // dbFileOut is where PRINT #n writes.
 func dbFileOut(n int) io.Writer {
 	e := dbFileEntryFor(n, "PRINT")
-	if e.mode == "INPUT" {
-		panic(fmt.Sprintf("PRINT #%d: %s was opened FOR INPUT", n, e.path))
+	if e.mode != "OUTPUT" && e.mode != "APPEND" {
+		panic(dbFail(54, fmt.Sprintf("PRINT #%d: %s was opened FOR %s", n, e.path, e.mode)))
 	}
 	return e.f
 }
@@ -544,15 +608,19 @@ func dbFileOut(n int) io.Writer {
 func dbFileLine(n int) string {
 	e := dbFileEntryFor(n, "INPUT")
 	if e.r == nil {
-		panic(fmt.Sprintf("INPUT #%d: %s was not opened FOR INPUT", n, e.path))
+		panic(dbFail(54, fmt.Sprintf("INPUT #%d: %s was not opened FOR INPUT", n, e.path)))
 	}
 	line, _ := e.r.ReadString('\n')
+	e.read += int64(len(line))
 	return strings.TrimRight(line, "\r\n")
 }`,
 
 	"EOF": `// EOF reports whether file #n has been read to its end
 func EOF(n int) bool {
 	e := dbFileEntryFor(n, "EOF")
+	if e.mode == "RANDOM" || e.mode == "BINARY" {
+		return e.short // the last GET ran past the end of the file
+	}
 	if e.r == nil {
 		return true
 	}
@@ -574,7 +642,7 @@ var dbDataPos int
 func dbRead(targets ...interface{}) {
 	for _, t := range targets {
 		if dbDataPos >= len(dbData) {
-			panic("READ: out of DATA")
+			panic(dbFail(4, "READ: out of DATA"))
 		}
 		v := dbData[dbDataPos]
 		dbDataPos++
@@ -583,7 +651,7 @@ func dbRead(targets ...interface{}) {
 			field = strconv.Quote(s)
 		}
 		if !dbAssign([]string{field}, []interface{}{t}) {
-			panic(fmt.Sprintf("READ: %v is not a number", v))
+			panic(dbFail(13, fmt.Sprintf("READ: %v is not a number", v)))
 		}
 	}
 }`,
@@ -591,6 +659,7 @@ func dbRead(targets ...interface{}) {
 	"Cls": `// Cls clears the screen and puts the cursor at the top left
 func Cls() {
 	fmt.Print("\x1b[2J\x1b[H")
+	dbPrintCol, dbPrintRow = 0, 1
 }`,
 	"Beep": `// Beep sounds the terminal bell
 func Beep() {
@@ -599,6 +668,7 @@ func Beep() {
 	"Locate": `// Locate moves the cursor to a row and column, both counted from 1
 func Locate(row, col int) {
 	fmt.Printf("\x1b[%d;%dH", row, col)
+	dbPrintCol, dbPrintRow = col-1, row
 }`,
 	"Color": `// Color sets the text colours, using the sixteen classic colour numbers
 // (0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 white,

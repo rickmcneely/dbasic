@@ -90,6 +90,17 @@ type TypeSpec struct {
 	// one alternative as "any type built on this one" (~INTEGER).
 	Union []*TypeSpec
 	Tilde bool
+
+	// FixedLen is the n of `STRING * n`: a string that always holds exactly
+	// n characters. FixedLenValue is that n as a number; the analyzer works
+	// it out (n may be a CONST).
+	FixedLen      Expression
+	FixedLenValue int
+	// BasicArray marks the type of an array written the BASIC way inside a
+	// TYPE -- scores(1 TO 5) AS INTEGER. ArraySize is then the upper bound
+	// as written and ArrayLower the lower one (nil when none was given).
+	BasicArray bool
+	ArrayLower Expression
 }
 
 func (t *TypeSpec) TokenLiteral() string { return t.Token.Literal }
@@ -228,6 +239,10 @@ type DimStatement struct {
 	// SUB Main of its own. Such a program's loose statements become Main,
 	// but its variables stay visible to every SUB and FUNCTION.
 	Global bool
+	// Lowers holds the lower bounds of `DIM a(1 TO 10, -5 TO 5)`, in step
+	// with Dims (which then holds the upper ones). It is nil when no bound
+	// was written with TO; an entry is nil for a bound written without it.
+	Lowers []Expression
 }
 
 // WithStatement represents `WITH expr ... END WITH`. Inside the body,
@@ -313,6 +328,7 @@ type ReDimStatement struct {
 	Type      *TypeSpec // nil when the element type was left off
 	Preserve  bool
 	Dims      []Expression // every bound of REDIM grid(3, 4); ArraySize is Dims[0]
+	Lowers    []Expression // lower bounds written with TO (see DimStatement.Lowers)
 }
 
 func (rd *ReDimStatement) statementNode()       {}
@@ -397,6 +413,9 @@ type AssignmentStatement struct {
 	// Operator is "" for plain `=`, or the arithmetic part of a compound
 	// assignment: "+" for `x += 1`, "&" for `s &= "more"`, and so on.
 	Operator string
+	// MidAssign is set by the analyzer for the statement form of MID$ --
+	// MID$(s, start, n) = text -- where Left is that call.
+	MidAssign bool
 }
 
 func (as *AssignmentStatement) statementNode()       {}
@@ -441,6 +460,8 @@ type PrintStatement struct {
 	// IsWrite is true for `WRITE #n, a, b`: values separated by commas, with
 	// strings in quotes, so INPUT # can read them back.
 	IsWrite bool
+	// Printer is true for LPRINT, which writes to standard error.
+	Printer bool
 }
 
 // PrintItem is one piece of a PRINT statement: either a value (Sep == "")
@@ -673,9 +694,10 @@ func (ss *SelectStatement) String() string {
 type OnErrAction int
 
 const (
-	OnErrGoto   OnErrAction = iota // ONERR GOTO label
-	OnErrGoFunc                    // ONERR GOFUNC funcName
-	OnErrClear                     // ONERR GOTO 0  (disable handler)
+	OnErrGoto       OnErrAction = iota // ONERR GOTO label
+	OnErrGoFunc                        // ONERR GOFUNC funcName
+	OnErrClear                         // ONERR GOTO 0  (disable handler)
+	OnErrResumeNext                    // ON ERROR RESUME NEXT (carry on after a failed statement)
 )
 
 // OnErrStatement installs (or clears) a per-function error-handling
@@ -692,6 +714,9 @@ type OnErrStatement struct {
 	Token  lexer.Token
 	Action OnErrAction
 	Target *Identifier // label name (Goto), function name (GoFunc), nil for Clear
+	// Classic is set for the spelling ON ERROR ..., which also traps the
+	// run-time errors of classic BASIC (see ResumeStatement).
+	Classic bool
 }
 
 func (oe *OnErrStatement) statementNode()       {}
@@ -704,6 +729,8 @@ func (oe *OnErrStatement) String() string {
 		return "ONERR GOFUNC " + oe.Target.Value
 	case OnErrClear:
 		return "ONERR GOTO 0"
+	case OnErrResumeNext:
+		return "ON ERROR RESUME NEXT"
 	}
 	return "ONERR"
 }

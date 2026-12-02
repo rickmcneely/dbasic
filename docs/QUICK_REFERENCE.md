@@ -2,7 +2,8 @@
 
 A compact tour of the core of the language. The complete reference — every
 statement, including the classic-BASIC ones (`GOSUB`, `DATA`/`READ`,
-`PRINT USING`, numbered files) and the Go-facing ones (`INTERFACE`, `ENUM`,
+`PRINT USING`, numbered and record files, `ON ERROR GOTO` … `RESUME`) and
+the Go-facing ones (`INTERFACE`, `ENUM`,
 `FOR EACH`, `SELECT TYPE`, generics) — is
 [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md).
 
@@ -26,7 +27,8 @@ it on Windows or macOS.)
 12. [File Inclusion](#file-inclusion)
 13. [Go Package Integration](#go-package-integration)
 14. [Built-in Functions](#built-in-functions)
-15. [Keywords](#keywords)
+15. [Classic BASIC at a Glance](#classic-basic-at-a-glance)
+16. [Keywords](#keywords)
 
 ---
 
@@ -254,6 +256,8 @@ Assignment shorthand: `x += n`, `-=`, `*=`, `/=`, `x MOD= n`, `x <<= n`,
 | `OR` | Logical OR | `a OR b` |
 | `NOT` | Logical NOT | `NOT a` |
 | `XOR` | Logical XOR | `a XOR b` |
+| `EQV` | Both true or both false | `a EQV b` |
+| `IMP` | False only for true `IMP` false | `a IMP b` |
 
 ### String Operators
 
@@ -965,6 +969,29 @@ The runtime library provides these built-in functions:
 | `RmDir(path)` | Remove directory |
 | `ListDir(path)` | List directory contents |
 
+The classic statements, which raise a run-time error (53 File not found
+and its relatives) when they fail:
+
+| Statement | Description |
+|-----------|-------------|
+| `OPEN path FOR INPUT / OUTPUT / APPEND AS #n` | Text files: `PRINT #`, `WRITE #`, `INPUT #`, `LINE INPUT #`, `EOF(n)`, `CLOSE` |
+| `OPEN path FOR RANDOM AS #n LEN = size` | Records: `PUT #n, record, variable`, `GET #n, record, variable`, `FIELD` |
+| `OPEN path FOR BINARY AS #n` | Bytes: `PUT #n, position, variable`, `GET #n, position, variable` |
+| `SEEK #n, position`, `SEEK(n)`, `LOC(n)`, `LOF(n)` | Move, and ask where you are and how long the file is |
+| `INPUT$(count, #n)` | The next count characters |
+| `NAME old AS new`, `KILL pattern` | Rename; delete |
+| `MKDIR path`, `RMDIR path`, `CHDIR path`, `FILES [pattern]` | Folders |
+
+A record is a `TYPE` whose strings are fixed-length:
+
+```basic
+TYPE Entry
+    id AS INTEGER
+    title AS STRING * 20
+    scores(1 TO 3) AS INTEGER
+END TYPE
+```
+
 ### Formatted I/O Functions
 
 | Function | Description |
@@ -1052,6 +1079,49 @@ SUB Main()
     ENDIF
 END SUB
 ```
+
+---
+
+## Classic BASIC at a Glance
+
+Declarations the classic way (all optional — `DIM x AS INTEGER` always works):
+
+```basic
+DEFINT I-N                      ' names starting I to N are INTEGERs when DIMmed
+DIM i, count&, rate!, total#    ' & LONG, ! SINGLE, # DOUBLE, % INTEGER, $ STRING
+DIM a(1 TO 10) AS INTEGER       ' subscripts 1 to 10; LBOUND(a), UBOUND(a)
+DIM code AS STRING * 5          ' always five characters
+COMMON SHARED title$            ' the same as DIM SHARED
+total# = 1D+2 + 2.5! + 100&     ' D exponent; suffixes on numbers
+```
+
+Run-time errors the classic way:
+
+```basic
+ON ERROR GOTO Handler
+OPEN "missing.txt" FOR INPUT AS #1
+PRINT "carried on"
+END
+Handler:
+    PRINT "error"; ERR; "at line"; ERL
+    RESUME NEXT                 ' or RESUME (try again), RESUME label
+```
+
+Whole statements are guarded — not the condition of an IF or a loop — and
+the handler's label sits at the outer level of its routine. `ERROR n` raises
+an error; `ON ERROR GOTO 0` switches trapping off. `ONERR GOTO` is the
+lighter, Go-style tool: a test and a jump after a call that hands back an
+`ERROR`.
+
+Also there: `SUB name` with no brackets, `SUB name STATIC`, `DEF FN … END
+DEF`, `NEXT j, i`, `MID$(s$, i, n) = t$`, `LSET`, `RSET`, `MKI$`/`CVI` and
+family, `WRITE`, `LPRINT` (to standard error), `POS(0)`, `CSRLIN`, `WIDTH`,
+`VIEW PRINT`, `INPUT$(n)`, `SLEEP`, `SHELL "command"`, `ENVIRON`, `COMMAND$`,
+`CHAIN`, and `'$INCLUDE: 'file'`. Not there, by design: undeclared
+variables, `INKEY$`, graphics and sound, bitwise `AND`/`OR`, event trapping,
+`PEEK`/`POKE`. See "Coming from Classic BASIC" in
+[LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md) and the measured table in
+[CONFORMANCE.md](CONFORMANCE.md).
 
 ---
 

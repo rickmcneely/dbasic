@@ -1,6 +1,7 @@
 package lexer
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -14,7 +15,16 @@ type Lexer struct {
 	line         int      // current line number
 	column       int      // current column number
 	lines        []string // source lines for error reporting
+
+	// longNames are the names known to carry the LONG suffix (COUNT&,
+	// upper-cased with the &), so that `count&=5` and `Fact&(n)` are read
+	// as that name and not as a string join. See readTypeSuffix.
+	longNames map[string]bool
 }
+
+// longRoutine finds a FUNCTION or SUB whose name ends in the LONG suffix.
+// Such a name is usually called before the line that defines it.
+var longRoutine = regexp.MustCompile(`(?i)\b(?:FUNCTION|SUB)[ \t]+([A-Za-z_][A-Za-z0-9_]*)&`)
 
 // New creates a new Lexer for the given input
 func New(input string) *Lexer {
@@ -23,6 +33,14 @@ func New(input string) *Lexer {
 		line:   1,
 		column: 0,
 		lines:  strings.Split(input, "\n"),
+	}
+	if strings.Contains(input, "&") {
+		for _, m := range longRoutine.FindAllStringSubmatch(input, -1) {
+			if l.longNames == nil {
+				l.longNames = map[string]bool{}
+			}
+			l.longNames[strings.ToUpper(m[1])+"&"] = true
+		}
 	}
 	l.readChar()
 	return l
@@ -247,6 +265,7 @@ func (l *Lexer) NextToken() Token {
 		if isDigit(l.peekChar()) {
 			tok.Type = TOKEN_FLOAT
 			tok.Literal = l.readNumber()
+			tok.Literal += l.readNumberSuffix(tok.Literal)
 			return tok
 		}
 		// `...` variadic spread: three dots in a row.
@@ -312,6 +331,7 @@ func (l *Lexer) NextToken() Token {
 			return tok
 		} else if isDigit(l.ch) {
 			tok.Literal = l.readNumber()
+			tok.Literal += l.readNumberSuffix(tok.Literal)
 			if isFloatLiteral(tok.Literal) {
 				tok.Type = TOKEN_FLOAT
 			} else {
@@ -412,7 +432,100 @@ func isFloatLiteral(lit string) bool {
 			return false
 		}
 	}
-	return strings.ContainsAny(lit, ".eE")
+	// 1D+2 is the classic way to write a DOUBLE with an exponent, and a
+	// trailing ! or # makes any number a SINGLE or a DOUBLE: 7!, 3#.
+	return strings.ContainsAny(lit, ".eEdD!#")
+}
+
+// NumberText returns a number token's text without its classic type suffix
+// (10%, 100&, 2.5!, 3#) and with a D exponent respelled E, which is the
+// form strconv reads.
+func NumberText(lit string) string {
+	if n := len(lit); n > 1 {
+		switch lit[n-1] {
+		case '%', '&', '!', '#':
+			lit = lit[:n-1]
+		}
+	}
+	if len(lit) > 1 && lit[0] == '0' {
+		switch lit[1] {
+		case 'x', 'X', 'b', 'B', 'o', 'O':
+			return lit
+		}
+	}
+	if strings.ContainsAny(lit, "dD") {
+		lit = strings.NewReplacer("d", "e", "D", "e").Replace(lit)
+	}
+	return lit
+}
+
+// readNumberSuffix consumes a classic type suffix written straight after a
+// decimal number -- 10% (INTEGER), 100& (LONG), 2.5! (SINGLE), 3# (DOUBLE)
+// -- and returns it (or ""). The number's value is unchanged; ! and # make
+// it a fraction.
+func (l *Lexer) readNumberSuffix(lit string) string {
+	if len(lit) > 1 && lit[0] == '0' {
+		switch lit[1] {
+		case 'x', 'X', 'b', 'B', 'o', 'O':
+			return ""
+		}
+	}
+	switch l.ch {
+	case '!', '#':
+		ch := l.ch
+		l.readChar()
+		return string(ch)
+	case '%':
+		if l.peekChar() == '=' {
+			return ""
+		}
+		l.readChar()
+		return "%"
+	case '&':
+		if l.peekChar() != '=' && l.ampEndsOperand() {
+			l.readChar()
+			return "&"
+		}
+	}
+	return ""
+}
+
+// ampEndsOperand decides what an & written straight after a name or a
+// number is: the LONG type suffix (count&, 100&) or the operator that joins
+// strings (a&b, n&"x"). The cursor is on the &. It is the suffix when what
+// comes next could not be the right-hand side of a join: the end of the
+// statement, a closing bracket, a separator, an operator, or one of the
+// words that follow a value (TO, STEP, THEN ...).
+func (l *Lexer) ampEndsOperand() bool {
+	i := l.readPosition
+	if i < len(l.input) {
+		c := l.input[i]
+		if isLetter(c) || isDigit(c) || c == '"' || c == '(' || c == '.' || c == '&' || c == '_' {
+			return false
+		}
+	}
+	for i < len(l.input) && (l.input[i] == ' ' || l.input[i] == '\t' || l.input[i] == '\r') {
+		i++
+	}
+	if i >= len(l.input) {
+		return true
+	}
+	c := l.input[i]
+	switch c {
+	case '\n', ')', ',', ';', ':', '\'', '+', '*', '/', '\\', '^', '=', '<', '>', ']', '}':
+		return true
+	}
+	if isLetter(c) {
+		j := i
+		for j < len(l.input) && (isLetter(l.input[j]) || isDigit(l.input[j])) {
+			j++
+		}
+		switch strings.ToUpper(l.input[i:j]) {
+		case "TO", "STEP", "THEN", "AND", "OR", "XOR", "MOD", "ELSE", "GOTO", "GOSUB", "EQV", "IMP", "AS":
+			return true
+		}
+	}
+	return false
 }
 
 // readTypeSuffix consumes a classic BASIC type-suffix character directly
@@ -433,6 +546,32 @@ func (l *Lexer) readTypeSuffix(name string) string {
 		}
 		l.readChar()
 		return "#"
+	case '&':
+		// count& is a LONG. The & is also the operator that joins strings,
+		// so it is the suffix only where it could not be that -- or where
+		// the name has already been seen as a LONG.
+		if _, isKeyword := Keywords[strings.ToUpper(name)]; isKeyword {
+			return ""
+		}
+		key := strings.ToUpper(name) + "&"
+		if l.longNames[key] {
+			// A known LONG followed by text to join (n&"x", n&(a)) is still
+			// a join of something called n; everything else is the variable.
+			if c := l.peekChar(); c == '"' || c == '&' {
+				return ""
+			}
+			l.readChar()
+			return "&"
+		}
+		if l.peekChar() == '=' || !l.ampEndsOperand() {
+			return ""
+		}
+		if l.longNames == nil {
+			l.longNames = map[string]bool{}
+		}
+		l.longNames[key] = true
+		l.readChar()
+		return "&"
 	}
 	return ""
 }
@@ -544,7 +683,8 @@ func (l *Lexer) readNumber() string {
 	// Check for exponent
 	// An exponent only counts when digits actually follow, so a name that
 	// starts with e right after a number is left alone.
-	if l.ch == 'e' || l.ch == 'E' {
+	// (1D+2 is the same number written the classic way: D for a DOUBLE.)
+	if l.ch == 'e' || l.ch == 'E' || l.ch == 'd' || l.ch == 'D' {
 		next := l.peekChar()
 		signed := (next == '+' || next == '-') && l.readPosition+1 < len(l.input) && isDigit(l.input[l.readPosition+1])
 		if isDigit(next) || signed {

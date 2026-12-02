@@ -1,0 +1,79 @@
+' Classic BASIC conformance: WRITE and LPRINT, POS and CSRLIN, WIDTH and
+' VIEW PRINT, INPUT$(n), SLEEP with no time, the SHELL statement, COMMAND$,
+' ENVIRON, the file-system statements (old-style OPEN, NAME, KILL, CHDIR,
+' FILES), and the statements that are accepted and do nothing (CLEAR,
+' TRON, TROFF).
+'$DYNAMIC
+REM $STATIC
+
+DIM t$, col AS INTEGER, row AS INTEGER
+
+WRITE "text", 5, 2.5, "more"
+WRITE
+LPRINT "LPRINT goes to standard error"
+LPRINT USING "##.##"; 3.14159
+
+PRINT "abc";
+col = POS(0)
+PRINT
+PRINT "POS(0) after three characters: "; col
+row = CSRLIN
+PRINT "a line"
+PRINT "one PRINT moved CSRLIN down by "; CSRLIN - row
+LOCATE 5, 9
+row = CSRLIN : col = POS(0)
+PRINT
+PRINT "after LOCATE 5, 9: CSRLIN "; row; " POS "; col
+
+' typed characters, however many are asked for (Enter is CHR$(13))
+t$ = INPUT$(3)
+PRINT "INPUT$(3): ["; t$; "]"
+t$ = INPUT$(4)
+PRINT "INPUT$(4): ["; LEFT$(t$, 3); "] then code "; ASC(RIGHT$(t$, 1))
+SLEEP
+PRINT "SLEEP with no time waited for Enter"
+
+VIEW PRINT 2 TO 10
+VIEW PRINT
+WIDTH 80, 25
+WIDTH LPRINT 132
+PRINT
+PRINT "VIEW PRINT and WIDTH sent their codes"
+
+SHELL "echo SHELL shows what the command prints"
+ENVIRON "DBASIC_CONFORMANCE=set by ENVIRON"
+PRINT "ENVIRON: "; ENVIRON$("DBASIC_CONFORMANCE")
+PRINT "COMMAND$: ["; COMMAND$; "]"
+PRINT "FRE: "; FRE(0) >= 0
+CLEAR
+CLEAR , , 2000
+TRON
+TROFF
+PRINT "CLEAR, TRON and TROFF are accepted"
+
+' files and folders
+OPEN "O", #1, "old.txt"
+PRINT #1, "written the old way"
+CLOSE #1
+OPEN "I", 1, "old.txt"
+LINE INPUT #1, t$
+CLOSE #1
+PRINT "old-style OPEN: "; t$
+NAME "old.txt" AS "new.txt"
+PRINT "NAME: "; FileExists("old.txt"); " "; FileExists("new.txt")
+MKDIR "work"
+CHDIR "work"
+OPEN "b.txt" FOR OUTPUT AS #1 : CLOSE #1
+OPEN "a.txt" FOR OUTPUT AS #1 : CLOSE #1
+OPEN "c.dat" FOR OUTPUT AS #1 : CLOSE #1
+PRINT "FILES:"
+FILES
+PRINT "FILES ""*.txt"":"
+FILES "*.txt"
+KILL "*.txt"
+PRINT "KILL ""*.txt"" left: "; FileExists("a.txt"); " "; FileExists("c.dat")
+KILL "c.dat"
+CHDIR ".."
+RMDIR "work"
+KILL "new.txt"
+PRINT "CHDIR, RMDIR, KILL: "; DirExists("work"); " "; FileExists("new.txt")

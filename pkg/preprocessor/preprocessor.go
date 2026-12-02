@@ -115,6 +115,10 @@ func (p *Preprocessor) Process(filename string) (*Result, error) {
 }
 
 // processFile reads and processes a single file, recursively handling includes.
+// metaIncludeRe matches the QuickBASIC metacommand '$INCLUDE: 'file' (or
+// REM $INCLUDE: 'file'). It is an INCLUDE, with the same rules.
+var metaIncludeRe = regexp.MustCompile(`(?i)^\s*(?:'|REM\s)\s*\$INCLUDE\s*:\s*'([^']+)'\s*$`)
+
 func (p *Preprocessor) processFile(filename string, depth int) (string, error) {
 	const maxDepth = 100 // Prevent infinite recursion
 
@@ -163,8 +167,13 @@ func (p *Preprocessor) processFile(filename string, depth int) (string, error) {
 		commentedOut := inBlockComment
 		inBlockComment = blockCommentStateAfter(line, inBlockComment)
 
-		// Check for INCLUDE directive
-		if matches := includeRe.FindStringSubmatch(line); matches != nil && !commentedOut {
+		// Check for INCLUDE directive, or the classic metacommand that
+		// means the same and is written inside a comment: '$INCLUDE: 'file'
+		matches := includeRe.FindStringSubmatch(line)
+		if matches == nil {
+			matches = metaIncludeRe.FindStringSubmatch(line)
+		}
+		if matches != nil && !commentedOut {
 			includePath := matches[1]
 
 			// Resolve the include path relative to the current file

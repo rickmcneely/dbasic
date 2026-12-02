@@ -124,7 +124,13 @@ func formatTokens(tokens []lexer.Token) string {
 		case lexer.TOKEN_ENDIF:
 			popKind(bkIf)
 		case lexer.TOKEN_NEXT:
+			// NEXT j, i closes a loop for each name.
 			popKind(bkFor)
+			for _, t := range sigTokens(line) {
+				if t.Type == lexer.TOKEN_COMMA {
+					popKind(bkFor)
+				}
+			}
 		case lexer.TOKEN_WEND:
 			popKind(bkWhile)
 		case lexer.TOKEN_LOOP:
@@ -172,7 +178,12 @@ func formatTokens(tokens []lexer.Token) string {
 			pendingBlank = false
 		}
 		writeIndent(&out, renderIndent)
-		out.WriteString(renderTokens(line))
+		rendered := renderTokens(line)
+		if lead.Type == lexer.TOKEN_IDENT && isDefType(lead.Literal) {
+			// DEFINT A-Z: a range of letters, not a subtraction.
+			rendered = strings.ReplaceAll(rendered, " - ", "-")
+		}
+		out.WriteString(rendered)
 		out.WriteString("\n")
 		haveOutput = true
 
@@ -186,6 +197,20 @@ func formatTokens(tokens []lexer.Token) string {
 			if (word == "INTERFACE" || word == "ENUM") && len(sigTokens(line)) == 2 &&
 				leadIdx+1 < len(line) && isNameToken(line[leadIdx+1].Type) {
 				stack = append(stack, bkDecl)
+			}
+			// DEF FNname(x) with no `=` on the line opens the long form,
+			// which runs to END DEF.
+			if sig := sigTokens(line); word == "DEF" && len(sig) > 1 && len(sig[1].Literal) > 2 &&
+				strings.EqualFold(sig[1].Literal[:2], "FN") {
+				long := true
+				for _, t := range sig {
+					if t.Type == lexer.TOKEN_ASSIGN {
+						long = false
+					}
+				}
+				if long {
+					stack = append(stack, bkSub)
+				}
 			}
 		case lexer.TOKEN_SUB, lexer.TOKEN_FUNCTION:
 			// Inside an INTERFACE these lines are signatures, not bodies.
@@ -226,6 +251,15 @@ func formatTokens(tokens []lexer.Token) string {
 	}
 
 	return out.String()
+}
+
+// isDefType reports whether a word is DEFINT or one of its relatives.
+func isDefType(word string) bool {
+	switch strings.ToUpper(word) {
+	case "DEFINT", "DEFLNG", "DEFSNG", "DEFDBL", "DEFSTR":
+		return true
+	}
+	return false
 }
 
 // sigTokens returns a line's tokens without its comments.
@@ -403,7 +437,10 @@ func renderTokens(line []lexer.Token) string {
 			}
 			// An empty comment (a spacer line in a comment block) is just
 			// the apostrophe, with no space trailing after it.
-			if t.Literal != "" {
+			// A metacommand keeps its shape: '$INCLUDE: 'file'
+			if strings.HasPrefix(t.Literal, "$") {
+				sb.WriteString(t.Literal)
+			} else if t.Literal != "" {
 				sb.WriteString(" " + t.Literal)
 			}
 			continue

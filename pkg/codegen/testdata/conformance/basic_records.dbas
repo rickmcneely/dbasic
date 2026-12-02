@@ -1,0 +1,108 @@
+' Classic BASIC conformance: fixed-length strings, arrays inside a TYPE,
+' RANDOM and BINARY files with GET and PUT, FIELD, MKI$ / CVI and family,
+' LOF, LOC, SEEK, INPUT$(n, #f), and EOF on a record file.
+
+CONST NameLen = 8
+
+' --- fixed-length strings
+DIM code AS STRING * 5
+PRINT "STRING * 5 starts as spaces: ["; code; "] "; LEN(code)
+code = "ab"
+PRINT "padded: ["; code; "]"
+code = "abcdefgh"
+PRINT "cut:    ["; code; "]"
+code = code + "!"
+PRINT "still five: ["; code; "] "; LEN(code)
+DIM tags(1 TO 2) AS STRING * 3
+tags(2) = "x"
+PRINT "an array of them: ["; tags(1); "] ["; tags(2); "]"
+
+' --- a record with a fixed-length string and an array in it
+TYPE Account
+    id AS INTEGER
+    owner AS STRING * NameLen
+    balance AS DOUBLE
+    marks(1 TO 3) AS INTEGER
+    limit AS LONG
+END TYPE
+DIM acct AS Account, back AS Account, dup AS Account, i AS INTEGER
+PRINT "a record's string: ["; acct.owner; "] "; LEN(acct.owner)
+acct.marks(3) = 9
+dup = acct
+dup.marks(3) = 1
+PRINT "arrays in a TYPE: "; acct.marks(3); " "; dup.marks(3); " "; LBOUND(acct.marks); " TO "; UBOUND(acct.marks)
+
+' --- RANDOM: one record after another, each the same length
+OPEN "accounts.dat" FOR RANDOM AS #1 LEN = 28
+FOR i = 1 TO 3
+    acct.id = i * 10
+    acct.owner = "owner" + STR$(i)
+    acct.balance = i * 1.5
+    acct.marks(2) = i
+    acct.limit = 100000 * i
+    PUT #1, i, acct
+NEXT
+PRINT "LOF "; LOF(1); " LOC "; LOC(1); " SEEK "; SEEK(1)
+GET #1, 2, back
+PRINT "GET #1, 2: "; back.id; " ["; back.owner; "] "; back.balance; " "; back.marks(2); " "; back.limit
+GET #1, , back
+PRINT "the next one: "; back.id; " EOF "; EOF(1)
+back.id = 15
+PUT #1, 1, back
+GET #1, 1, acct
+PRINT "rewritten in place: "; acct.id; " ["; acct.owner; "] LOF still "; LOF(1)
+SEEK #1, 3
+GET #1, , back
+PRINT "SEEK #1, 3 then GET: "; back.id
+GET #1, , back
+PRINT "one past the last reads as zeros: "; back.id; " "; back.balance; " EOF "; EOF(1)
+CLOSE #1
+
+' --- BINARY: bytes, wherever you say
+DIM n AS INTEGER, l AS LONG, d AS DOUBLE, f AS SINGLE, s AS STRING * 5, t$
+OPEN "raw.bin" FOR BINARY AS #2
+n = 258 : l = 70000 : d = 2.5 : f = 0.5 : s = "hey"
+PUT #2, 1, n
+PUT #2, , l
+PUT #2, , d
+PUT #2, , f
+PUT #2, , s
+PRINT "BINARY: 2 + 4 + 8 + 4 + 5 bytes = "; LOF(2)
+n = 0 : l = 0 : d = 0 : f = 0 : s = ""
+GET #2, 1, n
+GET #2, , l
+GET #2, , d
+GET #2, , f
+GET #2, , s
+PRINT "read back: "; n; " "; l; " "; d; " "; f; " ["; s; "]"
+SEEK #2, 1
+t$ = INPUT$(2, #2)
+PRINT "INPUT$(2, #2): "; ASC(t$); " "; ASC(MID$(t$, 2, 1)); " SEEK is now "; SEEK(2)
+PRINT "EOF after reading what is there: "; EOF(2)
+GET #2, 23, s
+PRINT "the last byte and past the end: "; ASC(s); " "; ASC(MID$(s, 2, 1)); " EOF "; EOF(2)
+CLOSE #2
+
+' --- FIELD: the record laid out over string variables (and the old OPEN)
+DIM nm$, amt$
+OPEN "R", #3, "field.dat", 12
+FIELD #3, 8 AS nm$, 4 AS amt$
+LSET nm$ = "Ann"
+RSET amt$ = MKL$(1234)
+PUT #3, 1
+LSET nm$ = "Bob"
+LSET amt$ = MKL$(-5)
+PUT #3, 2
+GET #3, 1
+PRINT "FIELD record 1: ["; nm$; "] "; CVL(amt$)
+GET #3, 2
+PRINT "FIELD record 2: ["; nm$; "] "; CVL(amt$); " of "; LOF(3) \ 12
+CLOSE #3
+
+' --- numbers as the bytes a record holds them in
+PRINT "MKI$/CVI: "; CVI(MKI$(-2)); " MKL$/CVL: "; CVL(MKL$(123456)); " MKS$/CVS: "; CVS(MKS$(1.5)); " MKD$/CVD: "; CVD(MKD$(0.1))
+PRINT "lengths: "; LEN(MKI$(1)); " "; LEN(MKL$(1)); " "; LEN(MKS$(1)); " "; LEN(MKD$(1)); " low byte first: "; ASC(MKI$(258)); " "; ASC(MID$(MKI$(258), 2, 1))
+
+KILL "accounts.dat"
+KILL "raw.bin"
+KILL "field.dat"

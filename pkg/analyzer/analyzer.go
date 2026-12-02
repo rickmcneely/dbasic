@@ -47,6 +47,10 @@ type Analyzer struct {
 	// dotImport is set when the program has an `IMPORT . "pkg"`: a name the
 	// program does not define may then come from that package.
 	dotImport bool
+
+	// said holds the messages already reported, for the checks that are
+	// reached more than once for the same piece of source.
+	said map[string]bool
 }
 
 // New creates a new Analyzer
@@ -256,6 +260,8 @@ func (a *Analyzer) registerBuiltins() {
 	a.addBuiltin("Erase", []*Type{AnyType}, []*Type{})
 	// IIf(condition, a, b) picks a or b. Its result has the type of a.
 	a.addBuiltin("IIf", []*Type{BooleanType, AnyType, AnyType}, []*Type{AnyType})
+
+	a.registerClassicBuiltins()
 }
 
 // builtinNames is every name registered by registerBuiltins, in the order
@@ -784,7 +790,11 @@ func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 				return AnyType
 			}
 		}
-		return NewSliceType(elemType)
+		t := NewSliceType(elemType)
+		if spec.BasicArray {
+			a.recordArrayBounds(spec, t)
+		}
+		return t
 	}
 
 	// Check for external Go type (package.Type syntax)
@@ -807,6 +817,18 @@ func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 	if declared, ok := a.typeParams[strings.ToUpper(spec.Name)]; ok {
 		spec.Name = declared
 		return &Type{Kind: TypeAny, Name: declared}
+	}
+
+	// STRING * 20: always exactly that many characters.
+	if spec.FixedLen != nil {
+		n, ok := a.constInt(spec.FixedLen)
+		if !ok || n < 1 {
+			a.errorOnce(spec.Token.Line, "the length of a fixed-length string must be a whole number of 1 or more, known when compiling",
+				"write STRING * 20, or STRING * NameLen where NameLen is a CONST")
+			return StringType
+		}
+		spec.FixedLenValue = n
+		return &Type{Kind: TypeString, Name: "STRING", FixedLen: n}
 	}
 
 	// A program's own type wins over a built-in of the same name, except
@@ -838,10 +860,13 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 	case *parser.DimStatement:
 		a.analyzeDimStatement(s)
 	case *parser.ReDimStatement:
-		// REDIM resizes an existing slice; verify the name resolves.
-		if a.resolveName(s.Name.Value) == nil {
-			a.error(s.Token.Line, "REDIM target %s was not declared (use DIM %s() AS T first)", s.Name.Value, s.Name.Value)
-		}
+		a.analyzeReDimStatement(s)
+	case *parser.ResumeStatement:
+		// Its label is checked for the routine as a whole (checkLabels).
+	case *parser.RecordIOStatement:
+		a.analyzeRecordIO(s)
+	case *parser.FieldStatement:
+		a.analyzeFieldStatement(s)
 	case *parser.LetStatement:
 		a.analyzeLetStatement(s)
 	case *parser.ConstStatement:
@@ -946,6 +971,17 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 			a.error(s.Token.Line, "OPEN needs the file name as a STRING, got %s", t.String())
 		}
 		a.analyzeExpression(s.FileNum)
+		if s.ModeExpr != nil {
+			if t := a.analyzeExpression(s.ModeExpr); t.Kind != TypeString && t.Kind != TypeAny {
+				a.errorWithHint(s.Token.Line, "OPEN needs FOR and a mode after the file name",
+					"use: OPEN name FOR INPUT AS #1  (or the old form OPEN \"I\", #1, name)")
+			}
+		}
+		if s.RecLen != nil {
+			if t := a.analyzeExpression(s.RecLen); !t.IsNumeric() && t.Kind != TypeAny {
+				a.error(s.Token.Line, "the record length of OPEN must be a number, got %s", t.String())
+			}
+		}
 	case *parser.CloseStatement:
 		for _, n := range s.FileNums {
 			a.analyzeExpression(n)
@@ -1000,6 +1036,11 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 	}
 	if len(stmt.Dims) == 0 && stmt.ArraySize != nil {
 		a.analyzeExpression(stmt.ArraySize)
+	}
+	for _, lo := range stmt.Lowers {
+		if lo != nil {
+			a.analyzeExpression(lo)
+		}
 	}
 
 	// `DIM x = value` takes its type from the value.
@@ -1117,6 +1158,9 @@ func (a *Analyzer) analyzeConstStatement(stmt *parser.ConstStatement) {
 }
 
 func (a *Analyzer) analyzeAssignmentStatement(stmt *parser.AssignmentStatement) {
+	if a.analyzeMidAssignment(stmt) {
+		return
+	}
 	leftType := a.analyzeExpression(stmt.Left)
 	rightType := a.analyzeExpression(stmt.Value)
 
@@ -1747,7 +1791,7 @@ func (a *Analyzer) analyzeLabelStatement(stmt *parser.LabelStatement) {
 // function; handler functions may be defined elsewhere in the file), so
 // the only check here is that the target identifier shape is sane.
 func (a *Analyzer) analyzeOnErrStatement(stmt *parser.OnErrStatement) {
-	if stmt.Action != parser.OnErrClear && stmt.Target == nil {
+	if stmt.Action != parser.OnErrClear && stmt.Action != parser.OnErrResumeNext && stmt.Target == nil {
 		a.error(stmt.Token.Line, "ONERR target is missing")
 	}
 }
@@ -2114,8 +2158,14 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 		return StringType
 
 	case "MOD":
-		if !leftType.IsInteger() || !rightType.IsInteger() {
-			a.error(expr.Token.Line, "MOD requires integer operands")
+		// A fractional operand is rounded to a whole number first, as in
+		// classic BASIC: 7.5 MOD 2 is 8 MOD 2.
+		loose := func(t *Type) bool { return t.IsNumeric() || t.Kind == TypeAny || t.Kind == TypeExternal }
+		if !loose(leftType) || !loose(rightType) {
+			a.error(expr.Token.Line, "MOD requires numeric operands")
+		}
+		if leftType.IsInteger() && rightType.IsInteger() {
+			return PromoteNumeric(leftType, rightType)
 		}
 		return IntegerType
 
@@ -2128,7 +2178,7 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 	case "=", "<>", "<", ">", "<=", ">=":
 		return BooleanType
 
-	case "AND", "OR", "XOR":
+	case "AND", "OR", "XOR", "EQV", "IMP":
 		// Allow boolean (canonical) or numeric/any/external operands.
 		// Numeric operands use truthiness (0 = false); codegen wraps them.
 		if !logicalOperandOK(leftType) || !logicalOperandOK(rightType) {
@@ -2175,6 +2225,15 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 		// back. Anything else is Go's business -- analyze the arguments but
 		// don't check types.
 		method := a.memberMethod(mem, len(call.Arguments))
+		// rec.scores(3): brackets after a field that is an array pick an
+		// element, as they do after an array variable.
+		if method == nil && len(call.Arguments) > 0 {
+			if ft := a.arrayFieldType(mem); ft != nil {
+				call.IsIndex = true
+				a.info.ExprTypes[mem] = ft
+				return a.subscriptType(call, ft, mem.Member.Value)
+			}
+		}
 		for _, arg := range call.Arguments {
 			a.analyzeExpression(arg)
 		}
@@ -2200,37 +2259,7 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 			call.IsIndex = true
 			ident.Value = sym.Name
 			a.info.ExprTypes[ident] = sym.Type
-			t := sym.Type
-			for _, arg := range call.Arguments {
-				argType := a.analyzeExpression(arg)
-				if !indexableKind(t) {
-					a.error(call.Token.Line, "too many subscripts for %s", sym.Name)
-					return AnyType
-				}
-				switch t.Kind {
-				case TypeMap:
-					if t.KeyType != nil && !t.KeyType.IsCompatibleWith(argType) {
-						a.error(call.Token.Line, "map key type mismatch: expected %s, got %s", t.KeyType.String(), argType.String())
-					}
-					t = t.ElementType
-				case TypeJSON:
-					t = AnyType
-				case TypeString, TypeBytes:
-					if !argType.IsNumeric() && argType.Kind != TypeAny {
-						a.error(call.Token.Line, "array index must be a number")
-					}
-					t = ByteType
-				default:
-					if !argType.IsNumeric() && argType.Kind != TypeAny {
-						a.error(call.Token.Line, "array index must be a number")
-					}
-					t = t.ElementType
-				}
-				if t == nil {
-					t = AnyType
-				}
-			}
-			return t
+			return a.subscriptType(call, sym.Type, sym.Name)
 		}
 
 		// Celsius(x), Names(list): converting to one of the program's own
@@ -2279,6 +2308,7 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 		}
 
 		// The built-ins whose shape a plain signature cannot describe.
+		written := ident.Value
 		if sym == nil {
 			sym = a.builtinBySuffix(ident.Value)
 			if sym != nil {
@@ -2302,6 +2332,30 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 					return PromoteNumeric(t, other)
 				}
 				return t
+			case "UBound", "LBound":
+				// UBOUND(a, 2): the bound of the second subscript.
+				if len(call.Arguments) == 2 {
+					ident.Value = sym.Name
+					a.analyzeExpression(call.Arguments[0])
+					a.analyzeExpression(call.Arguments[1])
+					if n, ok := a.constInt(call.Arguments[1]); !ok || n < 1 {
+						a.errorWithHint(call.Token.Line, "the second argument of %s says which subscript, counting from 1, as a plain number",
+							"for example UBOUND(grid, 2)", strings.ToUpper(sym.Name))
+					}
+					return IntegerType
+				}
+			case "Input":
+				// INPUT$(n) and INPUT$(n, #file) read that many characters.
+				if strings.EqualFold(written, "INPUT$") && len(call.Arguments) >= 1 && len(call.Arguments) <= 2 {
+					first := a.analyzeExpression(call.Arguments[0])
+					if first.IsNumeric() || len(call.Arguments) == 2 {
+						ident.Value = "InputChars"
+						if len(call.Arguments) == 2 {
+							a.analyzeExpression(call.Arguments[1])
+						}
+						return StringType
+					}
+				}
 			case "Mid":
 				// MID$(s, start) runs to the end of the string.
 				if len(call.Arguments) == 2 {

@@ -227,9 +227,12 @@ func (p *Parser) parseOnStatement() Statement {
 	if p.peekTokenIs(lexer.TOKEN_ERROR_TYPE) {
 		p.nextToken() // ERROR
 		if p.peekIsWord("RESUME") {
-			p.errorAt(p.peekToken, "ON ERROR RESUME NEXT is not supported",
-				"errors are values in DBasic: check them, or use ON ERROR GOTO label")
-			return nil
+			// ON ERROR RESUME NEXT: carry on after any statement that fails.
+			p.nextToken()
+			if !p.expectPeek(lexer.TOKEN_NEXT) {
+				return nil
+			}
+			return &OnErrStatement{Token: tok, Action: OnErrResumeNext, Classic: true}
 		}
 		// What follows is exactly an ONERR statement.
 		stmt := p.parseOnErrStatement()
@@ -237,7 +240,20 @@ func (p *Parser) parseOnStatement() Statement {
 			return nil
 		}
 		stmt.Token = tok
+		stmt.Classic = true
 		return stmt
+	}
+	// ON TIMER(n) GOSUB, ON KEY(n) GOSUB ...: event trapping.
+	for _, event := range []string{"TIMER", "KEY", "PEN", "PLAY", "STRIG", "COM", "UEVENT"} {
+		if p.peekIsWord(event) {
+			p.errorAt(p.peekToken, "ON "+event+" (event trapping) is not supported",
+				"a compiled program has no interpreter looking for events between statements; "+
+					"start a goroutine with SPAWN and wait in it with time.Sleep or a time.Ticker")
+			for !isStmtEnd(p.peekToken.Type) {
+				p.nextToken()
+			}
+			return nil
+		}
 	}
 
 	stmt := &OnGotoStatement{Token: tok}
@@ -345,33 +361,6 @@ func (p *Parser) parseSwapStatement() Statement {
 	return &MultiAssignmentStatement{Token: tok, Targets: []Expression{a, b}, Values: []Expression{b, a}}
 }
 
-// parseOpenStatement parses `OPEN path FOR INPUT|OUTPUT|APPEND AS #n`.
-func (p *Parser) parseOpenStatement() Statement {
-	stmt := &OpenStatement{Token: p.curToken}
-	p.nextToken()
-	stmt.Path = p.parseExpression(LOWEST)
-	if !p.expectPeek(lexer.TOKEN_FOR) {
-		return nil
-	}
-	p.nextToken()
-	stmt.Mode = strings.ToUpper(p.curToken.Literal)
-	switch stmt.Mode {
-	case "INPUT", "OUTPUT", "APPEND":
-	default:
-		p.errorAt(p.curToken, "unknown file mode: "+p.curToken.Literal, "use FOR INPUT, FOR OUTPUT or FOR APPEND")
-		return nil
-	}
-	if !p.expectPeek(lexer.TOKEN_AS) {
-		return nil
-	}
-	if p.peekTokenIs(lexer.TOKEN_HASH) {
-		p.nextToken()
-	}
-	p.nextToken()
-	stmt.FileNum = p.parseExpression(LOWEST)
-	return stmt
-}
-
 // parseCloseStatement parses `CLOSE`, `CLOSE #1` and `CLOSE #1, #2`.
 func (p *Parser) parseCloseStatement() Statement {
 	stmt := &CloseStatement{Token: p.curToken}
@@ -414,6 +403,10 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 	end := isStmtEnd(p.peekToken.Type)
 	operand := p.peekIsOperand()
 	name := p.isIdentLike(p.peekToken.Type)
+
+	if stmt, handled := p.parseClassicStatement2(end, operand, name); handled {
+		return stmt, true
+	}
 
 	switch strings.ToUpper(tok.Literal) {
 	case "INTERFACE":
@@ -475,7 +468,8 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 			return p.parseCloseStatement(), true
 		}
 	case "WRITE":
-		if p.peekTokenIs(lexer.TOKEN_HASH) {
+		// WRITE #n, a, b to a file; WRITE a, b to the screen.
+		if p.peekTokenIs(lexer.TOKEN_HASH) || (!p.userRoutines["WRITE"] && (operand || (end && !p.labelShape()))) {
 			stmt := p.parsePrintStatement()
 			if stmt != nil {
 				stmt.IsWrite = true
@@ -537,6 +531,10 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 			ms := &InfixExpression{Token: tok, Operator: "*", Left: secs, Right: intLit(tok, 1000)}
 			return callStmt(tok, "Sleep", ms), true
 		}
+		// SLEEP on its own waits for a key.
+		if end && !p.userRoutines["SLEEP"] && !p.labelShape() {
+			return callStmt(tok, "SleepKey"), true
+		}
 	case "ERASE":
 		if name {
 			p.nextToken()
@@ -559,7 +557,12 @@ func (p *Parser) parseDefFn() Statement {
 	p.nextToken()
 	stmt.Name = &Identifier{Token: p.curToken, Value: p.curToken.Literal}
 
-	double := func(tok lexer.Token) *TypeSpec { return &TypeSpec{Token: tok, Name: "DOUBLE"} }
+	double := func(tok lexer.Token) *TypeSpec {
+		if t := p.implicitType(tok); t != nil {
+			return t
+		}
+		return &TypeSpec{Token: tok, Name: "DOUBLE"}
+	}
 	if p.peekTokenIs(lexer.TOKEN_LPAREN) {
 		p.nextToken()
 		for !p.peekTokenIs(lexer.TOKEN_RPAREN) {
@@ -593,6 +596,14 @@ func (p *Parser) parseDefFn() Statement {
 		ret = double(stmt.Name.Token)
 	}
 	stmt.ReturnTypes = []*TypeSpec{ret}
+
+	// DEF FNname(x) with nothing after it begins the long form, which runs
+	// to END DEF and sets its result by assigning to its name.
+	if isStmtEnd(p.peekToken.Type) {
+		p.nextToken()
+		stmt.Body = p.parseDefBody(stmt)
+		return stmt
+	}
 
 	if !p.expectPeek(lexer.TOKEN_ASSIGN) {
 		return nil
@@ -801,9 +812,7 @@ func (p *Parser) parseForEach(tok lexer.Token) Statement {
 
 	p.nextToken()
 	stmt.Body = p.parseBlockStatement(lexer.TOKEN_NEXT)
-	if p.isIdentLike(p.peekToken.Type) {
-		p.nextToken() // optional variable name after NEXT
-	}
+	p.finishNext()
 	return stmt
 }
 
@@ -967,6 +976,8 @@ func suffixType(tok lexer.Token) *TypeSpec {
 		t = "DOUBLE"
 	case '!':
 		t = "SINGLE"
+	case '&':
+		t = "LONG"
 	default:
 		return nil
 	}
@@ -1016,22 +1027,11 @@ func (p *Parser) finishDimList(tok lexer.Token, isStatic bool) Statement {
 				emptyParens = true // DIM xs() AS T: a list with nothing in it yet
 				p.nextToken()
 			} else {
-				for {
-					p.nextToken()
-					size := p.parseExpression(LOWEST)
-					if size == nil {
-						return nil
-					}
-					d.Dims = append(d.Dims, size)
-					if !p.peekTokenIs(lexer.TOKEN_COMMA) {
-						break
-					}
-					p.nextToken()
-				}
-				d.ArraySize = d.Dims[0]
-				if !p.expectPeek(lexer.TOKEN_RPAREN) {
+				var ok bool
+				if d.Dims, d.Lowers, ok = p.parseBounds(); !ok {
 					return nil
 				}
+				d.ArraySize = d.Dims[0]
 			}
 		}
 
@@ -1075,6 +1075,9 @@ func (p *Parser) finishDimList(tok lexer.Token, isStatic bool) Statement {
 	for _, d := range decls {
 		if d.Type == nil {
 			d.Type = suffixType(d.Name.Token)
+		}
+		if d.Type == nil && d.Value == nil {
+			d.Type = p.implicitType(d.Name.Token) // DEFINT A-Z and its relatives
 		}
 		if d.Type == nil && d.Value == nil {
 			p.errorAt(d.Name.Token, "DIM "+d.Name.Value+" needs a type",

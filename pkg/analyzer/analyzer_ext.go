@@ -338,8 +338,15 @@ func (a *Analyzer) dimType(stmt *parser.DimStatement) *Type {
 	if dims == 0 && stmt.ArraySize != nil {
 		dims = 1
 	}
-	for i := 0; i < dims; i++ {
+	// The first bound written is the outermost list, so the type is built
+	// from the last bound inward. DIM a(1 TO 10): the list starts at 1.
+	for i := dims - 1; i >= 0; i-- {
 		t = NewSliceType(t)
+		if i < len(stmt.Lowers) && stmt.Lowers[i] != nil {
+			if lo, ok := a.lowerBound(stmt.Token.Line, stmt.Name.Value, stmt.Lowers[i]); ok {
+				t.Lower, t.HasLower = lo, true
+			}
+		}
 	}
 	return t
 }
@@ -356,6 +363,10 @@ func (a *Analyzer) checkLabels(body *parser.BlockStatement) {
 		line        int
 	}
 	var refs []ref
+	// traps is set when the routine handles run-time errors the classic
+	// way, with ON ERROR GOTO or a RESUME. Its handlers are then lifted out
+	// of the routine like GOSUB subroutines, and have the same rule.
+	traps := false
 	parser.Inspect(body, func(n parser.Node) bool {
 		switch s := n.(type) {
 		case *parser.FunctionLiteral:
@@ -376,7 +387,16 @@ func (a *Analyzer) checkLabels(body *parser.BlockStatement) {
 			}
 		case *parser.OnErrStatement:
 			if s.Action == parser.OnErrGoto && s.Target != nil {
-				refs = append(refs, ref{"ONERR GOTO", s.Target.Value, s.Token.Line})
+				verb := "ONERR GOTO"
+				if s.Classic {
+					verb, traps = "ON ERROR GOTO", true
+				}
+				refs = append(refs, ref{verb, s.Target.Value, s.Token.Line})
+			}
+		case *parser.ResumeStatement:
+			traps = true
+			if s.Kind == parser.ResumeLabel {
+				refs = append(refs, ref{"RESUME", s.Label, s.Token.Line})
 			}
 		}
 		return true
@@ -399,6 +419,10 @@ func (a *Analyzer) checkLabels(body *parser.BlockStatement) {
 		case strings.HasSuffix(r.verb, "GOSUB") && !outer[key]:
 			a.errorWithHint(r.line, "%s %s: the subroutine's label is inside an IF or a loop",
 				"move the subroutine (label through RETURN) out to the end of the routine",
+				r.verb, r.label)
+		case traps && strings.HasPrefix(r.verb, "ON") && !outer[key]:
+			a.errorWithHint(r.line, "%s %s: the error handler's label is inside an IF or a loop",
+				"move the handler (label through RESUME) out to the end of the routine",
 				r.verb, r.label)
 		}
 	}

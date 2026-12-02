@@ -78,6 +78,12 @@ type Generator struct {
 	loopUserLabel   map[parser.Statement]string
 	loopLabelNames  map[string]bool
 	continuedLabels map[string]bool
+
+	// Run-time error trapping (see codegen_classic.go). trap is non-nil
+	// while a routine that handles errors the classic way is generated.
+	trap *trapState
+	// toPrinter is set while an LPRINT is generated.
+	toPrinter bool
 }
 
 // SetTestMode enables test-runner output: instead of calling Main(),
@@ -267,11 +273,16 @@ func (g *Generator) Generate() string {
 	// A PRINT of plain text is emitted as a bare fmt.Println. If the program
 	// also prints through the column-tracking helper, those plain lines must
 	// tell it the cursor is back at the left margin.
-	if g.runtimeFuncs["dbPrint"] {
-		body = strings.ReplaceAll(body, fastPrintMark, "; dbPrintCol = 0")
-	} else {
-		body = strings.ReplaceAll(body, fastPrintMark, "")
+	// (And, if the program asks CSRLIN where the cursor is, that it has
+	// moved down a row.)
+	mark := ""
+	if g.runtimeFuncs["dbPrint"] || g.runtimeFuncs["Pos"] {
+		mark = "; dbPrintCol = 0"
 	}
+	if g.runtimeFuncs["CsrLin"] {
+		mark += "; dbPrintRow++"
+	}
+	body = strings.ReplaceAll(body, fastPrintMark, mark)
 
 	// Now the header, with everything the body turned out to need.
 	g.output = strings.Builder{}
@@ -1442,8 +1453,8 @@ func (g *Generator) generateTypeStatement(stmt *parser.TypeStatement) {
 	for _, field := range stmt.Fields {
 		fieldName := g.toGoIdent(field.Name.Value)
 		fieldType := g.typeSpecToGo(field.Type)
-		if field.Tag != "" {
-			g.writeLine(fmt.Sprintf("%s %s `%s`", fieldName, fieldType, field.Tag))
+		if tag := g.fieldTag(field); tag != "" {
+			g.writeLine(fmt.Sprintf("%s %s `%s`", fieldName, fieldType, tag))
 		} else {
 			g.writeLine(fmt.Sprintf("%s %s", fieldName, fieldType))
 		}
@@ -1527,6 +1538,10 @@ func (g *Generator) generateGlobalDecl(stmt *parser.DimStatement) {
 		g.writeLine(fmt.Sprintf("%s = %s{}", varName, goType))
 		return
 	}
+	if init := g.dimInit(stmt); init != "" {
+		g.writeLine(fmt.Sprintf("%s %s = %s", varName, goType, init))
+		return
+	}
 	g.writeLine(fmt.Sprintf("%s %s", varName, goType))
 }
 
@@ -1553,9 +1568,9 @@ func (g *Generator) generateDimStatement(stmt *parser.DimStatement) {
 		// work it out.
 		g.writeLine(fmt.Sprintf("%s = %s", varName, g.exprToGo(stmt.Value)))
 	case len(bounds) > 0:
-		g.writeLine(fmt.Sprintf("%s = %s", varName, g.makeArray(g.typeSpecToGo(stmt.Type), bounds)))
+		g.writeLine(fmt.Sprintf("%s = %s", varName, g.dimArray(stmt)))
 	case stmt.Value != nil:
-		value := g.convertTo(g.typeFromTypeSpec(stmt.Type), stmt.Value, g.exprToGo(stmt.Value))
+		value := g.fixedTo(g.typeFromTypeSpec(stmt.Type), g.convertTo(g.typeFromTypeSpec(stmt.Type), stmt.Value, g.exprToGo(stmt.Value)))
 		g.writeLine(fmt.Sprintf("%s %s = %s", varName, g.typeSpecToGo(stmt.Type), value))
 	default:
 		// Maps are created ready to write to, so a write does not panic on
@@ -1799,6 +1814,14 @@ func stmtLine(stmt parser.Statement) int {
 
 func (g *Generator) generateStatement(stmt parser.Statement) {
 	g.emitLineDirective(stmtLine(stmt))
+	if g.trap != nil && g.generateTrapped(stmt) {
+		return
+	}
+	g.generateStatementBody(stmt)
+}
+
+// generateStatementBody generates one statement as itself.
+func (g *Generator) generateStatementBody(stmt parser.Statement) {
 	switch s := stmt.(type) {
 	case *parser.DimStatement:
 		g.generateLocalDim(s)
@@ -1866,6 +1889,12 @@ func (g *Generator) generateStatement(stmt parser.Statement) {
 		g.generateOpen(s)
 	case *parser.CloseStatement:
 		g.generateClose(s)
+	case *parser.ResumeStatement:
+		g.generateResume(s)
+	case *parser.RecordIOStatement:
+		g.generateRecordIO(s)
+	case *parser.FieldStatement:
+		g.generateField(s)
 	case *parser.FallthroughStatement:
 		g.writeLine("fallthrough")
 	case *parser.ConstStatement:
@@ -2008,15 +2037,17 @@ func (g *Generator) collectAndEmitStatics() {
 		}
 		typeStr := g.dimGoType(e.stmt)
 		if bounds := dimExprs(e.stmt.Dims, e.stmt.ArraySize); len(bounds) > 0 {
-			g.writeLine(fmt.Sprintf("%s = %s", e.uniq, g.makeArray(g.typeSpecToGo(e.stmt.Type), bounds)))
+			g.writeLine(fmt.Sprintf("%s = %s", e.uniq, g.dimArray(e.stmt)))
 			continue
 		}
 		if e.stmt.Value != nil {
 			oldFunc := g.currentFunc
 			g.currentFunc = e.funcName
-			val := g.exprToGo(e.stmt.Value)
+			val := g.fixedTo(g.typeFromTypeSpec(e.stmt.Type), g.exprToGo(e.stmt.Value))
 			g.currentFunc = oldFunc
 			g.writeLine(fmt.Sprintf("%s %s = %s", e.uniq, typeStr, val))
+		} else if init := g.dimInit(e.stmt); init != "" {
+			g.writeLine(fmt.Sprintf("%s %s = %s", e.uniq, typeStr, init))
 		} else {
 			g.writeLine(fmt.Sprintf("%s %s", e.uniq, typeStr))
 		}
@@ -2029,7 +2060,7 @@ func (g *Generator) collectAndEmitStatics() {
 // staticSafeName makes a variable name usable inside a Go identifier
 // (a classic type suffix such as $ is not).
 func staticSafeName(name string) string {
-	return strings.NewReplacer("$", "_s", "%", "_i", "#", "_d", "!", "_f").Replace(name)
+	return strings.NewReplacer("$", "_s", "%", "_i", "#", "_d", "!", "_f", "&", "_l").Replace(name)
 }
 
 // generateWith emits a WITH block. The body's `.field` shortcuts were
@@ -2070,7 +2101,7 @@ func (g *Generator) generateReDim(stmt *parser.ReDimStatement) {
 		}
 	}
 
-	fresh := g.makeArray(elemType, bounds)
+	fresh := g.redimArray(stmt, elemType)
 	if stmt.Preserve {
 		// In a block of its own so the temporary cannot collide with
 		// anything, or sit in the way of a GOTO.
@@ -2124,10 +2155,10 @@ func (g *Generator) generateLocalDim(stmt *parser.DimStatement) {
 		if rebind {
 			op = "="
 		}
-		g.writeLineWithSource(fmt.Sprintf("%s %s %s", varName, op, g.makeArray(g.typeSpecToGo(stmt.Type), bounds)), line)
+		g.writeLineWithSource(fmt.Sprintf("%s %s %s", varName, op, g.dimArray(stmt)), line)
 	case stmt.Value != nil:
 		varType := g.typeSpecToGo(stmt.Type)
-		value := g.convertTo(g.typeFromTypeSpec(stmt.Type), stmt.Value, g.exprToGo(stmt.Value))
+		value := g.fixedTo(g.typeFromTypeSpec(stmt.Type), g.convertTo(g.typeFromTypeSpec(stmt.Type), stmt.Value, g.exprToGo(stmt.Value)))
 		if rebind {
 			g.writeLineWithSource(fmt.Sprintf("%s = %s", varName, value), line)
 		} else {
@@ -2140,7 +2171,11 @@ func (g *Generator) generateLocalDim(stmt *parser.DimStatement) {
 		}
 		g.writeLineWithSource(fmt.Sprintf("%s %s make(%s)", varName, op, g.typeSpecToGo(stmt.Type)), line)
 	case !rebind:
-		g.writeLineWithSource(fmt.Sprintf("var %s %s", varName, g.typeSpecToGo(stmt.Type)), line)
+		if init := g.dimInit(stmt); init != "" {
+			g.writeLineWithSource(fmt.Sprintf("var %s %s = %s", varName, g.typeSpecToGo(stmt.Type), init), line)
+		} else {
+			g.writeLineWithSource(fmt.Sprintf("var %s %s", varName, g.typeSpecToGo(stmt.Type)), line)
+		}
 	}
 	// Bare `DIM x AS T` rebind with no value is a no-op (var already exists).
 
@@ -2159,7 +2194,7 @@ func (g *Generator) generateLet(stmt *parser.LetStatement) {
 		if sym := g.currentScope.Resolve(stmt.Name.Value); sym != nil {
 			t = sym.Type
 		}
-		g.writeLineWithSource(fmt.Sprintf("%s = %s", target, g.convertTo(t, stmt.Value, g.exprToGo(stmt.Value))), stmt.Token.Line)
+		g.writeLineWithSource(fmt.Sprintf("%s = %s", target, g.fixedTo(t, g.convertTo(t, stmt.Value, g.exprToGo(stmt.Value)))), stmt.Token.Line)
 		return
 	}
 	// Use := for type inference
@@ -2175,13 +2210,22 @@ func (g *Generator) generateLet(stmt *parser.LetStatement) {
 }
 
 func (g *Generator) generateAssignment(stmt *parser.AssignmentStatement) {
+	if stmt.MidAssign {
+		g.generateMidAssignment(stmt)
+		return
+	}
 	left := g.exprToGo(stmt.Left)
 	right := g.exprToGo(stmt.Value)
+	fixed := g.typeOf(stmt.Left)
 	switch stmt.Operator {
 	case "":
-		g.writeLine(fmt.Sprintf("%s = %s", left, g.convertTo(g.typeOf(stmt.Left), stmt.Value, right)))
+		g.writeLine(fmt.Sprintf("%s = %s", left, g.fixedTo(fixed, g.convertTo(g.typeOf(stmt.Left), stmt.Value, right))))
 	case "&":
 		// s &= x joins x onto the end, whatever x is.
+		if fixed != nil && fixed.FixedLen > 0 {
+			g.writeLine(fmt.Sprintf("%s = %s", left, g.fixedTo(fixed, left+" + "+g.textToGo(stmt.Value, stmt.Left, right))))
+			return
+		}
 		g.writeLine(fmt.Sprintf("%s += %s", left, g.textToGo(stmt.Value, stmt.Left, right)))
 	default:
 		g.writeLine(fmt.Sprintf("%s %s= %s", left, stmt.Operator, g.convertTo(g.typeOf(stmt.Left), stmt.Value, right)))
@@ -2199,7 +2243,7 @@ func (g *Generator) generateMultiAssignment(stmt *parser.MultiAssignmentStatemen
 		for i, v := range stmt.Values {
 			rendered := g.exprToGo(v)
 			if i < len(stmt.Targets) {
-				rendered = g.convertTo(g.typeOf(stmt.Targets[i]), v, rendered)
+				rendered = g.fixedTo(g.typeOf(stmt.Targets[i]), g.convertTo(g.typeOf(stmt.Targets[i]), v, rendered))
 			}
 			values = append(values, rendered)
 		}
@@ -2212,9 +2256,19 @@ func (g *Generator) generateMultiAssignment(stmt *parser.MultiAssignmentStatemen
 	// determined that the last value of this multi-assignment is of type
 	// ERROR, emit the canonical Go `if err != nil { ... }` block. This is
 	// purely a code-rewrite — no defer/recover, no try/catch.
-	if g.currentOnErr != nil && stmt.LastTargetIsError && len(targets) > 0 {
+	if stmt.LastTargetIsError && len(targets) > 0 {
 		errVar := targets[len(targets)-1]
-		g.emitOnErrCheck(errVar)
+		switch {
+		case g.trap != nil && (g.currentOnErr == nil || g.currentOnErr.Action != parser.OnErrGoFunc):
+			// The routine traps errors the classic way: an ERROR handed
+			// back is raised like any other while a handler is switched on.
+			if !g.trap.inHandler {
+				g.useRuntime("dbTrap")
+				g.writeLine(fmt.Sprintf("if %s != nil && dbOnErr != nil { panic(dbFromError(%s)) }", errVar, errVar))
+			}
+		case g.currentOnErr != nil:
+			g.emitOnErrCheck(errVar)
+		}
 	}
 }
 
@@ -2223,7 +2277,11 @@ func (g *Generator) generateMultiAssignment(stmt *parser.MultiAssignmentStatemen
 // rebind path (assignment-only).
 func (g *Generator) emitHoistedDim(d *parser.DimStatement) {
 	name := g.toGoIdent(d.Name.Value)
-	g.writeLine(fmt.Sprintf("var %s %s", name, g.dimGoType(d)))
+	if init := g.dimInit(d); init != "" {
+		g.writeLine(fmt.Sprintf("var %s %s = %s", name, g.dimGoType(d), init))
+	} else {
+		g.writeLine(fmt.Sprintf("var %s %s", name, g.dimGoType(d)))
+	}
 	g.markIfUnread(d.Name.Value)
 	if g.currentScope != nil {
 		g.currentScope.Define(&analyzer.Symbol{
@@ -2238,6 +2296,10 @@ func (g *Generator) emitHoistedDim(d *parser.DimStatement) {
 // codegen state. It produces no Go output by itself — the effect lives
 // in subsequent multi-assignments.
 func (g *Generator) generateOnErr(stmt *parser.OnErrStatement) {
+	if g.trap != nil {
+		g.generateTrapOnErr(stmt)
+		return
+	}
 	if stmt.Action == parser.OnErrClear {
 		g.currentOnErr = nil
 		return
@@ -2527,6 +2589,10 @@ func (g *Generator) generateSelect(stmt *parser.SelectStatement) {
 }
 
 func (g *Generator) generateReturn(stmt *parser.ReturnStatement) {
+	if g.trap != nil && g.trap.inHandler {
+		g.generateHandlerReturn(stmt)
+		return
+	}
 	if len(stmt.Values) == 0 {
 		g.writeLine("return")
 		return
@@ -2563,6 +2629,10 @@ func (g *Generator) generateExit(stmt *parser.ExitStatement) {
 		}
 		g.writeLine("break")
 	case "SUB", "FUNCTION":
+		if g.trap != nil && g.trap.inHandler {
+			g.writeLine("return -2") // leave the routine, from inside its error handler
+			return
+		}
 		g.writeLine("return")
 	}
 }
@@ -2777,6 +2847,11 @@ func bodyHasContinue(node parser.Node) bool {
 }
 
 func (g *Generator) generateGoto(stmt *parser.GotoStatement) {
+	// A GOTO out of an error handler ends the handler, as RESUME label does.
+	if g.trap != nil && g.trap.inHandler && !g.trap.regionLabels[strings.ToUpper(stmt.Label)] {
+		g.writeLine(fmt.Sprintf("return dbResume(%d)", g.trap.targetIndex(stmt.Label)))
+		return
+	}
 	g.writeLine(fmt.Sprintf("goto %s", g.labelName(stmt.Label)))
 }
 
@@ -2786,13 +2861,21 @@ func (g *Generator) generateLabel(stmt *parser.LabelStatement) {
 	if g.loopLabelNames[strings.ToUpper(stmt.Name)] {
 		return // written with the loop it names (see beginLoop)
 	}
+	numbered := g.trap != nil && stmt.Name != "" && stmt.Name[0] >= '0' && stmt.Name[0] <= '9' && len(stmt.Name) < 10
 	if g.usedLabels != nil && !g.usedLabels[strings.ToUpper(stmt.Name)] {
+		if numbered {
+			g.writeLine("dbLine = " + lineNumberLiteral(stmt.Name))
+		}
 		return
 	}
 	// Labels need to be at column 0 in Go. The empty statement after the
 	// colon lets a label stand at the very end of a routine.
 	g.output.WriteString(g.labelName(stmt.Name) + ":\n")
 	g.writeLine(";")
+	if numbered {
+		// ERL reports the last numbered line a trapping routine passed.
+		g.writeLine("dbLine = " + lineNumberLiteral(stmt.Name))
+	}
 }
 
 func (g *Generator) generateSpawn(stmt *parser.SpawnStatement) {
@@ -3229,6 +3312,31 @@ func (g *Generator) infixExprToGo(expr *parser.InfixExpression) string {
 		l := g.toBoolGo(expr.Left, left)
 		r := g.toBoolGo(expr.Right, right)
 		return fmt.Sprintf("((%s || %s) && !(%s && %s))", l, r, l, r)
+	case "EQV":
+		// True when both sides are true or both are false.
+		return fmt.Sprintf("(%s == %s)", g.toBoolGo(expr.Left, left), g.toBoolGo(expr.Right, right))
+	case "IMP":
+		// "If the left then the right": false only for true IMP false.
+		return fmt.Sprintf("(!%s || %s)", g.toBoolGo(expr.Left, left), g.toBoolGo(expr.Right, right))
+	case "MOD":
+		// A fractional operand is rounded to a whole number first, as in
+		// classic BASIC.
+		lt, rt := g.typeOf(expr.Left), g.typeOf(expr.Right)
+		lf := lt != nil && lt.IsFloat() || g.isConstExpr(expr.Left) && g.isFloatConst(expr.Left)
+		rf := rt != nil && rt.IsFloat() || g.isConstExpr(expr.Right) && g.isFloatConst(expr.Right)
+		if lf || rf {
+			if lf {
+				left = g.roundTo("int", left)
+			} else if lt != nil && lt.IsInteger() && !g.isConstExpr(expr.Left) && analyzer.NumGoName(lt) != "int" {
+				left = "int(" + left + ")"
+			}
+			if rf {
+				right = g.roundTo("int", right)
+			} else if rt != nil && rt.IsInteger() && !g.isConstExpr(expr.Right) && analyzer.NumGoName(rt) != "int" {
+				right = "int(" + right + ")"
+			}
+			return fmt.Sprintf("(%s %% %s)", left, right)
+		}
 	case "&":
 		// String concatenation; a number or boolean on either side is
 		// turned into text first.
@@ -3311,21 +3419,18 @@ func (g *Generator) callExprToGo(call *parser.CallExpression) string {
 
 	// Handle builtin functions that map directly to Go
 	switch special {
-	case "UBOUND":
-		// The highest subscript: the one the array was DIMmed with.
-		if len(args) == 1 {
-			if g.optionBase == 1 {
-				return fmt.Sprintf("len(%s)", args[0])
-			}
-			return fmt.Sprintf("(len(%s) - 1)", args[0])
-		}
-	case "LBOUND":
-		if len(args) == 1 {
-			return fmt.Sprintf("%d", g.optionBase)
+	case "UBOUND", "LBOUND":
+		// The highest subscript -- the one the array was DIMmed with -- and
+		// the lowest: 0, the OPTION BASE, or the bound written with TO.
+		if len(args) == 1 || len(args) == 2 {
+			return g.boundToGo(call, special == "UBOUND")
 		}
 	case "ERASE":
 		// ERASE xs: every element back to zero (or an emptied map).
 		if len(args) == 1 {
+			if t := g.typeOf(call.Arguments[0]); t != nil && t.InRecord {
+				return fmt.Sprintf("clear(%s[:])", args[0]) // an array held in a record
+			}
 			return fmt.Sprintf("clear(%s)", args[0])
 		}
 	case "IIF":
@@ -3579,6 +3684,14 @@ func (g *Generator) typeSpecToGo(spec *parser.TypeSpec) string {
 		if spec.ArraySize == nil {
 			return "[]" + g.typeSpecToGo(spec.ElementType)
 		}
+		// An array inside a TYPE, written with its bounds: scores(1 TO 5)
+		if spec.BasicArray {
+			lower := ""
+			if spec.ArrayLower != nil {
+				lower = g.exprToGo(spec.ArrayLower)
+			}
+			return fmt.Sprintf("[%s]%s", g.boundCount(spec.ArraySize, lower), g.typeSpecToGo(spec.ElementType))
+		}
 		// Fixed-size array
 		return fmt.Sprintf("[%s]%s", g.exprToGo(spec.ArraySize), g.typeSpecToGo(spec.ElementType))
 	}
@@ -3681,11 +3794,13 @@ func (g *Generator) typeFromTypeSpec(spec *parser.TypeSpec) *analyzer.Type {
 
 	if spec.IsArray {
 		elemType := g.typeFromTypeSpec(spec.ElementType)
-		if spec.ArraySize == nil {
-			return analyzer.NewSliceType(elemType)
-		}
-		// Fixed array - we'd need to evaluate the size
-		return analyzer.NewSliceType(elemType)
+		t := analyzer.NewSliceType(elemType)
+		t.InRecord = spec.BasicArray
+		return t
+	}
+
+	if spec.FixedLenValue > 0 {
+		return &analyzer.Type{Kind: analyzer.TypeString, Name: "STRING", FixedLen: spec.FixedLenValue}
 	}
 
 	// DBasic's own type words first; then the program's types; then Go's
@@ -3805,7 +3920,7 @@ func (g *Generator) toGoIdent(name string) string {
 	// A classic type suffix is part of the BASIC name but cannot be part of
 	// a Go one: name$ becomes name_s, count% count_i, and so on.
 	switch name[len(name)-1] {
-	case '$', '%', '#', '!':
+	case '$', '%', '#', '!', '&':
 		name = staticSafeName(name)
 	}
 

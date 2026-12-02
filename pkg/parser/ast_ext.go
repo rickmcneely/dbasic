@@ -91,17 +91,26 @@ func (s *RestoreStatement) String() string {
 	return "RESTORE"
 }
 
-// OpenStatement is `OPEN path FOR INPUT|OUTPUT|APPEND AS #n`.
+// OpenStatement is `OPEN path FOR mode AS #n [LEN = recordLength]`, or the
+// older `OPEN "I", #n, path [, recordLength]`.
 type OpenStatement struct {
 	Token   lexer.Token
 	Path    Expression
-	Mode    string // INPUT, OUTPUT or APPEND
+	Mode    string // INPUT, OUTPUT, APPEND, RANDOM or BINARY ("" with ModeExpr)
 	FileNum Expression
+	// ModeExpr is the mode of the older form, a string worked out when the
+	// program runs: "I", "O", "A", "R" or "B".
+	ModeExpr Expression
+	// RecLen is the record length of a RANDOM file (nil: 128).
+	RecLen Expression
 }
 
 func (s *OpenStatement) statementNode()       {}
 func (s *OpenStatement) TokenLiteral() string { return s.Token.Literal }
 func (s *OpenStatement) String() string {
+	if s.ModeExpr != nil {
+		return "OPEN " + s.ModeExpr.String() + ", #" + s.FileNum.String() + ", " + s.Path.String()
+	}
 	return "OPEN " + s.Path.String() + " FOR " + s.Mode + " AS #" + s.FileNum.String()
 }
 

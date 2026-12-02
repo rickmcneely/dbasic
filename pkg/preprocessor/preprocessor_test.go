@@ -135,3 +135,31 @@ func TestBlockCommentStateAfter(t *testing.T) {
 		}
 	}
 }
+
+// TestMetacommandInclude verifies that the QuickBASIC metacommand
+// '$INCLUDE: 'file' (also written REM $INCLUDE: 'file') is an INCLUDE, and
+// is confined to the project directory in the same way.
+func TestMetacommandInclude(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "decls.bi"), "CONST Limit = 5\n")
+	writeFile(t, filepath.Join(root, "lib", "more.bi"), "CONST More = 6\n")
+	main := filepath.Join(root, "main.dbas")
+	writeFile(t, main, "'$INCLUDE: 'decls.bi'\nREM $include: 'lib/more.bi'\n' an ordinary comment about $INCLUDE\nPRINT Limit\n")
+
+	res, err := New(root).Process(main)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{"CONST Limit = 5", "CONST More = 6", "' an ordinary comment about $INCLUDE"} {
+		if !strings.Contains(res.Source, want) {
+			t.Errorf("%q missing from output:\n%s", want, res.Source)
+		}
+	}
+
+	writeFile(t, main, "'$INCLUDE: '../outside.bi'\n")
+	if res, err := New(root).Process(main); err == nil {
+		t.Fatalf("expected the include to be refused, got source:\n%s", res.Source)
+	} else if !strings.Contains(err.Error(), "escapes the project directory") {
+		t.Fatalf("expected an \"escapes the project directory\" error, got: %v", err)
+	}
+}

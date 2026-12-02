@@ -1,0 +1,98 @@
+' Classic BASIC conformance: run-time error trapping -- ON ERROR GOTO,
+' RESUME, RESUME NEXT, RESUME label, ERR, ERL, ERROR n, ON ERROR GOTO 0.
+
+IMPORT "strconv"
+
+DIM a(5) AS INTEGER, i AS INTEGER, zero AS INTEGER, tries AS INTEGER, total AS INTEGER
+DIM n AS INTEGER, failure AS ERROR, t$
+
+10 ON ERROR GOTO Handler
+20 i = 10 \ zero
+30 PRINT "RESUME NEXT carried on; ERR is back to "; ERR
+40 a(9) = 1
+50 ERROR 53
+60 OPEN "no_such_file.txt" FOR INPUT AS #1
+70 READ t$
+80 n, failure = strconv.Atoi("not a number")
+90 PRINT "an ERROR handed back by Go was trapped too: "; failure <> NIL
+
+' RESUME runs the statement that failed again
+100 ON ERROR GOTO Retry
+110 i = 100 \ zero
+120 PRINT "RESUME: "; i; " after "; tries; " tries"
+
+' Inside a loop, RESUME NEXT carries on with the loop
+130 ON ERROR GOTO Handler
+FOR i = -2 TO 2
+    total = total + 12 \ i
+NEXT
+140 PRINT "the loop went on round: total "; total
+
+' RESUME label
+150 ON ERROR GOTO Jump
+160 ERROR 5
+170 PRINT "not printed"
+180 PRINT "RESUME 180 landed here"
+
+' An error in a SUB with no handler of its own comes back to the caller's
+190 ON ERROR GOTO Handler
+200 Divide 7, 0
+210 PRINT "the statement after the call ran"
+
+' A SUB with its own handler; ERR and ERL in a FUNCTION
+220 Guarded
+230 PRINT "SafeDivide: "; SafeDivide(9, 3); " "; SafeDivide(9, 0); "  Ratio: "; Ratio(8, 2); " "; Ratio(8, 0)
+
+' ON ERROR RESUME NEXT: carry on after anything that fails
+240 ON ERROR RESUME NEXT
+250 i = 1 \ zero
+260 PRINT "ON ERROR RESUME NEXT: ERR = "; ERR
+
+' ON ERROR GOTO 0 switches trapping off again
+270 ON ERROR GOTO 0
+PRINT "end of program"
+END
+
+Handler:
+    PRINT "  handler: ERR "; ERR; " at line "; ERL
+    RESUME NEXT
+Retry:
+    tries = tries + 1
+    zero = 4
+    RESUME
+Jump:
+    PRINT "  ERROR 5 gives ERR "; ERR
+    zero = 0
+    RESUME 180
+
+SUB Divide(x AS INTEGER, y AS INTEGER)
+    PRINT "  not reached: "; x \ y
+END SUB
+
+SUB Guarded
+    DIM d AS INTEGER, q AS INTEGER
+    ON ERROR GOTO Oops
+    q = 7 \ d
+    PRINT "Guarded carried on after its own handler"
+    EXIT SUB
+Oops:
+    PRINT "  Guarded's handler: ERR "; ERR
+    RESUME NEXT
+END SUB
+
+FUNCTION SafeDivide(x AS INTEGER, y AS INTEGER) AS INTEGER
+    ON ERROR GOTO Bad
+    SafeDivide = x \ y
+    EXIT FUNCTION
+Bad:
+    SafeDivide = -1
+    RESUME NEXT
+END FUNCTION
+
+' a handler that ends without RESUME ends the routine
+FUNCTION Ratio(x AS INTEGER, y AS INTEGER) AS INTEGER
+    ON ERROR GOTO Zero
+    RETURN x \ y
+Zero:
+    RETURN 0
+END FUNCTION

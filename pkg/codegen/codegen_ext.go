@@ -300,7 +300,11 @@ func (g *Generator) generateRoutineBody(body *parser.BlockStatement) {
 	g.varReads = countReads(body)
 	g.collectLoopLabels(body)
 
-	jumps := false
+	savedTrap := g.trap
+	g.trap = newTrapState(body)
+	defer func() { g.trap = savedTrap }()
+
+	jumps := g.trap != nil
 	parser.Inspect(body, func(n parser.Node) bool {
 		switch s := n.(type) {
 		case *parser.FunctionLiteral:
@@ -333,8 +337,10 @@ func (g *Generator) generateRoutineBody(body *parser.BlockStatement) {
 
 	if jumps {
 		g.hoistDims(body)
+	} else {
+		g.hoistLoopCounters(body)
 	}
-	if len(g.gosubTargets) == 0 {
+	if len(g.gosubTargets) == 0 && g.trap == nil {
 		g.generateBlockStatement(body)
 		return
 	}
@@ -409,50 +415,162 @@ func gosubFuncName(label string) string {
 	return sb.String()
 }
 
-// generateWithGosubs generates a routine body that contains GOSUBs.
+// generateWithGosubs generates a routine body that contains GOSUBs, or
+// error handlers of the classic kind (see codegen_classic.go), or both.
 func (g *Generator) generateWithGosubs(body *parser.BlockStatement) {
 	stmts := body.Statements
 
 	// Find each subroutine: from its label to the first RETURN at the same
 	// level (a RETURN inside an IF or a loop does not end the text of the
-	// subroutine, it just leaves it early).
+	// subroutine, it just leaves it early). An error handler runs from its
+	// label to the first RESUME at that level, and otherwise to the end of
+	// the routine or the next subroutine or handler.
 	type region struct {
 		label      string
 		start, end int
+		handler    bool
+		own, used  map[string]bool // a handler's labels, and those it jumps to
 	}
-	var regions []region
-	inRegion := make([]bool, len(stmts))
-	startsAt := map[int]string{}
-	for i, st := range stmts {
+	var regions []*region
+	regionAt := make([]*region, len(stmts))
+	lifted := func(st parser.Statement) (gosub, handler bool) {
 		ls, ok := st.(*parser.LabelStatement)
-		if !ok || !g.gosubTargets[strings.ToUpper(ls.Name)] {
+		if !ok {
+			return false, false
+		}
+		key := strings.ToUpper(ls.Name)
+		return g.gosubTargets[key], g.trap != nil && g.trap.handlers[key]
+	}
+	for i, st := range stmts {
+		gosub, handler := lifted(st)
+		if (!gosub && !handler) || regionAt[i] != nil {
 			continue
 		}
 		end := len(stmts) - 1
 		for j := i + 1; j < len(stmts); j++ {
-			if rs, isRet := stmts[j].(*parser.ReturnStatement); isRet && len(rs.Values) == 0 {
+			if gosub {
+				if rs, isRet := stmts[j].(*parser.ReturnStatement); isRet && len(rs.Values) == 0 {
+					end = j
+					break
+				}
+				continue
+			}
+			if _, isResume := stmts[j].(*parser.ResumeStatement); isResume {
 				end = j
 				break
 			}
+			if g2, h2 := lifted(stmts[j]); g2 || h2 {
+				end = j - 1
+				break
+			}
 		}
-		regions = append(regions, region{label: ls.Name, start: i, end: end})
-		startsAt[i] = ls.Name
+		r := &region{label: st.(*parser.LabelStatement).Name, start: i, end: end, handler: !gosub}
+		regions = append(regions, r)
 		for k := i; k <= end; k++ {
-			inRegion[k] = true
+			regionAt[k] = r
 		}
 	}
 
+	// A label is written out only inside the function that jumps to it, so
+	// work out what each error handler jumps to and what the rest of the
+	// routine does.
+	routineLabels := g.usedLabels
+	if g.trap != nil {
+		routineLabels = map[string]bool{}
+		jumpsOf := func(list []parser.Statement, visit func(label string)) {
+			parser.Inspect(&parser.BlockStatement{Statements: list}, func(n parser.Node) bool {
+				switch s := n.(type) {
+				case *parser.FunctionLiteral:
+					return false
+				case *parser.GotoStatement:
+					visit(s.Label)
+				case *parser.OnGotoStatement:
+					if !s.IsGosub {
+						for _, l := range s.Labels {
+							visit(l)
+						}
+					}
+				}
+				return true
+			})
+		}
+		for _, r := range regions {
+			if !r.handler {
+				continue
+			}
+			r.own, r.used = map[string]bool{}, map[string]bool{}
+			inside := stmts[r.start : r.end+1]
+			parser.Inspect(&parser.BlockStatement{Statements: inside}, func(n parser.Node) bool {
+				switch s := n.(type) {
+				case *parser.FunctionLiteral:
+					return false
+				case *parser.LabelStatement:
+					r.own[strings.ToUpper(s.Name)] = true
+				case *parser.ResumeStatement:
+					if s.Kind == parser.ResumeLabel {
+						g.trap.targetIndex(s.Label)
+					}
+				}
+				return true
+			})
+			jumpsOf(inside, func(label string) {
+				if r.own[strings.ToUpper(label)] {
+					r.used[strings.ToUpper(label)] = true
+				} else {
+					g.trap.targetIndex(label) // a GOTO out of the handler
+				}
+			})
+		}
+		for i, st := range stmts {
+			if regionAt[i] == nil || !regionAt[i].handler {
+				jumpsOf([]parser.Statement{st}, func(label string) { routineLabels[strings.ToUpper(label)] = true })
+			}
+		}
+		for _, l := range g.trap.targets {
+			routineLabels[strings.ToUpper(l)] = true
+		}
+		g.writeLine("var dbOnErr func() int // the error handler switched on, if any")
+		g.writeLine("_ = dbOnErr")
+	}
+	g.usedLabels = routineLabels
+
 	// The subroutines call each other freely, so declare them all first.
 	for _, r := range regions {
-		g.writeLine(fmt.Sprintf("var %s func()", gosubFuncName(r.label)))
+		if r.handler {
+			g.writeLine(fmt.Sprintf("var %s func() int", handlerFuncName(r.label)))
+		} else {
+			g.writeLine(fmt.Sprintf("var %s func()", gosubFuncName(r.label)))
+		}
 	}
 	for _, r := range regions {
-		g.writeLine(fmt.Sprintf("%s = func() {", gosubFuncName(r.label)))
-		g.indent++
 		saved := g.currentScope
-		g.currentScope = analyzer.NewScope("gosub", saved)
-		for _, st := range stmts[r.start : r.end+1] {
-			g.generateStatement(st)
+		if r.handler {
+			// An error handler: it runs when a statement fails and says, by
+			// the number it returns, where the routine is to carry on.
+			g.writeLine(fmt.Sprintf("%s = func() int {", handlerFuncName(r.label)))
+			g.indent++
+			g.currentScope = analyzer.NewScope("handler", saved)
+			g.trap.inHandler, g.trap.regionLabels, g.usedLabels = true, r.own, r.used
+			for _, st := range stmts[r.start : r.end+1] {
+				g.generateStatement(st)
+			}
+			g.trap.inHandler, g.trap.regionLabels, g.usedLabels = false, nil, routineLabels
+			if _, resumes := stmts[r.end].(*parser.ResumeStatement); !resumes {
+				g.writeLine("return -1") // it ran off its end without a RESUME
+			}
+		} else {
+			g.writeLine(fmt.Sprintf("%s = func() {", gosubFuncName(r.label)))
+			g.indent++
+			g.currentScope = analyzer.NewScope("gosub", saved)
+			if g.trap != nil {
+				g.trap.inGosub = true
+			}
+			for _, st := range stmts[r.start : r.end+1] {
+				g.generateStatement(st)
+			}
+			if g.trap != nil {
+				g.trap.inGosub = false
+			}
 		}
 		g.currentScope = saved
 		g.indent--
@@ -462,13 +580,43 @@ func (g *Generator) generateWithGosubs(body *parser.BlockStatement) {
 	// Then the routine itself, with the subroutines lifted out. Running off
 	// the end of the main code into a subroutine runs it, as it always did.
 	for i := 0; i < len(stmts); i++ {
-		if !inRegion[i] {
+		r := regionAt[i]
+		if r == nil {
 			g.generateStatement(stmts[i])
 			continue
 		}
-		if label, ok := startsAt[i]; ok && (i == 0 || !inRegion[i-1]) {
-			g.writeLine(gosubFuncName(label) + "()")
+		if r.start != i {
+			continue
 		}
+		if r.handler {
+			// Reached in the ordinary run of things -- by falling into it
+			// or by a GOTO -- a handler is just more of the program.
+			if routineLabels[strings.ToUpper(r.label)] {
+				g.output.WriteString(g.labelName(r.label) + ":\n")
+				g.writeLine(";")
+			}
+			g.useRuntime("dbTrap")
+			g.writeLine(fmt.Sprintf("switch %s() {", handlerFuncName(r.label)))
+			g.writeLine("case -1:")
+			g.writeLine("case -2:")
+			g.indent++
+			g.writeLine("return")
+			g.indent--
+			g.writeLine("default:")
+			g.indent++
+			g.writeLine(`panic(dbFail(20, "")) // RESUME without error`)
+			g.indent--
+			g.writeLine("}")
+			continue
+		}
+		if i == 0 || regionAt[i-1] == nil {
+			g.writeLine(gosubFuncName(r.label) + "()")
+		}
+	}
+	// A FUNCTION whose last statements were lifted into a handler still has
+	// to end by handing back its result.
+	if g.trap != nil && len(g.currentReturns) > 0 && len(stmts) > 0 && regionAt[len(stmts)-1] != nil {
+		g.writeLine("return")
 	}
 }
 
@@ -584,6 +732,16 @@ func (g *Generator) makeArray(elemGo string, bounds []parser.Expression) string 
 func (g *Generator) indexToGo(container *analyzer.Type, index parser.Expression) string {
 	idx := g.exprToGo(index)
 	isMap := container != nil && (container.Kind == analyzer.TypeMap || container.Kind == analyzer.TypeJSON)
+	// DIM a(1 TO 10): the array counts from its own lower bound.
+	if container != nil && container.HasLower && !isMap {
+		switch {
+		case container.Lower > 0:
+			idx = fmt.Sprintf("(%s - %d)", idx, container.Lower)
+		case container.Lower < 0:
+			idx = fmt.Sprintf("(%s + %d)", idx, -container.Lower)
+		}
+		return idx
+	}
 	// A Go value indexed by something that is not a number is a map too
 	// (http.Header, url.Values).
 	if container == nil || container.Kind == analyzer.TypeAny || container.Kind == analyzer.TypeExternal {
@@ -851,6 +1009,12 @@ func (g *Generator) generateSelectConditions(stmt *parser.SelectStatement) {
 // --- PRINT and INPUT -----------------------------------------------------
 
 func (g *Generator) printTarget(file parser.Expression) string {
+	if g.toPrinter {
+		// LPRINT: there is no printer, so its output goes to standard error,
+		// apart from what PRINT sends to the screen.
+		g.needImport("os")
+		return "os.Stderr"
+	}
 	if file != nil {
 		g.useRuntime("dbOpen")
 		return "dbFileOut(" + g.exprToGo(file) + ")"
@@ -860,6 +1024,8 @@ func (g *Generator) printTarget(file parser.Expression) string {
 }
 
 func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
+	g.toPrinter = stmt.Printer
+	defer func() { g.toPrinter = false }()
 	items := stmt.Items
 	if len(items) == 0 && len(stmt.Values) > 0 {
 		// A statement built by hand, without the parser: values and the
@@ -889,7 +1055,7 @@ func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
 	// The common case -- nothing, or one piece of text, to the screen --
 	// stays a plain Println so the generated Go reads the way you would
 	// write it by hand.
-	if stmt.File == nil && stmt.Using == nil && newline {
+	if stmt.File == nil && stmt.Using == nil && newline && !stmt.Printer {
 		if len(items) == 0 {
 			g.needImport("fmt")
 			g.writeLine("fmt.Println()" + fastPrintMark)
@@ -994,6 +1160,7 @@ func (g *Generator) generateInput(stmt *parser.InputStatement) {
 	if stmt.File != nil {
 		g.useRuntime("dbFileInput")
 		g.writeLine(fmt.Sprintf("dbFileInput(%s, %s)", g.exprToGo(stmt.File), strings.Join(addrs, ", ")))
+		g.refitFixed(targets)
 		return
 	}
 
@@ -1008,7 +1175,7 @@ func (g *Generator) generateInput(stmt *parser.InputStatement) {
 		if t := g.typeOf(targets[0]); t == nil || t.Kind == analyzer.TypeString {
 			if t != nil || g.info == nil {
 				g.useRuntime("LineInput")
-				g.writeLine(fmt.Sprintf("%s = LineInput(%s)", g.exprToGo(targets[0]), prompt))
+				g.writeLine(fmt.Sprintf("%s = %s", g.exprToGo(targets[0]), g.fixedTo(t, "LineInput("+prompt+")")))
 				return
 			}
 		}
@@ -1017,6 +1184,7 @@ func (g *Generator) generateInput(stmt *parser.InputStatement) {
 	// Numbers, or several values separated by commas.
 	g.useRuntime("dbInput")
 	g.writeLine(fmt.Sprintf("dbInput(%s, %s)", prompt, strings.Join(addrs, ", ")))
+	g.refitFixed(targets)
 }
 
 // generateLineInput emits LINE INPUT: one whole line, from the keyboard or
@@ -1028,7 +1196,7 @@ func (g *Generator) generateLineInput(stmt *parser.LineInputStatement) {
 	}
 	if stmt.File != nil {
 		g.useRuntime("dbOpen")
-		g.writeLine(fmt.Sprintf("%s = dbFileLine(%s)", g.exprToGo(target), g.exprToGo(stmt.File)))
+		g.writeLine(fmt.Sprintf("%s = %s", g.exprToGo(target), g.fixedTo(g.typeOf(target), "dbFileLine("+g.exprToGo(stmt.File)+")")))
 		return
 	}
 	g.useRuntime("LineInput")
@@ -1036,12 +1204,20 @@ func (g *Generator) generateLineInput(stmt *parser.LineInputStatement) {
 	if stmt.Prompt != nil {
 		prompt = g.exprToGo(stmt.Prompt)
 	}
-	g.writeLine(fmt.Sprintf("%s = LineInput(%s)", g.exprToGo(target), prompt))
+	g.writeLine(fmt.Sprintf("%s = %s", g.exprToGo(target), g.fixedTo(g.typeOf(target), "LineInput("+prompt+")")))
 }
 
 func (g *Generator) generateOpen(stmt *parser.OpenStatement) {
 	g.useRuntime("dbOpen")
-	g.writeLine(fmt.Sprintf("dbOpen(%s, %q, %s)", g.exprToGo(stmt.Path), stmt.Mode, g.exprToGo(stmt.FileNum)))
+	mode := fmt.Sprintf("%q", stmt.Mode)
+	if stmt.ModeExpr != nil {
+		mode = g.exprToGo(stmt.ModeExpr) // the old form: OPEN "I", #1, name
+	}
+	reclen := "0"
+	if stmt.RecLen != nil {
+		reclen = "int(" + g.exprToGo(stmt.RecLen) + ")"
+	}
+	g.writeLine(fmt.Sprintf("dbOpen(%s, %s, %s, %s)", g.exprToGo(stmt.Path), mode, g.exprToGo(stmt.FileNum), reclen))
 }
 
 func (g *Generator) generateClose(stmt *parser.CloseStatement) {
@@ -1079,6 +1255,7 @@ func (g *Generator) generateRead(stmt *parser.ReadStatement) {
 		addrs = append(addrs, g.addressOf(t))
 	}
 	g.writeLine(fmt.Sprintf("dbRead(%s)", strings.Join(addrs, ", ")))
+	g.refitFixed(stmt.Targets)
 }
 
 func (g *Generator) generateRestore(stmt *parser.RestoreStatement) {

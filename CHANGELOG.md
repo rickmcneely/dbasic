@@ -4,9 +4,60 @@
 
 The Go side of the language is filled in: of the 148 rows of the Go table in
 `docs/CONFORMANCE.md`, three are left at *No* (writing a package of your
-own, cgo, `//go:` directives). Nothing existing changes meaning except the
-two things under **Changed behaviour**: every example in this repository,
-DBtui included, generates the same Go as before, byte for byte.
+own, cgo, `//go:` directives). The classic side is filled in too: of the 131
+rows of the Classic BASIC table, six are left at *No*, each by design and
+each saying why and what to use (undeclared variables, `INKEY$`, graphics,
+sound, event trapping, `PEEK`/`POKE`).
+
+Nothing existing changes meaning except the things under **Changed
+behaviour**. DBtui generates the same Go as before, byte for byte; the other
+examples differ only in the helper behind PRINT, which now also keeps count
+of the row for `CSRLIN`.
+
+### Classic BASIC
+
+- Run-time error trapping: `ON ERROR GOTO label` now catches the errors of
+  classic BASIC — a missing file in `OPEN` (53), `READ` past the DATA (4), a
+  whole-number division by zero (11), a subscript out of range (9),
+  `ERROR n`, an `ERROR` handed back by a call — with `RESUME`, `RESUME
+  NEXT`, `RESUME label`, `ERR`, `ERL`, `ON ERROR GOTO 0` and `ON ERROR
+  RESUME NEXT`. `RESUME NEXT` works inside loops and IF blocks. Whole
+  statements are guarded, not the condition of an IF or a loop; the limits
+  are listed under "Run-time errors" in the language reference. `ONERR GOTO`
+  and `ONERR GOFUNC` are unchanged and bring none of this in.
+- Array bounds: `DIM a(1 TO 10)`, `DIM t(-5 TO 5)`, a bound for each
+  subscript; `LBOUND`/`UBOUND` report them; `UBOUND(a, 2)`; `REDIM a(1 TO n)`.
+- Fixed-length strings, `STRING * n`: variables, array elements and TYPE
+  fields, padded or cut on every assignment.
+- Arrays inside a TYPE: `scores(1 TO 5) AS INTEGER`.
+- RANDOM and BINARY files: `OPEN … FOR RANDOM AS #n LEN = size`, `FOR
+  BINARY`, `GET`, `PUT`, `FIELD` with `LSET`/`RSET`, `SEEK` (statement and
+  function), `LOF`, `LOC`, `INPUT$(n, #f)`, `MKI$`/`MKL$`/`MKS$`/`MKD$` and
+  `CVI`/`CVL`/`CVS`/`CVD`. Records use QuickBASIC's layout on disk.
+- The oldest `OPEN`: `OPEN "I", #1, "file"`.
+- `NAME old AS new`, `KILL` (with patterns), `CHDIR`, `FILES`.
+- `DEFINT`, `DEFLNG`, `DEFSNG`, `DEFDBL`, `DEFSTR` for names declared
+  without a type; `COMMON` (as `DIM SHARED`).
+- The `&` (LONG) suffix on names, type suffixes on numbers (`10%`, `100&`,
+  `2.5!`, `3#`), and the `D` exponent (`1D+2`).
+- `SUB name` and `FUNCTION name%` with no brackets; `SUB name STATIC`;
+  the long `DEF FN … END DEF` with `EXIT DEF`; `NEXT j, i`.
+- `MOD` on fractional operands (rounded first); `EQV` and `IMP` (logical);
+  the statement `MID$(s$, start, count) = text$`.
+- `WRITE` to the screen; `LPRINT` and `LPRINT USING` (to standard error);
+  `POS(0)`, `CSRLIN`, `WIDTH`, `VIEW PRINT`; `INPUT$(n)`; `SLEEP` with no
+  time (waits for Enter).
+- `SHELL "command"` as a statement shows what the command prints; `ENVIRON
+  "NAME=value"`; `COMMAND$`; `CHAIN "program"` and `RUN "program"` (a
+  program that has been built); `CLEAR`, `TRON`, `TROFF` and `FRE` are
+  accepted.
+- `'$INCLUDE: 'file'` is `INCLUDE "file"`, with the same confinement to the
+  project directory; `'$DYNAMIC` and `'$STATIC` are accepted.
+- `rec.scores(3)`: brackets after a field that is a list or an array pick an
+  element, as they do after a variable.
+- `dbasic fmt` keeps all of the above as written, indents `DEF FN … END DEF`,
+  closes two loops at `NEXT j, i`, and leaves `'$INCLUDE: 'file'` in the
+  shape the metacommand needs.
 
 ### Go notation
 
@@ -62,6 +113,13 @@ DBtui included, generates the same Go as before, byte for byte.
   "NEXT without FOR". Such a line is now a label like any other, so
   `GOTO 30` jumps to the end of the loop's body.
 - An `INCLUDE` line inside a block comment is not expanded.
+- `SLEEP` with no argument generated Go that did not build.
+- `d = 1D+2` was read as `d + 2` and then refused by Go.
+- `STRING * 4` in a TYPE was accepted and ignored.
+- A SUB named after a soft keyword and called without brackets (`Explicit
+  v`) lost its argument.
+- A FOR counter the loop created inside an IF or another loop passed the
+  analyzer and was then unknown to Go after the block ended.
 - `dbasic fmt`: a line of a literal that runs over several lines is indented;
   `FOR EACH v IN []T{...}`, a field named after a type word (`bytes AS
   INTEGER`), a method named after a reserved word, and a function type
@@ -79,6 +137,28 @@ DBtui included, generates the same Go as before, byte for byte.
   (With `INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING` and `BOOLEAN` it
   is as before.) A typed constant has its type's methods; it no longer
   silently becomes another number type where Go would object.
+
+- `ON ERROR GOTO label` (that spelling) is no longer just another way to
+  write `ONERR GOTO`: it traps run-time errors, and its handler is lifted
+  out of the routine the way a GOSUB subroutine is. A handler that ends
+  without a `RESUME` still ends the routine, so programs that used it as
+  `ONERR GOTO` behave as before — but the handler's label must be at the
+  outer level of its routine, and a `GOTO` from outside to a label *inside*
+  the handler no longer builds. Write `ONERR GOTO` for the old, plain form.
+- `SHELL "command"` as a statement now shows the command's output. It used
+  to be a call of the `Shell` function with the result thrown away, so
+  nothing was seen. `Shell("command")`, with brackets, is still the function.
+- A failed `OPEN`, a `READ` past the DATA and the other classic run-time
+  errors stop the program with the same messages as before, but are now
+  errors with numbers that `ON ERROR GOTO` can catch.
+- `a& + b` is now the LONG variable `a&` plus `b`; it used to join `a` to
+  `+b`. `a & b`, `a&b` and `a&"text"` still join.
+- New built-in names: `Err`, `Erl`, `Pos`, `CsrLin`, `LOF`, `LOC`, `Seek`,
+  `Kill`, `ChDir`, `Files`, `Chain`, `Run`, `Command`, `Fre`, `Width`,
+  `MKI`/`CVI` and family, and a few behind statements (`RenameFile`,
+  `SeekFile`, `ShellRun`, `ViewPrint`, `SleepKey`, `SetEnvPair`,
+  `RaiseError`, `InputChars`, `LSetStr`, `RSetStr`). As always, a variable,
+  SUB or FUNCTION of your own with one of these names is used instead.
 
 ## 0.3.0
 

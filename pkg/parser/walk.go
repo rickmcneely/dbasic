@@ -49,9 +49,15 @@ func Inspect(node Node, fn func(Node) bool) {
 		if len(n.Dims) == 0 {
 			expr(n.ArraySize)
 		}
+		exprs(n.Lowers)
 		expr(n.Value)
 	case *ReDimStatement:
-		expr(n.ArraySize)
+		if len(n.Dims) > 0 {
+			exprs(n.Dims)
+		} else {
+			expr(n.ArraySize)
+		}
+		exprs(n.Lowers)
 	case *LetStatement:
 		expr(n.Value)
 	case *ConstStatement:
@@ -169,8 +175,18 @@ func Inspect(node Node, fn func(Node) bool) {
 	case *ReadStatement:
 		exprs(n.Targets)
 	case *OpenStatement:
+		expr(n.ModeExpr)
 		expr(n.Path)
 		expr(n.FileNum)
+		expr(n.RecLen)
+	case *RecordIOStatement:
+		expr(n.File)
+		expr(n.Pos)
+		expr(n.Var)
+	case *FieldStatement:
+		expr(n.File)
+		exprs(n.Widths)
+		exprs(n.Vars)
 	case *CloseStatement:
 		exprs(n.FileNums)
 	case *EnumStatement:

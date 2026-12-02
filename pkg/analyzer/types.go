@@ -68,6 +68,49 @@ type Type struct {
 	// IsError is set on a program's own type that has an `Error() AS STRING`
 	// method: a value of it (or a pointer to one) can be used as an ERROR.
 	IsError bool
+	// FixedLen is the n of `STRING * n` (0 for an ordinary string).
+	FixedLen int
+	// Lower is the first subscript of an array declared with one --
+	// DIM a(1 TO 10) -- and HasLower says that it was. An array declared
+	// without one starts at the program's OPTION BASE.
+	Lower    int
+	HasLower bool
+	// InRecord marks an array that is a field of a TYPE written the BASIC
+	// way -- scores(1 TO 5) AS INTEGER -- and so is stored in the record.
+	InRecord bool
+}
+
+// NeedsInit reports whether a variable of this type has to be set up when
+// it is declared: a fixed-length string starts out as that many spaces, and
+// so does every one inside a record.
+func (t *Type) NeedsInit() bool {
+	return t.needsInit(0)
+}
+
+func (t *Type) needsInit(depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	switch t.Kind {
+	case TypeString:
+		return t.FixedLen > 0
+	case TypeStruct:
+		for _, f := range t.Fields {
+			if f.Type == nil {
+				continue
+			}
+			// An array inside a record is part of the record; a list or a
+			// pointer is something else the record merely refers to.
+			ft := f.Type
+			for (ft.Kind == TypeSlice || ft.Kind == TypeArray) && ft.InRecord && ft.ElementType != nil {
+				ft = ft.ElementType
+			}
+			if (ft.Kind == TypeString || ft.Kind == TypeStruct) && ft.needsInit(depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // implementsError reports whether a value of this type satisfies Go's error

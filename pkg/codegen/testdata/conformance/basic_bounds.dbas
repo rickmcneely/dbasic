@@ -1,0 +1,66 @@
+' Classic BASIC conformance: explicit array bounds (DIM a(lo TO hi)),
+' UBOUND / LBOUND of a later subscript, NEXT with several variables, and a
+' FOR counter that outlives the block its loop was written in.
+
+CONST First = 1
+DIM a(1 TO 10) AS INTEGER, temps(-5 TO 5) AS DOUBLE
+DIM i AS INTEGER, j AS INTEGER, n AS INTEGER
+
+FOR i = 1 TO 10
+    a(i) = i * i
+NEXT
+PRINT "DIM a(1 TO 10): "; a(1); " "; a(10); " bounds "; LBOUND(a); " TO "; UBOUND(a)
+temps(-5) = -1.5 : temps(0) = 0.5 : temps(5) = 1.5
+PRINT "DIM temps(-5 TO 5): "; temps(-5); " "; temps(0); " "; temps(5); " bounds "; LBOUND(temps); " TO "; UBOUND(temps)
+
+' the lower bound may be a CONST; the upper one may be worked out
+n = 4
+DIM later(First TO n * 2) AS STRING
+later(1) = "first" : later(8) = "last"
+PRINT "computed upper bound: "; later(1); " "; later(8); " "; LBOUND(later); " TO "; UBOUND(later)
+
+' several subscripts, each with its own bounds
+DIM grid(1 TO 3, 0 TO 4) AS INTEGER
+grid(1, 0) = 10 : grid(3, 4) = 34
+PRINT "grid(1 TO 3, 0 TO 4): "; grid(1, 0); " "; grid(3, 4)
+PRINT "LBOUND(grid, 1) "; LBOUND(grid, 1); " UBOUND(grid, 1) "; UBOUND(grid, 1); _
+      " LBOUND(grid, 2) "; LBOUND(grid, 2); " UBOUND(grid, 2) "; UBOUND(grid, 2)
+
+' with only a size, the first subscript is 0 (or the OPTION BASE)
+DIM plain(3, 5) AS INTEGER
+PRINT "UBOUND(plain, 2): "; UBOUND(plain, 2); " LBOUND(plain, 2): "; LBOUND(plain, 2)
+
+' REDIM keeps the lower bound the array has, or gives it one
+REDIM a(1 TO 20)
+a(20) = 400
+PRINT "REDIM a(1 TO 20): "; a(20); " "; LBOUND(a); " TO "; UBOUND(a)
+REDIM PRESERVE a(25)
+PRINT "REDIM PRESERVE a(25): "; a(20); " "; LBOUND(a); " TO "; UBOUND(a)
+DIM list() AS INTEGER
+REDIM list(1 TO 3)
+list(3) = 33
+PRINT "DIM list() then REDIM list(1 TO 3): "; list(3); " "; LBOUND(list); " TO "; UBOUND(list)
+
+' arrays of records with bounds
+TYPE Point
+    x AS INTEGER
+    y AS INTEGER
+END TYPE
+DIM pts(1 TO 2) AS Point
+pts(2).x = 7
+PRINT "records: "; pts(2).x; " "; UBOUND(pts)
+
+' NEXT j, i closes both loops
+n = 0
+FOR i = 1 TO 3
+    FOR j = 1 TO 4
+        n = n + 1
+NEXT j, i
+PRINT "NEXT j, i: "; n; " passes, i = "; i; ", j = "; j
+
+' a counter the FOR itself created is still there after END IF
+IF n > 0 THEN
+    FOR k = 1 TO 5
+    NEXT k
+END IF
+PRINT "counter after END IF: "; k
