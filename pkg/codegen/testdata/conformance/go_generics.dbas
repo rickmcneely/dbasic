@@ -17,6 +17,49 @@ FUNCTION (c AS Coin) Value() AS DOUBLE
     RETURN c.cents
 END FUNCTION
 
+' --- type sets: an interface that lists types is a constraint
+INTERFACE Number
+    INTEGER OR INT64 OR DOUBLE
+END INTERFACE
+
+TYPE Meters AS DOUBLE
+
+INTERFACE Measure                      ' ~T: any type made from T
+    ~INTEGER OR ~DOUBLE
+END INTERFACE
+
+INTERFACE Labelled                     ' a type set and a method together
+    ~INTEGER
+    FUNCTION String() AS STRING
+END INTERFACE
+
+TYPE Grade AS INTEGER
+
+FUNCTION (g AS Grade) String() AS STRING
+    RETURN "grade " & INTEGER(g)
+END FUNCTION
+
+FUNCTION SumOf(OF T AS Number)(xs AS ...T) AS T
+    DIM total AS T
+    FOR EACH x IN xs
+        total += x
+    NEXT
+    RETURN total
+END FUNCTION
+
+FUNCTION Twice(OF T AS Measure)(x AS T) AS T
+    RETURN x + x
+END FUNCTION
+
+FUNCTION Describe(OF T AS Labelled)(x AS T) AS STRING
+    RETURN x.String() & " (" & INTEGER(x) & ")"
+END FUNCTION
+
+FUNCTION Longer(OF T AS ~STRING OR ~[]BYTE)(a AS T, b AS T) AS T    ' written in place
+    IF Len(a) >= Len(b) THEN RETURN a
+    RETURN b
+END FUNCTION
+
 FUNCTION Largest(OF T AS cmp.Ordered)(xs AS ...T) AS T
     DIM best AS T = xs[0]
     FOR EACH x IN xs
@@ -79,6 +122,16 @@ TYPE Settings
 END TYPE
 
 SUB Main()
+    ' --- a literal of a generic type: the type arguments, then the braces
+    DIM pair = Pair OF (STRING, INTEGER){Key: "k", Value: 7}
+    DIM leafNode = @Tree OF STRING{Val: "l"}
+    DIM top = Tree OF STRING{left: leafNode, val: "t"}     ' field names in any case
+    DIM filled = Stack OF INTEGER{items: []INTEGER{1, 2}}
+    PRINT "generic literal: "; pair.Key; pair.Value; " "; top.Left.Val; top.Val; " "; filled.Pop(); " "; Pair OF (INTEGER, BOOLEAN){1, TRUE}.Value
+
+    PRINT "type set: "; SumOf(1, 2, 3); " "; SumOf(1.5, 2.25); " "; SumOf(OF INT64)(4, 5)
+    PRINT "~T: "; Twice(Meters(2.5)); " "; Twice(21); " with a method: "; Describe(Grade(3)); " inline: "; Longer("ab", "abc")
+
     PRINT "inferred: "; Largest(3, 9, 4); " "; Largest("b", "a"); " "; Largest(1.5, 0.5)
     DIM labels AS []STRING = Convert([]INTEGER{1, 2}, FUNCTION(n AS INTEGER) AS STRING
         RETURN "n" & n

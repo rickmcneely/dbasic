@@ -41,6 +41,14 @@ Single-line comments start with an apostrophe (`'`):
 DIM x AS INTEGER  ' This is also a comment
 ```
 
+Block comments run from `/*` to `*/`, within a line or over several:
+
+```basic
+total = price /* before tax */ * quantity
+/* none of this
+   is read */
+```
+
 ### Identifiers
 
 Identifiers are names for variables, functions, and labels. They:
@@ -71,6 +79,8 @@ start:
 42
 -17
 0
+0xFF   0b1010   0o755     ' hexadecimal, binary, octal (also &HFF, &B1010, &O755)
+1_000_000   0xFF_FF       ' underscores may separate digits
 ```
 
 **Float literals:**
@@ -79,6 +89,13 @@ start:
 0.5
 .25
 2.5e-3
+0x1p4                     ' hexadecimal: 1 x 2^4
+```
+
+**Character literals** (a number: the character's code):
+```basic
+RUNE("a")                 ' 97 -- what Go writes 'a'
+BYTE("0")                 ' 48
 ```
 
 **String literals:**
@@ -176,6 +193,7 @@ LET ratio = 3.14     ' Inferred as DOUBLE
 ```basic
 CONST MAX_SIZE AS INTEGER = 100
 CONST PI AS DOUBLE = 3.14159
+CONST Monday AS Weekday = 1       ' a constant of one of your own types
 ```
 
 ### Assignment
@@ -206,11 +224,16 @@ result, ok = Divide(10, 2)
 | `+` | Addition | `5 + 3` → 8 |
 | `-` | Subtraction | `5 - 3` → 2 |
 | `*` | Multiplication | `5 * 3` → 15 |
-| `/` | Division | `5 / 2` → 2.5 |
+| `/` | Division (whole numbers give a whole number) | `5 / 2` → 2, `5 / 2.0` → 2.5 |
 | `\` | Integer division | `5 \ 2` → 2 |
 | `MOD` | Modulo | `5 MOD 3` → 2 |
 | `^` | Exponentiation | `2 ^ 3` → 8 |
-| `-` | Negation (unary) | `-5` |
+| `-` `+` | Sign (unary) | `-5`, `+5` |
+| `<<` `>>` | Shift bits | `1 << 4` → 16 |
+
+Assignment shorthand: `x += n`, `-=`, `*=`, `/=`, `x MOD= n`, `x <<= n`,
+`x >>= n`, `s &= text`, and `x++` / `x--`. Bit operations are functions:
+`BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitAndNot`.
 
 ### Comparison Operators
 
@@ -338,6 +361,8 @@ CASE ELSE
 END SELECT
 ```
 
+`FALLTHROUGH` as the last statement of a CASE carries on into the next one.
+
 ### EXIT Statement
 
 ```basic
@@ -358,6 +383,19 @@ DO
         EXIT DO
     ENDIF
 LOOP
+```
+
+To leave (or continue) a loop further out, label it on the line before and
+name the label:
+
+```basic
+rows:
+FOR r = 1 TO 10
+    FOR c = 1 TO 10
+        IF grid[r][c] = 0 THEN CONTINUE rows
+        IF grid[r][c] < 0 THEN EXIT FOR rows
+    NEXT
+NEXT
 ```
 
 ### CONTINUE Statement
@@ -492,6 +530,12 @@ LET names = ["Alice", "Bob", "Charlie"]
 ' Assign to typed slice
 DIM scores AS []INTEGER
 scores = [100, 95, 87, 92]
+
+' With the type written out: a slice, a fixed-size array, a map
+DIM xs = []INTEGER{1, 2, 3}
+DIM primes = [4]INTEGER{2, 3, 5, 7}
+DIM days = [...]STRING{"Sat", "Sun"}
+DIM stock = MAP OF STRING TO INTEGER{"apples": 3, "pears": 5}
 ```
 
 ### Array/Slice Access
@@ -524,6 +568,10 @@ start = data[:3]        ' [1, 2, 3]
 ' Copy entire slice
 DIM copy AS []INTEGER
 copy = data[:]
+
+' Limit the capacity too (Go's full slice expression)
+DIM capped AS []INTEGER
+capped = data[0:3:3]
 ```
 
 ### APPEND Function
@@ -806,6 +854,8 @@ END SUB
 IMPORT "fmt"
 IMPORT "strings"
 IMPORT "net/http" AS http
+IMPORT _ "image/png"          ' blank import: for its side effects
+IMPORT . "path"               ' dot import: Base(p) instead of path.Base(p)
 ```
 
 ### Using Package Functions
@@ -837,6 +887,7 @@ The runtime library provides these built-in functions:
 | `COPY(dst, src)` | Copy slice elements, returns count copied |
 | `MAKE(type, len, cap)` | Create slice/map/channel |
 | `DELETE(map, key)` | Delete key from map |
+| `CLEAR(x)` | Empty a map, or zero every element of a slice |
 | `CLOSE(channel)` | Close a channel |
 
 ### String Functions

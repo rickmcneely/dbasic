@@ -78,6 +78,18 @@ type TypeSpec struct {
 	Variadic bool
 	// TypeArgs instantiates a generic Go type: `atomic.Pointer OF Config`.
 	TypeArgs []*TypeSpec
+	// AutoLen marks the array type of a literal whose length is counted
+	// from its elements: [...]INTEGER{1, 2, 3}.
+	AutoLen bool
+	// IsStruct marks a struct type with no name, TYPE{X AS INTEGER, Y AS
+	// INTEGER}; StructFields are its fields.
+	IsStruct     bool
+	StructFields []*FieldDeclaration
+	// Union lists the alternatives of a type set, `INTEGER OR DOUBLE`, as
+	// written in an INTERFACE or after AS in a type parameter. Tilde marks
+	// one alternative as "any type built on this one" (~INTEGER).
+	Union []*TypeSpec
+	Tilde bool
 }
 
 func (t *TypeSpec) TokenLiteral() string { return t.Token.Literal }
@@ -106,6 +118,25 @@ func (t *TypeSpec) String() string {
 	if t.IsPointer {
 		return "POINTER TO " + t.ElementType.String()
 	}
+	if len(t.Union) > 0 {
+		alts := make([]string, len(t.Union))
+		for i, alt := range t.Union {
+			alts[i] = alt.String()
+		}
+		return strings.Join(alts, " OR ")
+	}
+	if t.Tilde {
+		plain := *t
+		plain.Tilde = false
+		return "~" + plain.String()
+	}
+	if t.IsStruct {
+		fields := make([]string, len(t.StructFields))
+		for i, f := range t.StructFields {
+			fields[i] = f.Name.Value + " AS " + f.Type.String()
+		}
+		return "TYPE{" + strings.Join(fields, ", ") + "}"
+	}
 	if t.IsChannel {
 		switch t.ChanDir {
 		case ChanRecv:
@@ -120,6 +151,9 @@ func (t *TypeSpec) String() string {
 	}
 	if t.IsArray {
 		if t.ElementType != nil {
+			if t.AutoLen {
+				return "[...]" + t.ElementType.String()
+			}
 			if t.ArraySize != nil {
 				return "[" + t.ArraySize.String() + "]" + t.ElementType.String()
 			}
@@ -717,6 +751,9 @@ func (rs *ReturnStatement) String() string {
 type ExitStatement struct {
 	Token    lexer.Token
 	ExitType string // FOR, WHILE, DO, SUB, FUNCTION
+	// Label names the loop to leave -- EXIT FOR outer -- when it is not the
+	// innermost one. The label is written on the line before that loop.
+	Label string
 }
 
 func (es *ExitStatement) statementNode()       {}
@@ -731,6 +768,8 @@ func (es *ExitStatement) String() string       { return "EXIT " + es.ExitType }
 type ContinueStatement struct {
 	Token    lexer.Token
 	LoopType string // FOR, WHILE, DO, or "" when written bare
+	// Label names the loop to carry on with: CONTINUE outer.
+	Label string
 }
 
 func (cs *ContinueStatement) statementNode()       {}
@@ -890,6 +929,7 @@ func (ms *MethodStatement) String() string {
 type EmbeddedDeclaration struct {
 	Token    lexer.Token
 	TypeName string // e.g., "walk.TableModelBase"
+	Pointer  bool   // EMBED POINTER TO T
 }
 
 type TypeStatement struct {
@@ -904,6 +944,8 @@ type TypeStatement struct {
 	// existing one -- TYPE Celsius AS DOUBLE, TYPE Names AS []STRING -- which
 	// can then have methods of its own. Such a type has no fields.
 	Underlying *TypeSpec
+	// Alias is set for `TYPE A = B`: A is another name for B, not a new type.
+	Alias bool
 }
 
 func (ts *TypeStatement) statementNode()       {}
@@ -1303,6 +1345,7 @@ type IndexExpression struct {
 	Index   Expression // For simple indexing or slice start
 	End     Expression // For slice end (nil if simple indexing)
 	IsSlice bool       // True if this is a slice operation [start:end]
+	Max     Expression // The capacity limit of a full slice: a[lo:hi:max]
 }
 
 func (ie *IndexExpression) expressionNode()      {}
@@ -1317,6 +1360,9 @@ func (ie *IndexExpression) String() string {
 		if ie.End != nil {
 			end = ie.End.String()
 		}
+		if ie.Max != nil {
+			end += ":" + ie.Max.String()
+		}
 		return "(" + ie.Left.String() + "[" + start + ":" + end + "])"
 	}
 	return "(" + ie.Left.String() + "[" + ie.Index.String() + "])"
@@ -1327,6 +1373,12 @@ type MemberExpression struct {
 	Token  lexer.Token
 	Object Expression
 	Member *Identifier
+	// MethodExpr is set by the analyzer when Object names a type rather
+	// than a value -- Account.Deposit -- which makes this the method as a
+	// plain function taking the receiver first. PtrRecv says the method has
+	// a pointer receiver, which Go wants written (*Account).Deposit.
+	MethodExpr bool
+	PtrRecv    bool
 }
 
 func (me *MemberExpression) expressionNode()      {}

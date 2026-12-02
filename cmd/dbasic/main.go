@@ -838,8 +838,22 @@ func emitDocFor(sb *strings.Builder, st parser.Statement, comments map[int]strin
 	case *parser.TypeStatement:
 		heading = "type " + s.Name.Value
 		line = s.Token.Line
+		if s.Underlying != nil {
+			// A one-line type: TYPE Celsius AS DOUBLE, or the alias
+			// TYPE Float = DOUBLE.
+			word := " AS "
+			if s.Alias {
+				word = " = "
+			}
+			sig = "TYPE " + s.Name.Value + word + typeSpecStr(s.Underlying)
+			break
+		}
 		sig = "TYPE " + s.Name.Value + "\n"
 		for _, e := range s.Embedded {
+			if e.Pointer {
+				sig += "    EMBED POINTER TO " + e.TypeName + "\n"
+				continue
+			}
 			sig += "    EMBED " + e.TypeName + "\n"
 		}
 		for _, f := range s.Fields {
@@ -852,6 +866,9 @@ func emitDocFor(sb *strings.Builder, st parser.Statement, comments map[int]strin
 		sig = "INTERFACE " + s.Name.Value + "\n"
 		for _, e := range s.Embedded {
 			sig += "    EMBED " + e + "\n"
+		}
+		for _, set := range s.TypeSets {
+			sig += "    " + typeSpecStr(set) + "\n"
 		}
 		for _, m := range s.Methods {
 			word := "FUNCTION "

@@ -98,12 +98,18 @@ func (l *Lexer) NextToken() Token {
 	case '+':
 		if l.peekChar() == '=' {
 			tok = l.twoCharToken(TOKEN_PLUS_ASSIGN)
+		} else if l.peekChar() == '+' && l.statementEndsAfter(2) {
+			tok = l.twoCharToken(TOKEN_INC)
 		} else {
 			tok = l.newToken(TOKEN_PLUS, l.ch)
 		}
 	case '-':
 		if l.peekChar() == '=' {
 			tok = l.twoCharToken(TOKEN_MINUS_ASSIGN)
+		} else if l.peekChar() == '-' && l.statementEndsAfter(2) {
+			// x-- is a statement only at the end of one; anywhere else two
+			// minus signs are a subtraction of a negative (a--b).
+			tok = l.twoCharToken(TOKEN_DEC)
 		} else if l.peekChar() == '>' {
 			ch := l.ch
 			l.readChar()
@@ -118,11 +124,35 @@ func (l *Lexer) NextToken() Token {
 			tok = l.newToken(TOKEN_ASTERISK, l.ch)
 		}
 	case '/':
+		if l.peekChar() == '*' {
+			// A block comment: everything up to the closing */, which may
+			// be lines away.
+			start := l.position
+			l.readChar()
+			l.readChar()
+			for l.ch != 0 && !(l.ch == '*' && l.peekChar() == '/') {
+				l.readChar()
+			}
+			if l.ch != 0 {
+				l.readChar() // onto the closing slash
+				l.readChar() // and past it
+			}
+			return Token{Type: TOKEN_BLOCK_COMMENT, Literal: l.input[start:l.position], Line: startLine, Column: startCol}
+		}
 		if l.peekChar() == '=' {
 			tok = l.twoCharToken(TOKEN_DIV_ASSIGN)
 		} else {
 			tok = l.newToken(TOKEN_SLASH, l.ch)
 		}
+	case '%':
+		// x %= 4 (with a space: x%= 4 assigns to the variable x%).
+		if l.peekChar() == '=' {
+			tok = l.twoCharToken(TOKEN_MOD_ASSIGN)
+		} else {
+			tok = l.newToken(TOKEN_ILLEGAL, l.ch)
+		}
+	case '~':
+		tok = l.newToken(TOKEN_TILDE, l.ch)
 	case '#':
 		tok = l.newToken(TOKEN_HASH, l.ch)
 	case '?':
@@ -167,6 +197,10 @@ func (l *Lexer) NextToken() Token {
 			tok = Token{Type: TOKEN_LTE, Literal: string(ch) + string(l.ch), Line: l.line, Column: l.column}
 		} else if l.peekChar() == '<' {
 			tok = l.twoCharToken(TOKEN_SHL)
+			if l.peekChar() == '=' {
+				l.readChar()
+				tok.Type, tok.Literal = TOKEN_SHL_ASSIGN, "<<="
+			}
 		} else if l.peekChar() == '-' {
 			// Channel receive operator `<-`. As in Go, the two characters
 			// are tokenized together whenever adjacent, so a comparison
@@ -184,6 +218,10 @@ func (l *Lexer) NextToken() Token {
 			tok = Token{Type: TOKEN_GTE, Literal: string(ch) + string(l.ch), Line: l.line, Column: l.column}
 		} else if l.peekChar() == '>' {
 			tok = l.twoCharToken(TOKEN_SHR)
+			if l.peekChar() == '=' {
+				l.readChar()
+				tok.Type, tok.Literal = TOKEN_SHR_ASSIGN, ">>="
+			}
 		} else {
 			tok = l.newToken(TOKEN_GT, l.ch)
 		}
@@ -266,6 +304,11 @@ func (l *Lexer) NextToken() Token {
 			tok.Type = LookupIdent(strings.ToUpper(tok.Literal))
 			tok.Line = startLine
 			tok.Column = startCol
+			// x MOD= 4: the remainder, assigned back.
+			if tok.Type == TOKEN_MOD && l.ch == '=' {
+				l.readChar()
+				tok.Type, tok.Literal = TOKEN_MOD_ASSIGN, "MOD="
+			}
 			return tok
 		} else if isDigit(l.ch) {
 			tok.Literal = l.readNumber()
@@ -284,6 +327,27 @@ func (l *Lexer) NextToken() Token {
 
 	l.readChar()
 	return tok
+}
+
+// statementEndsAfter reports whether nothing but the end of the statement
+// follows the n characters starting at the cursor: the end of the line, a
+// colon, a comment, or the ELSE of a one-line IF.
+func (l *Lexer) statementEndsAfter(n int) bool {
+	i := l.position + n
+	for i < len(l.input) && (l.input[i] == ' ' || l.input[i] == '\t' || l.input[i] == '\r') {
+		i++
+	}
+	if i >= len(l.input) {
+		return true
+	}
+	switch l.input[i] {
+	case '\n', ':', '\'':
+		return true
+	}
+	if i+4 <= len(l.input) && strings.EqualFold(l.input[i:i+4], "ELSE") {
+		return i+4 == len(l.input) || !(isLetter(l.input[i+4]) || isDigit(l.input[i+4]))
+	}
+	return false
 }
 
 // twoCharToken builds a token from the current character and the one after
@@ -342,7 +406,9 @@ func isHexDigit(c byte) bool {
 func isFloatLiteral(lit string) bool {
 	if len(lit) > 1 && lit[0] == '0' {
 		switch lit[1] {
-		case 'x', 'X', 'b', 'B', 'o', 'O':
+		case 'x', 'X':
+			return strings.ContainsAny(lit, "pP") // a hex float: 0x1p4
+		case 'b', 'B', 'o', 'O':
 			return false
 		}
 	}
@@ -450,10 +516,12 @@ func (l *Lexer) readNumber() string {
 			valid = func(c byte) bool { return c >= '0' && c <= '7' }
 		}
 		if valid != nil && l.readPosition+1 < len(l.input) && valid(l.input[l.readPosition+1]) {
+			isHex := l.peekChar() == 'x' || l.peekChar() == 'X'
 			l.readChar() // 0
 			l.readChar() // x / b / o
-			for valid(l.ch) {
-				l.readChar()
+			l.readDigits(valid)
+			if isHex {
+				l.readHexFloatTail()
 			}
 			return l.input[position:l.position]
 		}
@@ -465,16 +533,12 @@ func (l *Lexer) readNumber() string {
 		l.readChar()
 	}
 
-	for isDigit(l.ch) {
-		l.readChar()
-	}
+	l.readDigits(isDigit)
 
 	// Check for decimal point
 	if l.ch == '.' && !hasDecimal {
 		l.readChar()
-		for isDigit(l.ch) {
-			l.readChar()
-		}
+		l.readDigits(isDigit)
 	}
 
 	// Check for exponent
@@ -488,13 +552,50 @@ func (l *Lexer) readNumber() string {
 			if l.ch == '+' || l.ch == '-' {
 				l.readChar()
 			}
-			for isDigit(l.ch) {
-				l.readChar()
-			}
+			l.readDigits(isDigit)
 		}
 	}
 
 	return l.input[position:l.position]
+}
+
+// readDigits reads a run of digits. An underscore between two digits is
+// part of the number, as in Go: 1_000_000, 0xFF_FF. (An underscore that is
+// not followed by a digit is left alone -- it may be a line continuation.)
+func (l *Lexer) readDigits(valid func(byte) bool) {
+	for valid(l.ch) || (l.ch == '_' && valid(l.peekChar()) && l.position > 0 && valid(l.input[l.position-1])) {
+		l.readChar()
+	}
+}
+
+// readHexFloatTail reads the rest of a hexadecimal floating-point number
+// after its whole part: an optional fraction and the exponent that such a
+// number must have (0x1p4, 0x1.8p-3). If there is no exponent nothing is
+// read and the number is a plain hexadecimal integer.
+func (l *Lexer) readHexFloatTail() {
+	i := l.position
+	if i < len(l.input) && l.input[i] == '.' {
+		i++
+		for i < len(l.input) && (isHexDigit(l.input[i]) || l.input[i] == '_') {
+			i++
+		}
+	}
+	if i >= len(l.input) || (l.input[i] != 'p' && l.input[i] != 'P') {
+		return
+	}
+	i++
+	if i < len(l.input) && (l.input[i] == '+' || l.input[i] == '-') {
+		i++
+	}
+	if i >= len(l.input) || !isDigit(l.input[i]) {
+		return
+	}
+	for i < len(l.input) && isDigit(l.input[i]) {
+		i++
+	}
+	for l.position < i {
+		l.readChar()
+	}
 }
 
 // readString reads a string literal

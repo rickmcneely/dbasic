@@ -206,6 +206,7 @@ func Inspect(node Node, fn func(Node) bool) {
 		expr(n.Left)
 		expr(n.Index)
 		expr(n.End)
+		expr(n.Max)
 	case *MemberExpression:
 		expr(n.Object)
 	case *TypeAssertionExpression:
@@ -222,6 +223,14 @@ func Inspect(node Node, fn func(Node) bool) {
 		expr(n.Value)
 	case *ConvertExpression:
 		expr(n.Value)
+	case *CompositeLiteral:
+		for i, v := range n.Values {
+			// A key that is a field name is not an expression.
+			if i < len(n.Keys) && !(i < len(n.KeyIsField) && n.KeyIsField[i]) {
+				expr(n.Keys[i])
+			}
+			expr(v)
+		}
 	}
 }
 

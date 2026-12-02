@@ -539,3 +539,56 @@ func TestTokenColumnIsTokenStart(t *testing.T) {
 		}
 	}
 }
+
+// The Go-facing notation added after 0.3.0: more assignment operators,
+// increment and decrement, block comments, digit separators, hex floats.
+func TestNextToken_GoNotation(t *testing.T) {
+	input := "x MOD= 3\nx %= 3\nx <<= 1\nx >>= 1\nx++\ny--\na--b\nc++ : d-- ' gone\n" +
+		"IF q THEN x++ ELSE x--\n1 /* note */ + 2\n1_000 0xFF_FF 0x1p4 0x1.8p-3 0xFF 1_0.5 ~INTEGER 1 _\n+ 2"
+	tests := []struct {
+		expectedType    TokenType
+		expectedLiteral string
+	}{
+		{TOKEN_IDENT, "x"}, {TOKEN_MOD_ASSIGN, "MOD="}, {TOKEN_INT, "3"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "x"}, {TOKEN_MOD_ASSIGN, "%="}, {TOKEN_INT, "3"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "x"}, {TOKEN_SHL_ASSIGN, "<<="}, {TOKEN_INT, "1"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "x"}, {TOKEN_SHR_ASSIGN, ">>="}, {TOKEN_INT, "1"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "x"}, {TOKEN_INC, "++"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "y"}, {TOKEN_DEC, "--"}, {TOKEN_NEWLINE, "\n"},
+		// Two minus signs with something after them are a subtraction of a
+		// negative, as they always were.
+		{TOKEN_IDENT, "a"}, {TOKEN_MINUS, "-"}, {TOKEN_MINUS, "-"}, {TOKEN_IDENT, "b"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IDENT, "c"}, {TOKEN_INC, "++"}, {TOKEN_COLON, ":"},
+		{TOKEN_IDENT, "d"}, {TOKEN_DEC, "--"}, {TOKEN_COMMENT, "gone"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_IF, "IF"}, {TOKEN_IDENT, "q"}, {TOKEN_THEN, "THEN"}, {TOKEN_IDENT, "x"}, {TOKEN_INC, "++"},
+		{TOKEN_ELSE, "ELSE"}, {TOKEN_IDENT, "x"}, {TOKEN_DEC, "--"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_INT, "1"}, {TOKEN_BLOCK_COMMENT, "/* note */"}, {TOKEN_PLUS, "+"}, {TOKEN_INT, "2"}, {TOKEN_NEWLINE, "\n"},
+		{TOKEN_INT, "1_000"}, {TOKEN_INT, "0xFF_FF"}, {TOKEN_FLOAT, "0x1p4"}, {TOKEN_FLOAT, "0x1.8p-3"},
+		{TOKEN_INT, "0xFF"}, {TOKEN_FLOAT, "1_0.5"}, {TOKEN_TILDE, "~"}, {TOKEN_INTEGER, "INTEGER"},
+		// An underscore that ends the line is still a continuation.
+		{TOKEN_INT, "1"}, {TOKEN_PLUS, "+"}, {TOKEN_INT, "2"},
+		{TOKEN_EOF, ""},
+	}
+	l := New(input)
+	for i, tt := range tests {
+		tok := l.NextToken()
+		if tok.Type != tt.expectedType || tok.Literal != tt.expectedLiteral {
+			t.Fatalf("tests[%d]: got %s %q, want %s %q", i, tok.Type, tok.Literal, tt.expectedType, tt.expectedLiteral)
+		}
+	}
+}
+
+// A block comment may run over several lines and is handed back whole.
+func TestNextToken_BlockCommentSpansLines(t *testing.T) {
+	l := New("a /* one\n   two */ b\nc")
+	want := []TokenType{TOKEN_IDENT, TOKEN_BLOCK_COMMENT, TOKEN_IDENT, TOKEN_NEWLINE, TOKEN_IDENT, TOKEN_EOF}
+	for i, w := range want {
+		tok := l.NextToken()
+		if tok.Type != w {
+			t.Fatalf("token %d: got %s %q, want %s", i, tok.Type, tok.Literal, w)
+		}
+		if i == 4 && tok.Line != 3 {
+			t.Errorf("the token after a two-line comment and a newline is on line %d, want 3", tok.Line)
+		}
+	}
+}

@@ -903,3 +903,102 @@ END SUB`)
 		t.Errorf("the built-in JoinPath was emitted despite the program having its own:\n%s", code)
 	}
 }
+
+// compileChecked runs the whole front end and fails the test on any error.
+func compileChecked(t *testing.T, src string) string {
+	t.Helper()
+	goCode, errs := compileFull(src, "")
+	if len(errs) > 0 {
+		t.Fatalf("does not compile:\n%s", strings.Join(errs, "\n"))
+	}
+	return goCode
+}
+
+// The Go a few of the newer constructs must come out as. (What they DO is
+// pinned by the programs in testdata; this pins the shape where the shape
+// is the point.)
+func TestGenerateGoNotation(t *testing.T) {
+	src := `TYPE Weekday AS INTEGER
+TYPE Float = DOUBLE
+TYPE Engine
+    Power AS INTEGER
+END TYPE
+SUB (e AS POINTER TO Engine) Tune(by AS INTEGER)
+END SUB
+FUNCTION (e AS Engine) Show() AS STRING
+    RETURN ""
+END FUNCTION
+TYPE Car
+    EMBED POINTER TO Engine
+END TYPE
+CONST Monday AS Weekday = 1
+CONST Limit AS INTEGER = 10
+CONST Small AS BYTE = 7
+SUB Main()
+    DIM x AS INTEGER = 3
+    DIM n AS INTEGER = -(-x)
+    DIM d AS DOUBLE = x / 2.0
+    DIM w AS INTEGER = x / 2
+    DIM arr = [3]INTEGER{1, 2, 3}
+    DIM m = MAP OF STRING TO INTEGER{"a": 1}
+    DIM cut = arr[0:1:2]
+    DIM p = (POINTER TO INTEGER)(@x)
+    DIM tune = Engine.Tune
+    DIM show = Engine.Show
+    DIM r = RUNE("a")
+    x MOD= 2
+    x <<= 1
+    x++
+    outer:
+    FOR i = 1 TO 2
+        FOR j = 1 TO 2
+            IF j = 2 THEN CONTINUE outer
+            EXIT FOR outer
+        NEXT
+    NEXT
+END SUB
+`
+	out := compileChecked(t, src)
+	for _, want := range []string{
+		"const Monday Weekday = 1", // a named type: a typed constant
+		"const Limit = 10",         // BASIC's own number words stay untyped
+		"const Small byte = 7",
+		"type Float = float64",
+		"*Engine\n",
+		"-(-x)",
+		"float64(x) / 2.0",
+		"(x / 2)",
+		"[3]int{1, 2, 3}",
+		`map[string]int{"a": 1}`,
+		"arr[0:1:2]",
+		"(*int)(&x)",
+		"(*Engine).Tune",
+		"= Engine.Show",
+		"'a'",
+		"x %= 2",
+		"x <<= 1",
+		"x += 1",
+		"outer:\n\tfor i = 1",
+		"continue outer",
+		"break outer",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in the generated Go:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "--x") {
+		t.Errorf("a doubled minus must not be emitted as --:\n%s", out)
+	}
+}
+
+// Nothing in the newer notation lets source text through as Go: a label, a
+// field key and a dot-imported name are all emitted as names and no more.
+func TestGoNotationEmitsOnlyNames(t *testing.T) {
+	src := "IMPORT . \"strings\"\nSUB Main()\n    DIM s = ToUpper(\"x\")\n    DIM t AS Builder\n    lbl$:\n    FOR i = 1 TO 2\n        EXIT FOR lbl$\n    NEXT\nEND SUB\n"
+	out := compileChecked(t, src)
+	for _, want := range []string{`. "strings"`, "ToUpper(\"x\")", "var t Builder", "break lbl_s", "lbl_s:\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in the generated Go:\n%s", want, out)
+		}
+	}
+}

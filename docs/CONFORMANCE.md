@@ -37,21 +37,19 @@ which is what `dbasic build` gets from `go mod init`.
 
 | | Yes | Different | No | Rows |
 |---|---|---|---|---|
-| Go | 92 | 23 | 32 | 147 |
-| Classic BASIC | 69 | 21 | 38 | 128 |
+| Go | 120 | 25 | 3 | 148 |
+| Classic BASIC | 70 | 20 | 38 | 128 |
 
-**Go.** The core of the language is there: every type except complex
-numbers and anonymous structs, methods, interfaces, embedding, generics,
-closures, defer / panic / recover, goroutines, channels and select, and the
-standard library called directly with DBasic code passed in as callbacks and
-DBasic types satisfying Go interfaces. What is missing is mostly notation —
-literals for maps and arrays, `iota`, three-index slices, labelled break,
-`fallthrough`, `x++`, the compound operators beyond `+= -= *= /=`, type
-aliases, dot imports — plus cgo and the ability to write a package of your
-own. "Uses all Go packages" holds for calling them; it does not hold for the
-corners listed under *No* (indexing a named Go map type, a one-value
-iterator in `FOR EACH`, an interface whose method is named like a reserved
-word).
+**Go.** The language is there: every type, methods, interfaces (method
+sets and type sets), embedding, generics, closures, defer / panic / recover,
+goroutines, channels and select, every kind of literal, every statement,
+and the standard library called directly with DBasic code passed in as
+callbacks and DBasic types satisfying Go interfaces. Where a row says
+*Different* the thing is done through a spelling of DBasic's own: bit
+operations are functions because `&` and `^` belong to BASIC, an ENUM does
+the work of `iota`, a FUNCTION has one implicit named result. What is not
+available is everything about the build rather than the language: writing a
+package for other programs to import, cgo, and `//go:` directives.
 
 **Classic BASIC.** Structured programs and plain line-numbered ones both
 carry over: declarations, arrays, records, every form of IF / SELECT CASE /
@@ -85,29 +83,28 @@ from Classic BASIC") gives the reason, it is quoted.
 ### Defects found while measuring
 
 Not design: each of these is the compiler accepting something and then
-getting it wrong, or contradicting its own reference. They are recorded in
-the tables above and collected here because each looks like a small fix.
+getting it wrong. They are recorded in the tables above and collected here.
 
-| What was written | What happened |
+| What was written | What happens |
 |---|---|
-| `PRINT -(-x)` | emitted as `--x`: `syntax error: unexpected --, expected expression` |
-| `n / 2.0` with `n` an INTEGER variable | integer division (3 for n = 7); LANGUAGE_REFERENCE.md says a fraction on either side gives a fraction |
-| `FOR i = 1 TO 3 … NEXT` then `PRINT i`, `i` not DIMmed | `undefined: i`; LANGUAGE_REFERENCE.md says the counter "is then still there" |
 | `SLEEP` with no argument | `Sleep is not defined` from the Go build |
-| `TYPE Alias = INTEGER` | not rejected: `invalid recursive type: Alias refers to itself` |
-| `CONST Monday AS Weekday = 1` | the type is dropped; the Go constant is untyped |
 | `DIM d AS DOUBLE : d = 1D+2` | not rejected: `(d + 2) (value of type float64) is not used` |
 | `nm AS STRING * 4` in a TYPE | accepted and ignored |
-| `RETURN @MyErr{…}` from a `FUNCTION … AS ERROR` | `cannot return POINTER TO MyErr as ERROR`, though the type has an `Error` method |
-| `DIM f AS SUB(INTEGER) = acc.Add` (Add is a SUB method) | `cannot assign FUNCTION(INTEGER) AS () to SUB(INTEGER)` |
-| `FOR EACH v IN seq` with a one-value iterator | two loop variables emitted; Go refuses |
-| `[3]INTEGER{1, 2, 3}` | emitted as a slice literal |
-| `NEW(INTEGER)` | emitted as `new(INTEGER)` |
-| `EMBED POINTER TO Inner` | emitted with `POINTER` in the Go |
-| `h["A"]` on an `http.Header` | `array index must be integer` |
 | `Explicit v` — a SUB named `Explicit`, called without brackets | emitted as `Explicit()` followed by `v`: `too few arguments passed to Explicit` |
 | `SHELL "echo hi"` as a statement | compiles, runs the command, shows nothing |
-| the first two `analyzer.New()` calls made at the same moment | `fatal error: concurrent map read and map write` (the built-in name table is filled without a lock); seen running `go test -run TestConformance` alone, and worked around in the test |
+
+The first measurement found thirteen more, since fixed, each now held by a
+program in the suite or a unit test: `-(-x)` emitted as `--x`; `n / 2.0`
+dividing whole numbers; a FOR counter the loop created being gone after
+NEXT; `CONST Monday AS Weekday` losing its type; a type with an `Error`
+method not being accepted as an ERROR; `DIM f AS SUB(INTEGER) = acc.Add`;
+a one-value iterator in FOR EACH; `[3]INTEGER{…}` emitted as a slice
+literal; `NEW(INTEGER)`; `EMBED POINTER TO T`; `TYPE A = B`; indexing an
+`http.Header`; and a data race between the first two `analyzer.New()` calls
+(`go test -race ./pkg/codegen -run TestConformance` now passes, and the
+test no longer makes a first call on its own to dodge it). One more turned
+up on the way and went with them: a line number in front of the line that
+closes a block (`30 NEXT`, `70 END IF`) was refused as `NEXT without FOR`.
 
 ## Go
 
@@ -119,15 +116,15 @@ the Go spelling is used unchanged.
 | Go | DBasic | Status | Proof, or what happens |
 |---|---|---|---|
 | Line comments `//` | `'` or `REM` | **Different** | Spelled the BASIC way. `basic_program_structure` |
-| Block comments `/* */` | — | **No** | `DIM x AS INTEGER = 5 /* c */` → `unexpected token: *` |
+| Block comments `/* */` | the same | **Yes** | On one line or over several; one that runs past a line end counts as the end of that line, as in Go. `go_types_basic` |
 | Statements end at a newline; `;` separates | newline; `:` separates; trailing `_` continues | **Different** | No semicolon insertion to think about. `basic_program_structure` |
 | Identifiers are case-sensitive | DBasic names are case-insensitive; Go package names keep Go's case | **Different** | `Total` and `total` are one variable. `basic_program_structure`, `go_packages` |
 | Integer literals: decimal, `0x`, `0o`, `0b` | `42`, `0xFF`, `0o17`, `0b101` (also `&HFF`, `&O17`, `&B101`) | **Yes** | `go_types_basic` |
-| Digit separators `1_000` | — | **No** | `undefined: _000` |
+| Digit separators `1_000` | the same: `1_000_000`, `0xFF_FF`, `0b1010_1010`, `1_0.2_5` | **Yes** | `go_types_basic` |
 | Floating-point literals, exponents | `3.14`, `1e3`, `2.5e-3` | **Yes** | `go_types_basic` |
-| Hexadecimal float literals `0x1p4` | — | **No** | `undefined: p4` |
-| Imaginary literals `2i` | — | **No** | No complex numbers at all (see complex types) |
-| Rune literals `'a'` | `RUNE(97)`, `RUNE(Asc("a"))` | **No** | `'` begins a comment: `DIM r AS RUNE = 'a'` → `unexpected token: COMMENT` |
+| Hexadecimal float literals `0x1p4` | the same: `0x1p4`, `0x1.8p1`, `0xAp-2` | **Yes** | `go_types_basic` |
+| Imaginary literals `2i` | `Complex(0, 2)` | **Different** | There is no `i` suffix (`2i` reads as the number 2 followed by a name); the imaginary part is the second argument of `Complex`. `go_types_basic` |
+| Rune literals `'a'` | `RUNE("a")`; also `BYTE("a")` | **Yes** | `'` begins a comment, so the character is written as a one-character string inside `RUNE( )`. It is a constant, emitted as Go's `'a'`, and takes the string escapes (`RUNE("\n")`). `RUNE("ab")` → `RUNE("ab") needs exactly one character`. `go_types_basic` |
 | Interpreted string literals with `\n \t \" \\ \u` | `"..."` (a quote may also be doubled: `""`) | **Yes** | `go_types_basic` |
 | Raw string literals | `` `...` `` | **Yes** | `go_types_basic` |
 
@@ -137,7 +134,7 @@ the Go spelling is used unchanged.
 |---|---|---|---|
 | Untyped constants, constant expressions | `CONST Limit = 10`, `CONST MB = KB * KB` | **Yes** | `go_constants_operators` |
 | Arbitrary-precision constant arithmetic | `CONST Wide = 1 << 100` … `Wide >> 98` | **Yes** | `go_constants_operators` |
-| Typed constants `const x T = v` | `CONST x AS T = v` | **Different** | Accepted, but the Go constant is emitted untyped, so `CONST Monday AS Weekday = 1` then `Monday.Tomorrow()` fails: `Monday.Tomorrow undefined (type untyped int has no field or method Tomorrow)`. Assign it to a `DIM … AS Weekday` first. `go_constants_operators` |
+| Typed constants `const x T = v` | `CONST x AS T = v` | **Yes** | A constant of a named type, a Go type or a sized type (`BYTE`, `UINT16` …) is typed in the Go: `CONST Monday AS Weekday = 1` has Weekday's methods, and `CONST Top AS BYTE = 250` then `Top + 10` is refused by Go (`Top + 10 (constant 260 of type byte) overflows byte`). With BASIC's own words — INTEGER, LONG, SINGLE, DOUBLE, STRING, BOOLEAN — the Go constant stays untyped, so it goes on mixing with every number type as a number written in place does. `go_constants_operators` |
 | `const ( … )` blocks and `iota` | `ENUM Name … END ENUM` | **Different** | ENUM numbers from 0, each one more than the last, with explicit values allowed; there is no `iota` expression (`1 << iota`). `CONST (` → `expected IDENT, got ( instead`. `go_constants_operators` |
 
 ### Types
@@ -147,26 +144,26 @@ the Go spelling is used unchanged.
 | `bool` | `BOOLEAN` | **Yes** | `go_types_basic` |
 | `int`, `int8`…`int64`, `uint`…`uint64`, `uintptr`, `byte`, `rune` | `INTEGER`/`INT`, `INT8`…`INT64` (`LONG`), `UINT`…`UINT64`, `UINTPTR`, `BYTE`, `RUNE` | **Yes** | Including Go's wrap-around on overflow. `go_types_basic` |
 | `float32`, `float64` | `SINGLE`/`FLOAT32`, `DOUBLE`/`FLOAT64` | **Yes** | `go_types_basic` |
-| `complex64`, `complex128` | — | **No** | `unknown type: COMPLEX128` |
+| `complex64`, `complex128` | `COMPLEX64`, `COMPLEX128` | **Yes** | Arithmetic, comparison, conversion between the two, `math/cmplx`. To the compiler they are opaque, like a type from a Go package, so mixing one with an INTEGER variable is Go's error (`cannot combine z * n — types complex128 and int do not match`): write `z * Complex(n, 0)`. `go_types_basic` |
 | `string` (immutable bytes, UTF-8) | `STRING` | **Yes** | `Len` counts bytes, `s[i]` is a byte, `s[a:b]` slices bytes. `go_types_basic` |
 | `[]byte(s)`, `[]rune(s)`, `string(b)`, `string(r)` | `[]BYTE(s)`, `[]RUNE(s)`, `STRING(b)`, `STRING(r)` | **Yes** | `go_types_basic` |
 | Array types `[N]T` (values, comparable, nested) | `[N]T` | **Yes** | `go_arrays_slices` |
 | Slice types `[]T` | `[]T` | **Yes** | `go_arrays_slices` |
 | Struct types | `TYPE Name … END TYPE` | **Yes** | `go_structs_pointers` |
-| Anonymous struct types `struct{…}` | — | **No** | `DIM v AS STRUCT` → `unknown type: STRUCT`. Every struct type has a name. |
+| Anonymous struct types `struct{…}` | `TYPE{X AS INTEGER, Y AS STRING}` | **Yes** | As the type of a variable, field, parameter or list element, and as a literal: `TYPE{X AS INTEGER, Y AS INTEGER}{1, 2}`. Each field is written `name AS type`, with a tag in backticks if wanted. `go_structs_pointers` |
 | Struct tags | a backtick string after the field's type | **Yes** | Read by `encoding/json`. `go_structs_pointers` |
 | Embedded fields (struct in struct, Go type in struct) | `EMBED T`, `EMBED pkg.T` | **Yes** | Fields and methods are promoted. `go_structs_pointers` |
-| Embedded pointer `*T` | — | **No** | `EMBED POINTER TO Inner` generates Go that does not build: `POINTER is not defined` |
+| Embedded pointer `*T` | `EMBED POINTER TO T` | **Yes** | Fields and methods are promoted through the pointer; the literal names it by the type, `Car{Engine: @Engine{…}}`. `go_structs_pointers` |
 | Pointer types `*T`, `**T` | `POINTER TO T` | **Yes** | `go_structs_pointers` |
 | Function types | `FUNCTION(T1, T2) AS R`, `FUNCTION(T) AS (R1, R2)`, `SUB(T)` | **Yes** | `go_functions_closures` |
 | Interface types (method sets) | `INTERFACE … END INTERFACE` | **Yes** | `go_methods_interfaces` |
 | Embedded interfaces | `EMBED Other`, `EMBED io.Reader` inside an INTERFACE | **Yes** | `go_methods_interfaces` |
 | `any` / `interface{}` | `ANY` | **Yes** | `go_methods_interfaces` |
-| Type-set interfaces (`~int \| float64`) | — | **No** | `INTEGER \| DOUBLE` in an INTERFACE → `unexpected INTEGER inside INTERFACE`. Use a Go constraint such as `cmp.Ordered`. |
+| Type-set interfaces (`~int \| float64`) | `INTEGER OR ~DOUBLE` on a line of an INTERFACE, or after AS in a type parameter | **Yes** | `OR` is Go's `\|` and `~T` means any type made from T. A type set may share an INTERFACE with methods. `go_generics` |
 | Map types | `MAP OF K TO V` | **Yes** | Any comparable key, any value type. `go_maps` |
 | Channel types, incl. `<-chan T` and `chan<- T` | `CHAN OF T`, `RECEIVE CHAN OF T`, `SEND CHAN OF T` | **Yes** | `go_concurrency` |
 | Type definitions `type T U` | `TYPE T AS U` | **Yes** | A new type that can carry methods. `go_constants_operators`, `go_methods_interfaces` |
-| Alias declarations `type T = U` | — | **No** | `TYPE Alias = INTEGER` is mis-read rather than rejected: `invalid recursive type: Alias refers to itself` (and `no Main() sub found`) |
+| Alias declarations `type T = U` | `TYPE T = U` | **Yes** | Another name for the same type (no conversion needed, and it has U's methods), where `TYPE T AS U` makes a new one. `go_types_basic` |
 | Zero values | the same | **Yes** | `go_types_basic` |
 
 ### Generics
@@ -178,7 +175,7 @@ the Go spelling is used unchanged.
 | Constraints: `any`, `comparable`, a Go constraint, a method-set interface | `ANY`, `COMPARABLE`, `cmp.Ordered`, a DBasic `INTERFACE` | **Yes** | `go_generics` |
 | Explicit instantiation `F[T](…)` | `F(OF T)(…)`, `pkg.F(OF []INTEGER)(…)` | **Yes** | `go_generics` |
 | Generic types and their methods | `TYPE Stack(OF T)`, used as `Stack OF INTEGER`, `Pair OF (STRING, INTEGER)` | **Yes** | `go_generics` |
-| Composite literal of a generic type `Tree[string]{…}` | `DIM t AS Tree OF STRING`, then set the fields | **No** | `@Tree OF STRING{Val: "l"}` → `unexpected token: OF` |
+| Composite literal of a generic type `Tree[string]{…}` | `Tree OF STRING{Val: "l"}`, `Pair OF (STRING, INTEGER){"k", 1}`, `@Tree OF STRING{…}` | **Yes** | `go_generics` |
 | Instantiating Go's generic types | `atomic.Pointer OF Settings` | **Yes** | `go_generics` |
 
 ### Declarations and scope
@@ -197,8 +194,8 @@ the Go spelling is used unchanged.
 | Named results | the function's own name | **Different** | Every FUNCTION has one implicit named result, set with `RETURN v` or `FuncName = v`; results cannot be given names of their own, and a deferred closure cannot change the result. `basic_procedures` |
 | Variadic parameters, spread `xs...` | `nums AS ...INTEGER`, `F(xs...)` | **Yes** | `go_functions_closures` |
 | Methods with value and pointer receivers | `FUNCTION (r AS T) M()`, `SUB (r AS POINTER TO T) M()` | **Yes** | `go_methods_interfaces` |
-| A method named like a reserved word (`Next`, …) | — | **No** | `FUNCTION (d AS Weekday) Next()` → `expected IDENT, got NEXT instead`. *Calling* such a Go method (`rows.Next()`) is fine; *declaring* one is not, so a Go interface that requires it cannot be implemented. |
-| Declaring your own packages | `INCLUDE "file.dbas"` | **No** | A program is always one `package main`; INCLUDE pastes source in. There is no way to write an importable package. |
+| A method named like a reserved word (`Next`, …) | `FUNCTION (r AS T) Next() AS BOOLEAN` | **Yes** | After the receiver, and in an INTERFACE, a method may have any name: Next, Select, Type, End, Print, If, Loop are all exercised, declared and called. `go_methods_interfaces` |
+| Declaring your own packages | `INCLUDE "file.dbas"` | **No** | A program is always one `package main`; INCLUDE pastes source in. An importable package needs a module of its own, a package clause, and Go's rule that only capitalised names are exported — which case-insensitive names cannot honour. Not attempted. |
 
 ### Expressions
 
@@ -207,30 +204,30 @@ the Go spelling is used unchanged.
 | Struct literals, keyed and positional; `&T{…}` | `Point{X: 1, Y: 2}`, `Point{1, 2}`, `@Point{…}` | **Yes** | `go_structs_pointers` |
 | Slice literals | `[]INTEGER{1, 2, 3}`, `[]ANY{1, "s"}`, `[]POINTER TO T{…}` | **Yes** | `go_arrays_slices`, `go_statements` |
 | Elided inner types `[][]int{{1, 2}}` | `[][]INTEGER{[]INTEGER{1, 2}}` | **Different** | The inner type must be written out; `{{1, 2}}` → `expected string key in JSON object`. `go_arrays_slices` |
-| Array literals `[3]int{…}`, `[...]int{…}` | `DIM a AS [3]INTEGER`, then assign | **No** | `[3]INTEGER{1, 2, 3}` is emitted as a slice literal: `cannot use []int{…} ([]int) as [3]int` |
-| Map literals `map[K]V{…}` | `DIM m AS MAP OF K TO V`, then assign; `{"k": v}` for a `JSON` (`map[string]any`) | **No** | `MAP OF STRING TO INTEGER{"a": 1}` → `unexpected token: OF`; `template.FuncMap{"k": v}` → `expected field name in struct literal`. The JSON literal is proved by `go_maps` |
+| Array literals `[3]int{…}`, `[...]int{…}` | `[3]INTEGER{1, 2, 3}`, `[...]STRING{"a", "b"}`, `[5]INTEGER{1: 10, 3: 30}` | **Yes** | `go_arrays_slices` |
+| Map literals `map[K]V{…}` | `MAP OF STRING TO INTEGER{"a": 1, "b": 2}`; `Ages{"ann": 30}` and `url.Values{"q": xs}` for a named map type | **Yes** | Keys and values are any expressions; the literal may run over several lines and end with a comma. (`{"k": v}` with no type is still a `JSON`, Go's `map[string]any`.) `go_maps`, `go_packages` |
 | Function literals, closures capturing by reference | `FUNCTION(…) AS T … END FUNCTION`, `SUB(…) … END SUB` | **Yes** | `go_functions_closures` |
 | Loop variable captured per iteration (Go 1.22) | `FOR EACH` yes; `FOR i = …` no | **Different** | A `FOR` counter is one variable for the whole loop, so closures made in it all see its final value (`40 40 40`); `FOR EACH` variables are per pass (`10 20 30`). `go_functions_closures` |
 | Selectors, automatic pointer dereference | `p.Field`, `p.Method()` | **Yes** | `go_structs_pointers` |
-| Method values `v.Method` | `DIM f = v.Method` | **Yes** | With the type left to inference. Naming it fails for a SUB method: `DIM f AS SUB(INTEGER) = acc.Add` → `cannot assign FUNCTION(INTEGER) AS () to SUB(INTEGER)`. `go_functions_closures` |
-| Method expressions `T.Method` | — | **No** | `Acc.Add` → `undefined: Acc` |
+| Method values `v.Method` | `DIM f = v.Method`, `DIM f AS SUB(INTEGER) = v.Method` | **Yes** | `go_functions_closures` |
+| Method expressions `T.Method` | `Acc.Add` | **Yes** | The method as a function that takes the receiver first. For a method with a pointer receiver the compiler writes Go's `(*Acc).Add` and the first argument is a pointer. That is for the program's own types. A Go type's method is written as in Go when its receiver is a value (`time.Duration.String`); for a pointer receiver there is no spelling (`strings.Builder.Len` → `needs pointer receiver (*strings.Builder).Len`). `go_functions_closures` |
 | Index expressions on arrays, slices, strings, maps | `a[i]`, `m[key]` (also `a(i)` for DIM arrays) | **Yes** | `go_arrays_slices`, `go_maps` |
 | Indexing through a pointer to an array `p[i]` | `(^p)[i]` | **Different** | `pa[1]` → `cannot index type POINTER TO INTEGER()`. `go_arrays_slices` |
-| Indexing a named Go map type (`http.Header`, `template.FuncMap`) | the type's methods, or a `MAP OF …` variable | **No** | `h["A"]` → `array index must be integer` / `cannot index type http.Header` |
+| Indexing a named Go map type (`http.Header`, `url.Values`) | `h["Accept"]`, `v, ok = h[key]`, `h[key] = xs` | **Yes** | `go_packages` |
 | Comma-ok map lookup | `v, ok = m[key]` | **Yes** | `go_maps` |
 | Slice expressions `a[lo:hi]`, `a[:hi]`, `a[lo:]`, `a[:]` | the same | **Yes** | `go_arrays_slices` |
-| Full slice expressions `a[lo:hi:max]` | — | **No** | `s[1:3:4]` → `expected ], got : instead` |
+| Full slice expressions `a[lo:hi:max]` | the same | **Yes** | `go_arrays_slices` |
 | Type assertions `x.(T)`, `v, ok := x.(T)` | `x.(T)`, `v, ok = x.(T)`, `x.(POINTER TO T)` | **Yes** | `go_methods_interfaces` |
 | Calls; passing functions; calling a literal in place | the same | **Yes** | `go_functions_closures` |
 | Conversions `T(x)` | `DOUBLE(n)`, `UINT8(x)`, `Celsius(37)`, `time.Duration(ms)` | **Yes** | Mixed numeric types also convert without being asked. `go_types_basic` |
-| Conversions to a pointer or other parenthesised type `(*T)(p)` | — | **No** | `(POINTER TO INT32)(p)` → `expected ), got TO instead` |
+| Conversions to a pointer type `(*T)(p)` | `(POINTER TO T)(p)` | **Yes** | Which is what turns an `unsafe.Pointer` back into a pointer. `go_structs_pointers` |
 | Arithmetic `+ - * /`, integer division truncates | the same | **Yes** | `go_constants_operators` |
 | Remainder `%` | `MOD` | **Yes** | Same sign rule as Go (`-17 MOD 5` is −2). `go_constants_operators` |
-| Unary `-` | `-x` | **Yes** | But a doubled minus generates bad Go: `-(-x)` is emitted as `--x` → `syntax error: unexpected --, expected expression`. `go_constants_operators` |
-| Unary `+` | — | **No** | `PRINT +x` → `unexpected token: +` |
+| Unary `-` | `-x` | **Yes** | `-(-x)` and `- -x` included. `go_constants_operators` |
+| Unary `+` | `+x` | **Yes** | `go_constants_operators` |
 | Shifts `<< >>` | `<<`, `>>` | **Yes** | `go_constants_operators` |
 | Bitwise `& \| ^` and unary `^` | `BitAnd(a, b)`, `BitOr`, `BitXor`, `BitNot(a)` | **Different** | Functions, because `&` is string concatenation and `^` is exponentiation. `go_constants_operators` |
-| Bit clear `&^` | `BitAnd(a, BitNot(b))` | **Different** | No operator and no `BitAndNot` (`undefined function: BitAndNot`). `go_constants_operators` |
+| Bit clear `&^` | `BitAndNot(a, b)` | **Different** | A function, like the other bit operators. `go_constants_operators` |
 | Comparison `== != < <= > >=` | `= <> < <= > >=` | **Yes** | On numbers, strings, structs, arrays, pointers, interfaces. `go_constants_operators`, `go_structs_pointers` |
 | Logical `&& \|\| !` with short-circuit | `AND`, `OR`, `NOT` (and `XOR`) | **Yes** | Numbers are also accepted as operands and conditions, zero being false. `go_constants_operators` |
 | Address-of `&x`, dereference `*p` | `@x`, `^p` | **Yes** | `go_structs_pointers` |
@@ -244,25 +241,26 @@ the Go spelling is used unchanged.
 |---|---|---|---|
 | Assignment, tuple assignment, swap | `a, b = b, a` | **Yes** | `go_constants_operators` |
 | `+= -= *= /=` | the same, plus `&=` | **Yes** | `go_constants_operators` |
-| `%= <<= >>= &= \|= ^= &^=` | — | **No** | `x %= 4` → `unexpected token: ILLEGAL`; `x <<= 1` → `unexpected token: =` |
-| `x++`, `x--` | `x += 1` | **No** | `x++` → `unexpected token: +` |
+| `%= <<= >>=` | `x MOD= n` (or `x %= n`), `x <<= n`, `x >>= n` | **Yes** | `%=` needs the space before it: `x%= 4` assigns to a variable called `x%`. `go_constants_operators` |
+| `&= \|= ^= &^=` | `x = BitAnd(x, m)`, `BitOr`, `BitXor`, `BitAndNot` | **Different** | `&=` is taken (it joins text onto a STRING), and bit operations are functions throughout, so these are written out. `go_constants_operators` |
+| `x++`, `x--` | the same | **Yes** | A statement, as in Go: on a variable, a field or an element, at the end of a line, before a `:` or before the ELSE of a one-line IF. Anywhere else two signs are still arithmetic (`5--3` is 8). `go_constants_operators` |
 | `if` / `else if` / `else` | `IF … THEN … ELSEIF … ELSE … ENDIF` | **Yes** | `go_statements` |
-| `if` and `switch` with an init statement | — | **No** | No spelling; put the statement on the line before |
+| `if` and `switch` with an init statement | the statement on the line before | **Different** | No one-line spelling was added: BASIC has nothing that reads as "first do this, then test that" inside an IF. The two-line form does the same work, except that the variable lives on after the IF. `go_statements` |
 | `for` with init; condition; post | `FOR i = a TO b STEP c` | **Different** | Counting loops only, and the bound is included; anything else is a WHILE or DO. `go_statements` |
 | `for cond {}`, `for {}` | `WHILE … WEND`, `DO … LOOP` | **Yes** | `go_statements` |
 | `for range` over a slice, array, map, channel | `FOR EACH v IN xs`, `FOR EACH k, v IN xs` | **Yes** | `go_statements` |
 | `for range` over an integer (Go 1.22) | `FOR EACH i IN 3` | **Yes** | `go_statements` |
 | `for range` over a string | `FOR EACH i, ch IN s` | **Different** | `i` is the byte offset as in Go, but `ch` is a one-character STRING, not a RUNE. Range over `[]RUNE(s)` for code points. `go_statements`, `go_types_basic` |
 | `for range` over a function, two values (`iter.Seq2`, Go 1.23) | `FOR EACH k, v IN seq` | **Yes** | Go's iterators and ones written in DBasic. `go_statements` |
-| `for range` over a function, one value (`iter.Seq`) or none | `slices.Collect(seq)`, then FOR EACH | **No** | `FOR EACH v IN seq` always emits two loop variables: `range over seq (variable of type func(func(int) bool)) permits only one iteration variable` |
+| `for range` over a function, one value (`iter.Seq`) | `FOR EACH v IN seq` | **Yes** | Go must be told how many variables to bind, so the compiler has to know the collection is a one-value iterator. It does for a DBasic function type, for anything declared `iter.Seq OF T`, and for the standard library's iterator functions called in place (`slices.Values`, `slices.Chunk`, `maps.Keys`, `maps.Values`, `strings.Lines`, `strings.SplitSeq` …). The result of any other Go function goes into a variable declared `AS iter.Seq OF T` first; ranged directly it is taken for a list (`range over … permits only one iteration variable`). `go_statements` |
 | `switch` on a value, case lists, `default` | `SELECT CASE x` … `CASE 2, 3` … `CASE ELSE` | **Yes** | Plus ranges (`CASE 1 TO 5`) and comparisons (`CASE IS > 5`), which Go lacks. `go_statements` |
 | Tagless `switch { case cond: }` | `SELECT CASE TRUE` | **Different** | `go_statements` |
-| `fallthrough` | — | **No** | `undefined: FALLTHROUGH` |
+| `fallthrough` | `FALLTHROUGH` | **Yes** | The last statement of a CASE; also with `CASE 1 TO 5` and `CASE IS > 5`. Anywhere else: `FALLTHROUGH must be the last statement of a CASE that has another CASE after it`. `go_statements` |
 | Type switch, with the variable narrowed per case | `SELECT TYPE v` … `CASE INTEGER` … `CASE NIL` | **Yes** | `go_statements`, `go_methods_interfaces` |
 | `select` with receive, send and `default` cases | bare `SELECT` with `CASE RECEIVE v FROM ch`, `CASE RECEIVE v, ok FROM ch`, `CASE SEND x TO ch`, `CASE ELSE` | **Yes** | `go_concurrency` |
 | `break`, `continue` | `EXIT FOR` / `EXIT DO` / `EXIT WHILE`, `CONTINUE` | **Yes** | `go_statements` |
 | `break` inside a `switch` inside a loop | `EXIT FOR` leaves the loop | **Different** | Go's bare `break` would leave only the switch; a CASE never needs a break. `go_statements` |
-| Labelled `break` / `continue` | `GOTO label` | **No** | `EXIT FOR outer` → `undefined: outer`; `CONTINUE outer` → `undefined: CONTINUE`. GOTO does the job: `go_statements` |
+| Labelled `break` / `continue` | `EXIT FOR label`, `EXIT WHILE label`, `EXIT DO label`, `CONTINUE label` | **Yes** | The label goes on the line before the loop it names. `EXIT FOR nowhere` → `no loop around this statement is labelled nowhere`. `go_statements` |
 | `goto` and labels | `GOTO label`, `label:` | **Yes** | With Go's rule that it may not jump into a block. `go_statements` |
 | `return` | `RETURN`, `RETURN a, b` | **Yes** | `go_functions_closures` |
 | `defer` | `DEFER call(…)`, `DEFER SUB() … END SUB()` | **Yes** | LIFO; arguments evaluated at the DEFER. `go_functions_closures` |
@@ -278,13 +276,13 @@ the Go spelling is used unchanged.
 | `copy` | `COPY(dst, src)` | **Yes** | `go_arrays_slices` |
 | `delete` | `DELETE(m, key)` | **Yes** | `go_maps` |
 | `make` | `DIM m AS MAP OF …` (ready to use); `REDIM xs(n)` or `DIM xs(n) AS T`; `MAKE_CHAN(T, n)` | **Different** | `MAKE([]INTEGER, 2, 10)` → `expected type name after [] for slice literal`, so a slice's capacity cannot be chosen. `go_arrays_slices`, `go_maps`, `go_concurrency` |
-| `new` | `NEW(TypeName)`, or `@T{}` | **Different** | Works for a named type; `NEW(INTEGER)` emits `new(INTEGER)`: `INTEGER is not defined`. `go_structs_pointers` |
+| `new` | `NEW(TypeName)`, or `@T{}` | **Different** | The argument is the name of a type — `NEW(Point)`, `NEW(INTEGER)` — not a type expression: `NEW(POINTER TO T)` and `NEW([]T)` do not parse. `go_structs_pointers` |
 | `min`, `max` | `Min(a, b)`, `Max(a, b)` | **Different** | Exactly two numbers: `Min(3, 1, 2)` → `wrong number of arguments: expected 2, got 3`; strings are refused. `go_constants_operators` |
-| `clear` | — | **No** | `undefined function: CLEAR` |
+| `clear` | `CLEAR(m)`, `CLEAR(xs)` | **Yes** | `go_maps` |
 | `close` | `CLOSE(ch)` | **Yes** | `go_concurrency` |
-| `complex`, `real`, `imag` | — | **No** | `undefined function: COMPLEX` |
+| `complex`, `real`, `imag` | `Complex(re, im)`, `Real(z)`, `Imag(z)` | **Yes** | Whole-number arguments to `Complex` are converted for you. `go_types_basic` |
 | `panic`, `recover` | `PANIC(v)`, `RECOVER()` | **Yes** | Including recovering Go's own run-time panics. `go_functions_closures` |
-| `print`, `println` | `PRINT` | **No** | `undefined function: PRINTLN` |
+| `print`, `println` | `Println(a, b)`; `PRINT` for everyday output | **Different** | `Println(…)` is Go's `println` (unformatted, to standard error). Go's `print` has no spelling of its own, PRINT being the statement that writes to standard output. `go_functions_closures` |
 
 ### Packages
 
@@ -293,7 +291,7 @@ the Go spelling is used unchanged.
 | Import with the default name | `IMPORT "encoding/hex"` | **Yes** | `go_packages` |
 | Import with an alias | `IMPORT "math" AS m` | **Yes** | `go_packages` |
 | Blank import | `IMPORT _ "embed"` | **Yes** | `go_packages` |
-| Dot import | — | **No** | `IMPORT . "strings"` → `expected STRING, got . instead` |
+| Dot import | `IMPORT . "path"` | **Yes** | The package's names are then used bare, in Go's letter case. In a program with a dot import the compiler cannot tell a misspelt name from one of the package's, so that check passes to Go; and DBasic's built-ins keep their names (`Join` is the built-in, not `path.Join`), so a program cannot use a built-in and dot-import a package that has the same name: `Abs already declared through dot-import of package math`. `go_packages` |
 | Calling the standard library; Go types as variables, fields, parameters | `strings.ToUpper(s)`, `DIM b AS bytes.Buffer`, `w AS POINTER TO bufio.Writer` | **Yes** | strings, strconv, math, bytes, bufio, fmt, os, time, regexp, sort, errors, container/list, text/template, unicode/utf8, encoding/hex, encoding/json, sync, sync/atomic, slices, maps, cmp, io. `go_packages` |
 | `(value, error)` results; `errors.Is`, `errors.As`, `%w` | `n, err = strconv.Atoi(s)` | **Yes** | `go_packages`, `go_methods_interfaces` |
 | Go calling back into DBasic | a FUNCTION/SUB literal or name as the argument | **Yes** | `sort.Slice`, `sort.Search`, `strings.Map`, `slices.SortFunc`, `sync.Once.Do`, template functions. `go_packages`, `go_generics` |
@@ -301,10 +299,10 @@ the Go spelling is used unchanged.
 | Implementing `fmt.Stringer` | a `String() AS STRING` method | **Yes** | `go_methods_interfaces` |
 | Implementing `sort.Interface` | `Len`, `Less`, `Swap` methods on a `TYPE … AS []T` | **Yes** | `go_methods_interfaces` |
 | Implementing `io.Reader`, `io.Writer` | `Read(p AS []BYTE) AS (INTEGER, ERROR)`, `Write(…)` | **Yes** | Used by `io.ReadAll`, `io.Copy`, `fmt.Fprintf`. `go_methods_interfaces` |
-| Implementing `error` | an `Error() AS STRING` method, then `DIM boxed AS ANY = @MyErr{…}` and `RETURN boxed.(ERROR)` | **Different** | The analyzer will not put a DBasic type into an ERROR directly: `cannot return POINTER TO MyErr as ERROR`. Through ANY it works, with `errors.As`/`Is`/`Unwrap`. `go_methods_interfaces` |
-| Package `unsafe` | `unsafe.Sizeof(x)`, `unsafe.Pointer(@x)` | **Yes** | Converting an `unsafe.Pointer` back needs the `(*T)(p)` form, which has no spelling. `go_packages` |
-| cgo | — | **No** | `IMPORT "C"` is passed through and `C.int(5)` builds (measured by hand), but there is nowhere to write the C preamble, so no header can be included and no C function declared |
-| Compiler directives (`//go:embed`, `//go:build`, `//go:generate`) | — | **No** | Comments are not carried into the generated Go |
+| Implementing `error` | an `Error() AS STRING` method | **Yes** | A value of the type (or a pointer to one, whichever has the method) can then be returned as, assigned to and passed as an ERROR, and works with `errors.As`/`Is`/`Unwrap`. `go_methods_interfaces` |
+| Package `unsafe` | `unsafe.Sizeof(x)`, `unsafe.Pointer(@x)`, `(POINTER TO T)(p)` | **Yes** | `go_packages`, `go_structs_pointers` |
+| cgo | — | **No** | `IMPORT "C"` is passed through and `C.int(5)` builds (measured by hand), but there is nowhere to write the C preamble: it is a comment directly above the import, and comments are not carried into the generated Go. The builds are also made with a fresh `go.mod` in a temporary directory, with CGO switched off when cross-compiling. |
+| Compiler directives (`//go:embed`, `//go:build`, `//go:generate`) | — | **No** | Comments are not carried into the generated Go, and the generated file is built in a temporary directory, away from the files an embed would name. `//go:build` has `dbasic build --target os/arch` in its place. |
 
 ## Classic BASIC
 
@@ -316,7 +314,7 @@ functions.
 | QBasic | DBasic | Status | Proof, or what happens |
 |---|---|---|---|
 | Program starts at its first statement | the same (or `SUB Main()`) | **Yes** | `basic_program_structure` |
-| Line numbers | the same | **Yes** | `basic_program_structure`, `basic_jumps` |
+| Line numbers | the same | **Yes** | On every line, including the ones that close a block (`130 NEXT`, `160 END IF`), which `GOTO` can then aim at. `basic_program_structure`, `basic_jumps` |
 | Alphanumeric labels `Name:` | the same | **Yes** | `basic_jumps` |
 | `REM` and `'` comments | the same | **Yes** | `basic_program_structure` |
 | `:` between statements | the same | **Yes** | `basic_program_structure` |
@@ -375,7 +373,7 @@ functions.
 | `SELECT CASE` with values, lists, `TO` ranges, `IS` comparisons, `CASE ELSE`, strings | the same | **Yes** | `basic_control_flow` |
 | `FOR … TO … STEP` / `NEXT [var]`, negative and fractional steps | the same | **Yes** | `basic_control_flow` |
 | `NEXT j, i` | two NEXTs | **No** | `unexpected token: ,` |
-| The FOR counter keeps its value after the loop | only if it was DIMmed before the loop | **Different** | A counter the loop created is gone afterwards (`undefined: i`), although LANGUAGE_REFERENCE.md says it stays. `basic_control_flow` |
+| The FOR counter keeps its value after the loop | the same | **Yes** | Whether it was DIMmed first or the loop created it. `basic_control_flow` |
 | `WHILE … WEND` | the same | **Yes** | `basic_control_flow` |
 | `DO WHILE`, `DO UNTIL`, `LOOP WHILE`, `LOOP UNTIL`, `DO … LOOP` | the same | **Yes** | `basic_control_flow` |
 | `EXIT FOR`, `EXIT DO` | the same (plus `EXIT WHILE`, `CONTINUE`) | **Yes** | `basic_control_flow` |
@@ -456,7 +454,7 @@ functions.
 | QBasic | DBasic | Status | Proof, or what happens |
 |---|---|---|---|
 | `+ - *`, `^`, unary minus | the same | **Yes** | `basic_math` |
-| `/` always gives a fraction | `/` on two whole numbers gives a whole number | **Different** | `17 / 5` is 3. Deliberate (Go's rule). Beware: an INTEGER variable divided by a float literal with a whole value is also whole — `n / 2.0` is integer division, though `n / 2.5` is not — so write `DOUBLE(n) / 2`. `basic_math` |
+| `/` always gives a fraction | `/` on two whole numbers gives a whole number | **Different** | `17 / 5` is 3. Deliberate (Go's rule). A fraction written on either side gives a fraction — `n / 2.0`, `34.0 / n`, `DOUBLE(n) / 2`. `basic_math` |
 | `\` integer division, `MOD` | the same | **Yes** | Fractional operands of `\` are rounded first, as in BASIC. `basic_math` |
 | `MOD` with fractional operands | — | **No** | `7.5 MOD 2` → `MOD requires integer operands` |
 | Precedence of `\` and `MOD` (below `*` `/`) | they rank with `*` and `/` | **Different** | `7 \ 2 * 2` is 6 here and 1 in QBasic. The rest of the table agrees (`-2 ^ 2` is −4, `NOT` below comparison, `AND` above `OR`). `basic_math` |
@@ -503,18 +501,18 @@ functions.
 
 | Program | Covers |
 |---|---|
-| `go_types_basic` | numeric types and overflow, literals, conversions, strings, runes, UTF-8, zero values |
-| `go_arrays_slices` | arrays, slices, slice expressions, append, copy, len, cap |
-| `go_maps` | maps, comma-ok, delete, range, key and value types, JSON literal |
-| `go_structs_pointers` | struct literals, pointers, tags, embedding, comparison |
-| `go_functions_closures` | results, variadics, closures, method values, defer, panic, recover, init |
-| `go_methods_interfaces` | receivers, interfaces, assertions, type switch, Stringer, sort.Interface, io.Reader, io.Writer, error |
-| `go_generics` | generic functions and types, constraints, instantiation, Go's generic APIs |
-| `go_constants_operators` | constants, ENUM, named types, every operator, assignment forms |
-| `go_statements` | if, for, range over each kind, switch, type switch, break, continue, goto, scope |
+| `go_types_basic` | numeric types and overflow, literals (digit separators, hex floats, runes), block comments, conversions, strings, UTF-8, complex numbers, aliases, zero values |
+| `go_arrays_slices` | arrays, slices, array and slice literals, slice and full slice expressions, append, copy, len, cap |
+| `go_maps` | maps, map literals, comma-ok, delete, clear, range, key and value types, JSON literal |
+| `go_structs_pointers` | struct literals, pointers, tags, embedding (also of a pointer), structs with no name, pointer conversion, comparison |
+| `go_functions_closures` | results, variadics, closures, method values and expressions, defer, panic, recover, init, println |
+| `go_methods_interfaces` | receivers, interfaces, assertions, type switch, methods named after reserved words, Stringer, sort.Interface, io.Reader, io.Writer, error |
+| `go_generics` | generic functions and types, constraints, type sets, instantiation, literals of generic types, Go's generic APIs |
+| `go_constants_operators` | constants (typed and untyped), ENUM, named types, every operator, assignment forms, increment and decrement |
+| `go_statements` | if, for, range over each kind (iterators included), switch, fallthrough, type switch, break and continue (plain and labelled), goto, scope |
 | `go_concurrency` | SPAWN, channels, directions, close, select, sync, atomic |
-| `go_packages` | imports, the standard library, Go types, callbacks, errors, unsafe |
-| `basic_program_structure` | top-level start, line numbers, labels, comments, colons, continuation, LET, CONST, DIM forms, suffixes |
+| `go_packages` | imports (also blank and dot), the standard library, Go types, Go's named map types, callbacks, errors, unsafe |
+| `basic_program_structure` | top-level start, line numbers (also on the lines that close blocks), labels, comments, colons, continuation, LET, CONST, DIM forms, suffixes |
 | `basic_arrays` | DIM, grids, LBOUND/UBOUND, REDIM, ERASE, arrays of records |
 | `basic_option_base` | OPTION BASE 1 |
 | `basic_types` | number types, mixing and rounding, TYPE records, &H / &O |

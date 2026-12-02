@@ -51,7 +51,8 @@ func isStmtEnd(t lexer.TokenType) bool {
 func isCompoundAssign(t lexer.TokenType) bool {
 	switch t {
 	case lexer.TOKEN_PLUS_ASSIGN, lexer.TOKEN_MINUS_ASSIGN, lexer.TOKEN_MUL_ASSIGN,
-		lexer.TOKEN_DIV_ASSIGN, lexer.TOKEN_AMP_ASSIGN:
+		lexer.TOKEN_DIV_ASSIGN, lexer.TOKEN_AMP_ASSIGN, lexer.TOKEN_MOD_ASSIGN,
+		lexer.TOKEN_SHL_ASSIGN, lexer.TOKEN_SHR_ASSIGN:
 		return true
 	}
 	return false
@@ -62,7 +63,8 @@ func isCompoundAssign(t lexer.TokenType) bool {
 // `to.Field = 1`, `a, b = f()`) rather than as a statement keyword.
 func (p *Parser) peekMakesName() bool {
 	switch p.peekToken.Type {
-	case lexer.TOKEN_ASSIGN, lexer.TOKEN_LBRACKET, lexer.TOKEN_COMMA:
+	case lexer.TOKEN_ASSIGN, lexer.TOKEN_LBRACKET, lexer.TOKEN_COMMA,
+		lexer.TOKEN_INC, lexer.TOKEN_DEC:
 		return true
 	case lexer.TOKEN_DOT:
 		// Inside a WITH block `SEND .x TO ch` starts an operand with a dot,
@@ -418,6 +420,11 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 		if name {
 			return p.parseInterfaceStatement(), true
 		}
+	case "FALLTHROUGH":
+		// At the end of a CASE: carry on into the next one.
+		if end {
+			return &FallthroughStatement{Token: tok}, true
+		}
 	case "DEF":
 		// DEF FNname(x) = expression: a one-line function.
 		if name && len(p.peekToken.Literal) > 2 && strings.EqualFold(p.peekToken.Literal[:2], "FN") {
@@ -675,6 +682,17 @@ func (p *Parser) parseInterfaceStatement() Statement {
 			}
 			stmt.Methods = append(stmt.Methods, m)
 		default:
+			// A line of types -- INTEGER OR ~DOUBLE -- makes the interface a
+			// type set: a constraint on what a generic routine accepts.
+			if p.curTokenIs(lexer.TOKEN_TILDE) || p.curTokenIs(lexer.TOKEN_IDENT) || p.curTokenIs(lexer.TOKEN_LBRACKET) ||
+				lexer.IsKeywordToken(p.curToken.Type) {
+				set := p.parseConstraint()
+				if set == nil {
+					return nil
+				}
+				stmt.TypeSets = append(stmt.TypeSets, set)
+				break
+			}
 			p.errorAt(p.curToken, "unexpected "+p.curToken.Literal+" inside INTERFACE",
 				"an INTERFACE lists method signatures: FUNCTION Name(args) AS T  or  SUB Name(args)")
 			return nil
@@ -1125,7 +1143,10 @@ func (p *Parser) parseTypeParams() []*TypeParam {
 		if p.peekTokenIs(lexer.TOKEN_AS) {
 			p.nextToken()
 			p.nextToken()
-			tp.Constraint = p.parseTypeSpec()
+			tp.Constraint = p.parseConstraint()
+			if tp.Constraint == nil {
+				return nil
+			}
 		}
 		params = append(params, tp)
 		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
@@ -1280,4 +1301,227 @@ func NodeLine(n Node) int {
 		return tok.Line
 	}
 	return 0
+}
+
+// --- literals with a written-out type ------------------------------------
+
+// parseTypedLiteral parses a literal that begins with its type: the current
+// token starts the type and a `{` must follow it.
+func (p *Parser) parseTypedLiteral(fieldKeys bool) Expression {
+	tok := p.curToken
+	spec := p.parseTypeSpec()
+	if spec == nil {
+		return nil
+	}
+	lit := &CompositeLiteral{Token: tok, Type: spec, FieldKeys: fieldKeys}
+	if !p.peekTokenIs(lexer.TOKEN_LBRACE) {
+		p.errorAt(p.peekToken, "expected { after the type "+spec.String(),
+			"a literal is written with its values in braces: MAP OF STRING TO INTEGER{\"a\": 1}")
+		return nil
+	}
+	p.nextToken()
+	if !p.parseCompositeElements(lit, nil) {
+		return nil
+	}
+	return lit
+}
+
+// parseCompositeElements parses the inside of a literal's braces into lit:
+// values, or key: value pairs, separated by commas and free to run over
+// several lines. The current token is the `{` -- unless first is given, in
+// which case that is the first key, already parsed, and the current token is
+// its last one. On return the current token is the closing brace.
+func (p *Parser) parseCompositeElements(lit *CompositeLiteral, first Expression) bool {
+	add := func(key, value Expression) bool {
+		if value == nil {
+			return false
+		}
+		lit.Keys = append(lit.Keys, key)
+		lit.Values = append(lit.Values, value)
+		return true
+	}
+	// value parses what follows a key's colon (the colon is the next token).
+	value := func() Expression {
+		p.nextToken() // the colon
+		p.nextToken()
+		for p.curTokenIs(lexer.TOKEN_NEWLINE) || p.curTokenIs(lexer.TOKEN_COMMENT) {
+			p.nextToken()
+		}
+		return p.parseExpression(LOWEST)
+	}
+
+	if first != nil {
+		if !add(first, value()) {
+			return false
+		}
+	} else {
+		p.skipPeekNewlines()
+		if p.peekTokenIs(lexer.TOKEN_RBRACE) {
+			p.nextToken()
+			return true
+		}
+	}
+
+	for {
+		if len(lit.Values) > 0 {
+			p.skipPeekNewlines()
+			if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+				break
+			}
+			p.nextToken() // the comma
+			p.skipPeekNewlines()
+			if p.peekTokenIs(lexer.TOKEN_RBRACE) {
+				break // a trailing comma
+			}
+		}
+		p.nextToken()
+
+		// A name before a colon is taken as it stands, so a field may be
+		// called anything (End: 5, Next: n).
+		if (p.curTokenIs(lexer.TOKEN_IDENT) || lexer.IsKeywordToken(p.curToken.Type)) && p.peekTokenIs(lexer.TOKEN_COLON) &&
+			!p.curTokenIs(lexer.TOKEN_TRUE) && !p.curTokenIs(lexer.TOKEN_FALSE) && !p.curTokenIs(lexer.TOKEN_NIL) {
+			key := &Identifier{Token: p.curToken, Value: p.curToken.Literal}
+			if !add(key, value()) {
+				return false
+			}
+			continue
+		}
+		item := p.parseExpression(LOWEST)
+		if item == nil {
+			return false
+		}
+		if p.peekTokenIs(lexer.TOKEN_COLON) {
+			if !add(item, value()) {
+				return false
+			}
+			continue
+		}
+		add(nil, item)
+	}
+	return p.expectPeek(lexer.TOKEN_RBRACE)
+}
+
+// tryArrayLiteral parses [3]INTEGER{...} or [...]INTEGER{...}. The current
+// token is the opening bracket. If what follows is not such a literal --
+// [a, b] is a list of values -- nothing is consumed and nil is returned.
+func (p *Parser) tryArrayLiteral(start lexer.Token) Expression {
+	saved := p.snapshot()
+	spec := &TypeSpec{Token: start, IsArray: true}
+	if p.peekTokenIs(lexer.TOKEN_ELLIPSIS) {
+		p.nextToken()
+		spec.AutoLen = true
+	} else {
+		p.nextToken()
+		spec.ArraySize = p.parseExpression(LOWEST)
+	}
+	if spec.ArraySize == nil && !spec.AutoLen || !p.peekTokenIs(lexer.TOKEN_RBRACKET) {
+		p.restore(saved)
+		return nil
+	}
+	p.nextToken() // ]
+	if !p.peekStartsType() {
+		p.restore(saved)
+		return nil
+	}
+	p.nextToken()
+	spec.ElementType = p.parseTypeSpec()
+	if spec.ElementType == nil || len(p.errors) != saved.errorCount || !p.peekTokenIs(lexer.TOKEN_LBRACE) {
+		p.restore(saved)
+		return nil
+	}
+	spec.Name = "[]" + spec.ElementType.Name
+	p.nextToken()
+	lit := &CompositeLiteral{Token: start, Type: spec}
+	if !p.parseCompositeElements(lit, nil) {
+		return nil
+	}
+	return lit
+}
+
+// structTypeAhead reports whether the TYPE{ at the current token begins a
+// struct type with no name -- TYPE{X AS INTEGER} -- rather than a literal
+// of a type that happens to be called Type. Nothing is consumed.
+func (p *Parser) structTypeAhead() bool {
+	saved := p.snapshot()
+	defer p.restore(saved)
+	p.nextToken() // {
+	p.nextToken()
+	return p.isIdentLike(p.curToken.Type) && p.peekTokenIs(lexer.TOKEN_AS)
+}
+
+// parseStructTypeFields parses the fields of TYPE{X AS INTEGER, Y AS
+// STRING} into spec. The current token is TYPE and the next is the brace;
+// on return the current token is the closing brace.
+func (p *Parser) parseStructTypeFields(spec *TypeSpec) bool {
+	spec.IsStruct = true
+	spec.Name = "TYPE{}"
+	p.nextToken() // {
+	holder := &TypeStatement{Token: spec.Token}
+	for {
+		p.skipPeekNewlines()
+		if p.peekTokenIs(lexer.TOKEN_RBRACE) {
+			break
+		}
+		if !p.expectPeekIdentLike() {
+			return false
+		}
+		name := p.curToken
+		if !p.expectPeek(lexer.TOKEN_AS) {
+			return false
+		}
+		p.nextToken()
+		fieldType := p.parseTypeSpec()
+		if fieldType == nil {
+			return false
+		}
+		tag := ""
+		if p.peekTokenIs(lexer.TOKEN_RAW_STRING) {
+			p.nextToken()
+			tag = p.curToken.Literal
+		}
+		holder.Fields = append(holder.Fields, &FieldDeclaration{
+			Token: name, Name: &Identifier{Token: name, Value: name.Literal}, Type: fieldType, Tag: tag,
+		})
+		p.skipPeekNewlines()
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+			break
+		}
+		p.nextToken()
+	}
+	spec.StructFields = holder.Fields
+	return p.expectPeek(lexer.TOKEN_RBRACE)
+}
+
+// parseConstraint parses what a type parameter may be: one type, or several
+// joined by OR (Go's `|`), each optionally marked ~ for "any type built on
+// this one". The current token is the first token of the constraint.
+//
+//	cmp.Ordered        INTEGER OR DOUBLE        ~INTEGER OR ~STRING
+func (p *Parser) parseConstraint() *TypeSpec {
+	one := func() *TypeSpec {
+		tilde := p.curTokenIs(lexer.TOKEN_TILDE)
+		if tilde {
+			p.nextToken()
+		}
+		spec := p.parseTypeSpec()
+		if spec != nil {
+			spec.Tilde = tilde
+		}
+		return spec
+	}
+	first := one()
+	if first == nil || !p.peekTokenIs(lexer.TOKEN_OR) {
+		return first
+	}
+	set := &TypeSpec{Token: first.Token, Union: []*TypeSpec{first}}
+	for p.peekTokenIs(lexer.TOKEN_OR) {
+		p.nextToken()
+		p.nextToken()
+		alt := one()
+		if alt == nil {
+			return nil
+		}
+		set.Union = append(set.Union, alt)
+	}
+	return set
 }

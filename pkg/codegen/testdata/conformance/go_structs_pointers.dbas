@@ -3,6 +3,7 @@
 
 IMPORT "encoding/json"
 IMPORT "strings"
+IMPORT "unsafe"
 
 TYPE Point
     X, Y AS INTEGER
@@ -38,6 +39,28 @@ TYPE Widget
     Title AS STRING
 END TYPE
 
+TYPE Engine
+    Power AS INTEGER
+END TYPE
+
+SUB (e AS POINTER TO Engine) Tune(by AS INTEGER)
+    e.Power += by
+END SUB
+
+TYPE Car
+    EMBED POINTER TO Engine            ' an embedded pointer: the engine is shared
+    Name AS STRING
+END TYPE
+
+TYPE Shape
+    Name AS STRING
+    Size AS TYPE{W AS INTEGER, H AS INTEGER}       ' a field whose type has no name
+END TYPE
+
+FUNCTION Area(s AS TYPE{W AS INTEGER, H AS INTEGER}) AS INTEGER
+    RETURN s.W * s.H
+END FUNCTION
+
 SUB Bump(p AS POINTER TO Point)
     p.X += 1
 END SUB
@@ -70,6 +93,9 @@ SUB Main()
     DIM fresh AS POINTER TO Point = NEW(Point)
     fresh.Y = 8
     PRINT "&T{} and new(T): "; heap.X; " "; fresh.X; " "; fresh.Y
+    DIM counter AS POINTER TO INTEGER = NEW(INTEGER)   ' new works for the built-in types too
+    ^counter += 5
+    PRINT "new(int): "; ^counter; " "; ^NEW(STRING) = ""
     PRINT "pointer identity: "; ptr = @a; " "; heap = fresh
 
     ' --- linked structure
@@ -97,4 +123,40 @@ SUB Main()
     w.SetID(42)                        ' pointer-receiver method of Base
     w.WriteString("built")             ' method of strings.Builder
     PRINT "promoted: "; w.ID; " "; w.Describe(); " "; w.Base.ID; " "; w.String(); " "; w.Len()
+
+    ' --- an embedded pointer: two cars, one engine
+    DIM shared AS POINTER TO Engine = @Engine{Power: 100}
+    DIM car1 AS Car = Car{Engine: shared, Name: "one"}
+    DIM car2 AS Car = Car{Engine: shared, Name: "two"}
+    car1.Tune(50)
+    PRINT "embedded pointer: "; car2.Power; " "; car1.Engine = car2.Engine; " "; shared.Power
+
+    ' --- structs with no name: the type is written where it is used
+    DIM pt AS TYPE{X AS INTEGER, Y AS INTEGER}
+    pt.X = 3 : pt.Y = 4
+    DIM origin = TYPE{X AS INTEGER, Y AS INTEGER}{0, 0}
+    DIM named = TYPE{Label AS STRING, Size AS DOUBLE}{Label: "box", size: 2.5}
+    PRINT "anonymous struct: "; pt.X + pt.Y; " "; origin = pt; " "; named.Label; " "; named.Size
+    origin = pt                        ' same fields, same type
+    DIM asPoint AS Point = Point(pt)   ' and convertible to a named type of the same shape
+    PRINT "assignable and convertible: "; origin.Y; " "; asPoint.X
+    DIM tests = []TYPE{In AS INTEGER, Want AS STRING}{
+        TYPE{In AS INTEGER, Want AS STRING}{1, "one"},
+        TYPE{In AS INTEGER, Want AS STRING}{2, "two"},
+    }
+    FOR EACH tc IN tests
+        PRINT "table of anonymous structs: "; tc.In; " "; tc.Want
+    NEXT
+    DIM box AS Shape = Shape{Name: "box"}
+    box.Size.W = 3 : box.Size.H = 5
+    box.Size.W++                       ' x++ works on a field
+    PRINT "as a field and as a parameter: "; Area(box.Size); " "; Area(TYPE{W AS INTEGER, H AS INTEGER}{2, 2})
+    DIM tagged AS TYPE{Name AS STRING `json:"n"`, Count AS INTEGER `json:"c"`}
+    err = json.Unmarshal([]BYTE(`{"n":"a","c":2}`), @tagged)
+    PRINT "with tags: "; tagged.Name; " "; tagged.Count
+
+    ' --- conversion to a pointer type: (POINTER TO T)(p) is Go's (*T)(p)
+    DIM f AS FLOAT32 = 1.5
+    DIM bits AS POINTER TO UINT32 = (POINTER TO UINT32)(unsafe.Pointer(@f))
+    PRINT "pointer conversion: "; ^bits; " "; ^(POINTER TO UINT32)(unsafe.Pointer(@f)) = 0x3FC00000
 END SUB

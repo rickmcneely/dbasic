@@ -59,6 +59,35 @@ type Type struct {
 	GoName string
 	// Embedded lists the types a struct embeds (EMBED lines), by name.
 	Embedded []string
+	// Generic is set on a program's own type that takes type parameters
+	// (TYPE Stack(OF T)). Its name alone does not name a type in Go.
+	Generic bool
+	// AliasOf is set on the type registered for `TYPE A = B`: the type B
+	// that A is another name for.
+	AliasOf *Type
+	// IsError is set on a program's own type that has an `Error() AS STRING`
+	// method: a value of it (or a pointer to one) can be used as an ERROR.
+	IsError bool
+}
+
+// implementsError reports whether a value of this type satisfies Go's error
+// interface by having an Error method of its own.
+func (t *Type) implementsError() bool {
+	if t == nil {
+		return false
+	}
+	if t.Kind == TypePointer && t.ElementType != nil {
+		return t.ElementType.root().IsError
+	}
+	return t.root().IsError
+}
+
+// root follows a chain of aliases (TYPE A = B) to the type they all name.
+func (t *Type) root() *Type {
+	for i := 0; t != nil && t.AliasOf != nil && i < 32; i++ {
+		t = t.AliasOf
+	}
+	return t
 }
 
 // Predefined types
@@ -94,6 +123,20 @@ var sizedTypes = map[string]*Type{
 	"UINT32":  {Kind: TypeInteger, Name: "UINT32", GoName: "uint32"},
 	"UINT64":  {Kind: TypeInteger, Name: "UINT64", GoName: "uint64"},
 	"UINTPTR": {Kind: TypeInteger, Name: "UINTPTR", GoName: "uintptr"},
+}
+
+// Complex128Type and Complex64Type are Go's complex numbers. The analyzer
+// treats them as it treats a type from a Go package -- arithmetic on them is
+// left for Go to check -- so they are "external" types that happen to have
+// a Go name of their own.
+var (
+	Complex128Type = &Type{Kind: TypeExternal, Name: "COMPLEX128", GoName: "complex128"}
+	Complex64Type  = &Type{Kind: TypeExternal, Name: "COMPLEX64", GoName: "complex64"}
+)
+
+// IsComplex reports whether t is one of Go's complex number types.
+func (t *Type) IsComplex() bool {
+	return t == Complex128Type || t == Complex64Type
 }
 
 // IsCoreTypeName reports whether name is one of DBasic's own type words,
@@ -164,6 +207,10 @@ func TypeFromName(name string) *Type {
 		return SingleType
 	case "FLOAT64":
 		return DoubleType
+	case "COMPLEX128":
+		return Complex128Type
+	case "COMPLEX64":
+		return Complex64Type
 	default:
 		if t, ok := sizedTypes[strings.ToUpper(name)]; ok {
 			return t
@@ -334,6 +381,9 @@ func (t *Type) String() string {
 		}
 		return fmt.Sprintf("SUB(%s)", strings.Join(params, ", "))
 	case TypeStruct:
+		if t.Name == "" {
+			return "TYPE{...}"
+		}
 		return t.Name
 	default:
 		return t.Name
@@ -413,6 +463,16 @@ func (t *Type) IsFloat() bool {
 func (t *Type) IsCompatibleWith(other *Type) bool {
 	if t == nil || other == nil {
 		return false
+	}
+
+	// A type with an Error method is an ERROR.
+	if t.Kind == TypeError && other.implementsError() {
+		return true
+	}
+	// A SUB is a function that returns nothing, however the type was arrived at.
+	if (t.Kind == TypeSub && other.Kind == TypeFunction && len(other.ReturnTypes) == 0) ||
+		(t.Kind == TypeFunction && other.Kind == TypeSub && len(t.ReturnTypes) == 0) {
+		return true
 	}
 
 	// Same type

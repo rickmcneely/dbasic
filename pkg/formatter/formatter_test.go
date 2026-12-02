@@ -174,3 +174,136 @@ END SUB
 		t.Errorf("surrounding RETURN not indented, got:\n%s", got)
 	}
 }
+
+// goNotation is every piece of Go-facing notation added after 0.3.0, written
+// the way the formatter should leave it.
+const goNotation = `IMPORT . "path"
+IMPORT _ "embed"
+
+TYPE Float = DOUBLE
+TYPE Handler = FUNCTION(STRING) AS ERROR
+TYPE Car
+    EMBED POINTER TO Engine
+    bytes AS INTEGER
+END TYPE
+
+INTERFACE Number
+    ~INTEGER OR ~DOUBLE
+    FUNCTION Next() AS BOOLEAN
+END INTERFACE
+
+FUNCTION (r AS POINTER TO Rows) Next() AS BOOLEAN
+    RETURN TRUE
+END FUNCTION
+
+SUB (r AS POINTER TO Rows) Print(s AS STRING)
+END SUB
+
+FUNCTION Countdown(top AS INTEGER) AS FUNCTION(FUNCTION(INTEGER) AS BOOLEAN)
+    RETURN SUB(yield AS FUNCTION(INTEGER) AS BOOLEAN)
+        yield(top)
+    END SUB
+END FUNCTION
+
+FUNCTION Longer(OF T AS ~STRING OR ~[]BYTE)(a AS T, b AS T) AS T
+    RETURN a
+END FUNCTION
+
+SUB Main()
+    DIM a AS [3]INTEGER = [3]INTEGER{1, 2, 3}
+    DIM b = [...]STRING{"x", "y"}
+    DIM m = MAP OF STRING TO INTEGER{"a": 1, "b": 2}
+    DIM big = MAP OF STRING TO []INTEGER{
+        "one": []INTEGER{1},
+        "two": []INTEGER{1, 2},
+    }
+    DIM p = Pair OF (STRING, INTEGER){Key: "k", Value: 9}
+    DIM q = @Tree OF STRING{Val: "l"}
+    DIM pt AS TYPE{X AS INTEGER, Y AS INTEGER}
+    DIM o = TYPE{X AS INTEGER, Y AS INTEGER}{1, 2}
+    DIM fm = template.FuncMap{"up": strings.ToUpper}
+    DIM bits = (POINTER TO UINT32)(unsafe.Pointer(@f))
+    DIM f = Acc.Add
+    DIM z AS COMPLEX128 = Complex(3, 4)
+    DIM r AS RUNE = RUNE("a")
+    PRINT 1_000_000; 0xFF_FF; 0x1p4; Base("/a/b")
+    PRINT 1 /* in the middle */ + 2
+    /* a comment
+       over two lines */
+    x = +5
+    y = - -x
+    x MOD= 3
+    x %= 3
+    x <<= 4
+    x >>= 1
+    x++
+    x--
+    IF x > 0 THEN x++ ELSE x--
+    FOR EACH v IN []INTEGER{1, 2}
+        PRINT v
+    NEXT
+outer:
+    FOR i = 1 TO 3
+        FOR j = 1 TO 3
+            IF j = 2 THEN CONTINUE outer
+            IF i = 3 THEN EXIT FOR outer
+        NEXT
+    NEXT
+    SELECT CASE x
+        CASE 1
+            PRINT "one"
+            FALLTHROUGH
+        CASE 2
+            PRINT "two"
+    END SELECT
+    CLEAR(m)
+    Println("done")
+END SUB
+`
+
+// The formatter must hand the newer notation back exactly as it should be
+// written, and formatting that again must change nothing.
+func TestFormatGoNotation(t *testing.T) {
+	got, err := Format(goNotation)
+	if err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	if got != goNotation {
+		gl, wl := strings.Split(got, "\n"), strings.Split(goNotation, "\n")
+		for i := 0; i < len(gl) && i < len(wl); i++ {
+			if gl[i] != wl[i] {
+				t.Errorf("line %d:\n got: %q\nwant: %q", i+1, gl[i], wl[i])
+			}
+		}
+		if len(gl) != len(wl) {
+			t.Errorf("got %d lines, want %d", len(gl), len(wl))
+		}
+	}
+	again, _ := Format(got)
+	if again != got {
+		t.Errorf("not idempotent:\nonce:\n%s\ntwice:\n%s", got, again)
+	}
+}
+
+// Sloppy spacing and lower-case keywords come out in the standard form.
+func TestFormatGoNotationNormalises(t *testing.T) {
+	for in, want := range map[string]string{
+		"x ++":              "x++",
+		"x  mod=  3":        "x MOD= 3",
+		"x<<=1":             "x <<= 1",
+		"type Float=double": "TYPE Float = DOUBLE",
+		"dim m = map of string to integer {\"a\":1}": "DIM m = MAP OF STRING TO INTEGER{\"a\": 1}",
+		"exit for outer":              "EXIT FOR outer",
+		"continue outer":              "CONTINUE outer",
+		"import . \"path\"":           "IMPORT . \"path\"",
+		"y = xs [ 1 : 3 : 4 ]":        "y = xs[1: 3: 4]",
+		"embed pointer to Engine":     "EMBED POINTER TO Engine",
+		"dim p as type{X as integer}": "DIM p AS TYPE{X AS INTEGER}",
+		"n = +  5":                    "n = +5",
+	} {
+		got, _ := Format(in + "\n")
+		if strings.TrimRight(got, "\n") != want {
+			t.Errorf("Format(%q) = %q, want %q", in, strings.TrimRight(got, "\n"), want)
+		}
+	}
+}

@@ -1,9 +1,24 @@
 ' Go conformance: statements. if / else, the three forms of for, range over
 ' every kind of operand, switch (expression, tagless, type), break and
-' continue, goto and labels, blocks and scope.
+' continue (plain and labelled), fallthrough, goto and labels, blocks and
+' scope.
 
 IMPORT "slices"
 IMPORT "maps"
+IMPORT "iter"
+IMPORT "strings"
+IMPORT "strconv"
+
+' An iterator written in DBasic: a function that hands each value to yield.
+FUNCTION Countdown(top AS INTEGER) AS FUNCTION(FUNCTION(INTEGER) AS BOOLEAN)
+    RETURN SUB(yield AS FUNCTION(INTEGER) AS BOOLEAN)
+        DIM n AS INTEGER = top
+        WHILE n > 0
+            IF NOT yield(n) THEN RETURN
+            n -= 1
+        WEND
+    END SUB
+END FUNCTION
 
 SUB Main()
     ' --- if / else if / else
@@ -57,7 +72,51 @@ SUB Main()
     NEXT
     PRINT
 
-    ' --- leaving two loops at once: GOTO in place of a labelled break
+    ' --- labelled break and continue: the label goes on the line before the loop
+    PRINT "labelled continue / break: ";
+    rows:
+    FOR a = 1 TO 4
+        FOR b = 1 TO 4
+            IF b > a THEN CONTINUE rows        ' on to the next a
+            IF a = 4 THEN EXIT FOR rows        ' out of both loops
+            PRINT a; b; " ";
+        NEXT
+    NEXT
+    PRINT
+    DIM tries AS INTEGER, hits AS INTEGER
+    search:
+    WHILE TRUE
+        tries += 1
+        FOR EACH v IN []INTEGER{1, 2, 3}
+            SELECT CASE v * tries
+                CASE 6
+                    EXIT WHILE search          ' through the SELECT and the FOR EACH
+                CASE 2, 4
+                    CONTINUE FOR               ' the innermost loop, as always
+            END SELECT
+            hits += 1
+        NEXT
+    WEND
+    PRINT "labelled EXIT WHILE: "; tries; " "; hits
+    DIM passes AS INTEGER
+    retry:
+    DO
+        passes += 1
+        FOR b = 1 TO 3
+            IF b = 2 THEN CONTINUE DO retry    ' still tests the LOOP UNTIL
+        NEXT
+    LOOP UNTIL passes >= 3
+    PRINT "labelled CONTINUE of a DO ... LOOP UNTIL: "; passes
+    DIM cells AS INTEGER
+    100 FOR a = 1 TO 3                         ' a line number is a label too
+        FOR b = 1 TO 3
+            IF b = 2 THEN CONTINUE 100
+            cells += 1
+        NEXT
+    NEXT
+    PRINT "a line number as the label: "; cells
+
+    ' --- leaving two loops at once the old way: GOTO
     DIM found AS STRING
     FOR a = 1 TO 3
         FOR b = 1 TO 3
@@ -129,7 +188,35 @@ Again:
         PRINT num; word; " ";
     NEXT
     PRINT
-    ' a one-value iterator cannot be ranged directly; collect it instead
+    ' --- one-value iterators (iter.Seq): one loop variable
+    PRINT "range over func (one value): ";
+    FOR EACH v IN Countdown(3)
+        PRINT v;
+    NEXT
+    FOR EACH v IN slices.Values([]STRING{" a", "b"})
+        PRINT v;
+    NEXT
+    FOR EACH key IN maps.Keys(ages)
+        PRINT " "; key;
+    NEXT
+    PRINT
+    DIM seq AS iter.Seq OF INTEGER = Countdown(5)      ' a variable of Go's iterator type
+    DIM sum AS INTEGER
+    FOR EACH v IN seq
+        IF v = 1 THEN EXIT FOR                         ' stopping early is the yield returning false
+        sum += v
+    NEXT
+    PRINT "iter.Seq variable, stopped early: "; sum
+    DIM evens AS SUB(FUNCTION(INTEGER) AS BOOLEAN) = SUB(yield AS FUNCTION(INTEGER) AS BOOLEAN)
+        FOR i = 0 TO 6 STEP 2
+            IF NOT yield(i) THEN RETURN
+        NEXT
+    END SUB
+    PRINT "a DBasic one-value iterator: ";
+    FOR EACH e IN evens
+        PRINT e;
+    NEXT
+    PRINT
     DIM ks AS []STRING = slices.Collect(maps.Keys(ages))
     PRINT "iter.Seq collected: "; ks[0]
 
@@ -144,6 +231,39 @@ Again:
                 PRINT "switch: default"
         END SELECT
     NEXT
+    ' --- fallthrough: carry on into the next CASE
+    FOR EACH v IN []INTEGER{1, 2, 3}
+        PRINT "fallthrough from "; v; ":";
+        SELECT CASE v
+            CASE 1
+                PRINT " one";
+                FALLTHROUGH
+            CASE 2
+                PRINT " two";
+                FALLTHROUGH
+            CASE ELSE
+                PRINT " rest"
+        END SELECT
+    NEXT
+    SELECT CASE n
+        CASE 5 TO 9                    ' it works with ranges and comparisons too
+            PRINT "fallthrough from a range:";
+            FALLTHROUGH
+        CASE IS > 100
+            PRINT " into the next case"
+    END SELECT
+
+    ' --- if / switch with an init statement: the statement goes on the line
+    '     before (the variable then lives on after the IF)
+    DIM parsed AS INTEGER, perr AS ERROR
+    parsed, perr = strconv.Atoi("42")
+    IF perr = NIL AND parsed > 40 THEN PRINT "init statement, then if: "; parsed
+    DIM size AS INTEGER = Len(strings.Fields("a b c"))
+    SELECT CASE size
+        CASE 3
+            PRINT "init statement, then switch: three"
+    END SELECT
+
     SELECT CASE TRUE                   ' Go's tagless switch
         CASE n > 100
             PRINT "tagless: big"

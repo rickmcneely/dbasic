@@ -1,5 +1,85 @@
 # Changelog
 
+## Unreleased
+
+The Go side of the language is filled in: of the 148 rows of the Go table in
+`docs/CONFORMANCE.md`, three are left at *No* (writing a package of your
+own, cgo, `//go:` directives). Nothing existing changes meaning except the
+two things under **Changed behaviour**: every example in this repository,
+DBtui included, generates the same Go as before, byte for byte.
+
+### Go notation
+
+- Literals with a written-out type: maps (`MAP OF STRING TO INTEGER{"a": 1}`),
+  fixed-size arrays (`[3]INTEGER{1, 2, 3}`, `[...]STRING{"a", "b"}`,
+  `[5]INTEGER{1: 10}`), generic types (`Pair OF (STRING, INTEGER){Key: "k",
+  Value: 1}`), and named map types with any keys (`url.Values{"q": xs}`,
+  `template.FuncMap{"up": f}`). They may run over several lines and end with
+  a comma, as a `[]T{...}` literal now may too.
+- Structs with no name: `TYPE{X AS INTEGER, Y AS STRING}` as a type, and
+  with a second pair of braces as a literal.
+- `TYPE A = B` declares an alias (another name for the same type).
+- `EMBED POINTER TO T`; an embedded type can be named in a literal and
+  reached as a field (`Car{Engine: e}`, `car.Engine`).
+- Type sets: `INTEGER OR ~DOUBLE` on a line of an INTERFACE, or after `AS`
+  in a type parameter.
+- Complex numbers: `COMPLEX64`, `COMPLEX128`, `Complex(re, im)`, `Real(z)`,
+  `Imag(z)`.
+- Method expressions: `Account.Deposit` is the method as a function taking
+  the receiver first.
+- A method may be named after any reserved word (`Next`, `Select`, `Print`,
+  `End` ...), as Go interfaces often require.
+- Full slice expressions `a[lo:hi:max]`; conversion to a pointer type
+  `(POINTER TO T)(p)`; unary `+`.
+- `x MOD= n` (also `x %= n`), `x <<= n`, `x >>= n`, `x++`, `x--`;
+  `BitAndNot(a, b)`.
+- `EXIT FOR label`, `EXIT WHILE label`, `EXIT DO label`, `CONTINUE label`:
+  the label on the line before a loop names it.
+- `FALLTHROUGH` at the end of a CASE.
+- `FOR EACH v IN seq` over a one-value iterator (Go's `iter.Seq`): a DBasic
+  function type, a value declared `iter.Seq OF T`, or one of the standard
+  library's iterator functions called in place.
+- `CLEAR(m)` (Go's `clear`); `Println(...)` (Go's `println`).
+- Block comments `/* ... */`; digit separators (`1_000_000`); hexadecimal
+  floats (`0x1p4`); character literals `RUNE("a")` and `BYTE("a")`.
+- `IMPORT . "pkg"` (dot import); several blank imports no longer displace
+  one another.
+- Go's named map types can be indexed: `h["Accept"]` on an `http.Header`.
+- `NEW(INTEGER)` and the other built-in type names.
+
+### Fixed
+
+- `-(-x)` was emitted as `--x`, which Go refuses.
+- A FOR counter that the loop created was unknown after `NEXT`; it now stays,
+  as the reference always said.
+- A type with an `Error() AS STRING` method was not accepted where an ERROR
+  is wanted (`RETURN @MyErr{...}`, `DIM e AS ERROR = ...`).
+- `DIM f AS SUB(INTEGER) = obj.Method` was refused for a SUB method.
+- Two analyzers created at the same moment raced on the table of built-in
+  names (`fatal error: concurrent map read and map write`).
+- A line number in front of the line that closes a block (`30 NEXT`,
+  `40 WEND`, `70 END IF`, `180 CASE ELSE`, `90 END SUB`) was refused as
+  "NEXT without FOR". Such a line is now a label like any other, so
+  `GOTO 30` jumps to the end of the loop's body.
+- An `INCLUDE` line inside a block comment is not expanded.
+- `dbasic fmt`: a line of a literal that runs over several lines is indented;
+  `FOR EACH v IN []T{...}`, a field named after a type word (`bytes AS
+  INTEGER`), a method named after a reserved word, and a function type
+  inside a function type (`FUNCTION(FUNCTION(T) AS BOOLEAN)`) are left as
+  written.
+
+### Changed behaviour
+
+- `n / 2.0`, with `n` a whole-number variable, is now a division of
+  fractions (3.5 for n = 7), as the reference says: a fraction written on
+  either side of `/` gives a fraction. It used to divide whole numbers.
+  `n / 2` is unchanged.
+- `CONST name AS T = value` now makes a constant *of type T* when T is a
+  type of your own, a Go type, or a sized type such as `BYTE` or `UINT16`.
+  (With `INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING` and `BOOLEAN` it
+  is as before.) A typed constant has its type's methods; it no longer
+  silently becomes another number type where Go would object.
+
 ## 0.3.0
 
 The compiler now runs classic BASIC as it was written and reaches the parts

@@ -174,7 +174,11 @@ func (st *SymbolTable) Resolve(name string) *Symbol {
 // AddImport adds an import to the symbol table
 func (st *SymbolTable) AddImport(path, alias string) {
 	key := path
-	if alias != "" {
+	if alias == "_" || alias == "." {
+		// Any number of packages may be imported these ways; none of them
+		// is then referred to by a name.
+		key = alias + " " + path
+	} else if alias != "" {
 		key = alias
 	} else {
 		// Use the last part of the path as the default alias

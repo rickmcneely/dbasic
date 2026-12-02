@@ -1,4 +1,4 @@
-' Go conformance: import declarations (default name, alias, blank), calling
+' Go conformance: import declarations (default name, alias, blank, dot), calling
 ' the standard library, Go types as variables / fields / parameters, Go
 ' callbacks into DBasic code, multiple results with errors, package unsafe.
 
@@ -7,6 +7,9 @@ IMPORT "encoding/hex"
 IMPORT "math" AS m                     ' alias
 IMPORT "strconv" AS conv
 IMPORT _ "embed"                       ' blank import: side effects only
+IMPORT . "path"                        ' dot import: its names need no prefix
+IMPORT "net/http"
+IMPORT "net/url"
 IMPORT "bufio"
 IMPORT "bytes"
 IMPORT "container/list"
@@ -35,6 +38,8 @@ SUB Main()
     PRINT "alias: "; m.Sqrt(2); " "; m.MaxInt32; " "; m.Floor(-1.5)
     PRINT "nested path: "; hex.EncodeToString([]BYTE("AZ"))
     PRINT "utf8: "; utf8.RuneCountInString("héllo"); " "; utf8.ValidString("ok")
+
+    PRINT "dot import: "; Base("/a/b/c.txt"); " "; Ext("x.go"); " "; Clean("a//b/../c"); " "; IsAbs("/x")
 
     ' --- (value, error) results
     DIM n AS INTEGER, err AS ERROR
@@ -86,6 +91,22 @@ SUB Main()
     tmpl, err = template.New("t").Funcs(funcs).Parse("{{shout .Text}} at {{.At}}\n")
     PRINT "template: ";
     err = tmpl.Execute(os.Stdout, ln)
+
+    ' --- Go's named map types: index them, and write them as literals
+    DIM h AS http.Header = http.Header{}
+    h["Accept"] = []STRING{"text/plain", "text/html"}
+    h.Add("X-Id", "7")
+    DIM vals AS []STRING, present AS BOOLEAN
+    vals, present = h["X-Id"]
+    PRINT "indexing http.Header: "; Len(h["Accept"]); " "; h["Accept"][1]; " "; vals[0]; " "; present; " "; Len(h["Missing"])
+    DIM q AS url.Values = url.Values{"q": []STRING{"go"}, "page": []STRING{"2"}}
+    PRINT "url.Values literal: "; q["q"][0]; " "; q.Get("page"); " "; q.Encode()
+    DIM fm = template.FuncMap{"lower": strings.ToLower, "twice": FUNCTION(s AS STRING) AS STRING
+        RETURN s + s
+    END FUNCTION}
+    tmpl, err = template.New("m").Funcs(fm).Parse("{{twice (lower .Text)}}\n")
+    PRINT "template.FuncMap literal: ";
+    err = tmpl.Execute(os.Stdout, Line{Text: "Ab"})
 
     ' --- package-level Go variables and constants
     fmt.Fprintln(os.Stdout, "os.Stdout:", os.PathSeparator > 0, m.Pi > 3)

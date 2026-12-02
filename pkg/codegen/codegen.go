@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/zditech/dbasic/pkg/analyzer"
 	"github.com/zditech/dbasic/pkg/parser"
@@ -69,6 +70,14 @@ type Generator struct {
 	tempSeq    int
 	varReads   map[string]int // how often the current routine reads each name
 	resultName string         // FUNCTION whose own name is being used as its result
+
+	// Loops that carry a label of the program's own (the label on the line
+	// before the loop, used by EXIT FOR name / CONTINUE name), and the
+	// labels used that way, upper-cased. continuedLabels are those some
+	// CONTINUE names.
+	loopUserLabel   map[parser.Statement]string
+	loopLabelNames  map[string]bool
+	continuedLabels map[string]bool
 }
 
 // SetTestMode enables test-runner output: instead of calling Main(),
@@ -1139,6 +1148,8 @@ func BitNot(a interface{}) int { return ^Int(a) }`,
 func BitShl(a, b interface{}) int { return Int(a) << uint(Int(b)) }`,
 	"BitShr": `// BitShr returns a >> b.
 func BitShr(a, b interface{}) int { return Int(a) >> uint(Int(b)) }`,
+	"BitAndNot": `// BitAndNot returns a with the bits of b cleared (Go's a &^ b).
+func BitAndNot(a, b interface{}) int { return Int(a) &^ Int(b) }`,
 }
 
 // runtimeFuncDeps lists the other helpers a helper calls. Emitting a helper
@@ -1160,6 +1171,7 @@ var runtimeFuncDeps = map[string][]string{
 	"BitNot":     {"Int"},
 	"BitShl":     {"Int"},
 	"BitShr":     {"Int"},
+	"BitAndNot":  {"Int"},
 	"Input":      {"LineInput"},
 	"InputInt":   {"Input"},
 	"InputFloat": {"Input"},
@@ -1277,6 +1289,7 @@ var runtimeFuncImports = map[string][]string{
 	"BitNot":         {"reflect"},
 	"BitShl":         {"reflect"},
 	"BitShr":         {"reflect"},
+	"BitAndNot":      {"reflect"},
 }
 
 func (g *Generator) generateRuntimeFunctions() {
@@ -1395,7 +1408,12 @@ func (g *Generator) generateTypeStatement(stmt *parser.TypeStatement) {
 
 	// TYPE Celsius AS DOUBLE: a new type made from an existing one.
 	if stmt.Underlying != nil {
-		g.writeLine(fmt.Sprintf("type %s %s", typeName, g.typeSpecToGo(stmt.Underlying)))
+		if stmt.Alias {
+			// TYPE Real = DOUBLE: another name for the same type.
+			g.writeLine(fmt.Sprintf("type %s = %s", typeName, g.typeSpecToGo(stmt.Underlying)))
+		} else {
+			g.writeLine(fmt.Sprintf("type %s %s", typeName, g.typeSpecToGo(stmt.Underlying)))
+		}
 		g.writeLine("")
 		return
 	}
@@ -1413,6 +1431,10 @@ func (g *Generator) generateTypeStatement(stmt *parser.TypeStatement) {
 
 	// Generate embedded types first (anonymous embedding)
 	for _, embed := range stmt.Embedded {
+		if embed.Pointer {
+			g.writeLine("*" + g.namedTypeToGo(embed.TypeName))
+			continue
+		}
 		g.writeLine(g.namedTypeToGo(embed.TypeName))
 	}
 
@@ -1544,6 +1566,11 @@ func (g *Generator) generateDimStatement(stmt *parser.DimStatement) {
 
 func (g *Generator) generateConstStatement(stmt *parser.ConstStatement) {
 	constName := g.toGoIdent(stmt.Name.Value)
+	if analyzer.ConstKeepsType(stmt.Type) {
+		// CONST Monday AS Weekday = 1: a constant of that type.
+		g.writeLine(fmt.Sprintf("const %s %s = %s", constName, g.typeSpecToGo(stmt.Type), g.exprToGo(stmt.Value)))
+		return
+	}
 	g.writeLine(fmt.Sprintf("const %s = %s", constName, g.exprToGo(stmt.Value)))
 }
 
@@ -1839,6 +1866,8 @@ func (g *Generator) generateStatement(stmt parser.Statement) {
 		g.generateOpen(s)
 	case *parser.CloseStatement:
 		g.generateClose(s)
+	case *parser.FallthroughStatement:
+		g.writeLine("fallthrough")
 	case *parser.ConstStatement:
 		// A CONST inside a routine.
 		g.generateConstStatement(s)
@@ -2293,7 +2322,7 @@ func (g *Generator) generateFor(stmt *parser.ForStatement) {
 	}
 	_ = varName
 
-	g.beginLoop(stmt.Body)
+	g.beginLoop(stmt, stmt.Body)
 	g.writeLine(fmt.Sprintf("for %s = %s; %s; %s += %s {", counter, start, cond, counter, step))
 	g.indent++
 	g.generateScopedBlock(stmt.Body)
@@ -2373,7 +2402,7 @@ func constFoldInt(e parser.Expression) (int64, bool) {
 }
 
 func (g *Generator) generateWhile(stmt *parser.WhileStatement) {
-	g.beginLoop(stmt.Body)
+	g.beginLoop(stmt, stmt.Body)
 	g.writeLine(fmt.Sprintf("for %s {", g.condToGo(stmt.Condition)))
 	g.indent++
 	g.generateScopedBlock(stmt.Body)
@@ -2383,7 +2412,7 @@ func (g *Generator) generateWhile(stmt *parser.WhileStatement) {
 }
 
 func (g *Generator) generateDoLoop(stmt *parser.DoLoopStatement) {
-	g.beginLoop(stmt.Body)
+	g.beginLoop(stmt, stmt.Body)
 	defer g.popLoop()
 
 	if stmt.Condition == nil {
@@ -2425,7 +2454,7 @@ func (g *Generator) generateDoLoop(stmt *parser.DoLoopStatement) {
 	// statement lives outside the body's block, so a LOOP WHILE condition
 	// cannot refer to a variable declared inside the loop. Declare it just
 	// before the DO if you need both.
-	if bodyHasContinue(stmt.Body) {
+	if bodyHasContinue(stmt.Body) || g.continuedLabels[strings.ToUpper(g.loopUserLabel[stmt])] {
 		cond := g.condToGo(stmt.Condition)
 		keepGoing := cond
 		if !stmt.IsWhile {
@@ -2524,6 +2553,10 @@ func (g *Generator) generateExit(stmt *parser.ExitStatement) {
 		// SELECT CASE compiles to a switch, so when the EXIT sits inside one
 		// we have to name the loop we mean. enclosingLoopLabel gives us the
 		// label the loop was emitted with, or "" when a plain break is right.
+		if stmt.Label != "" {
+			g.writeLine("break " + g.labelName(stmt.Label))
+			return
+		}
 		if label := g.enclosingLoopLabel(); label != "" {
 			g.writeLine("break " + label)
 			return
@@ -2539,6 +2572,10 @@ func (g *Generator) generateExit(stmt *parser.ExitStatement) {
 // Unlike `break`, Go's `continue` only ever binds to a for loop -- switches
 // and selects are invisible to it -- so this never needs a label.
 func (g *Generator) generateContinue(stmt *parser.ContinueStatement) {
+	if stmt.Label != "" {
+		g.writeLine("continue " + g.labelName(stmt.Label))
+		return
+	}
 	g.writeLine("continue")
 }
 
@@ -2584,9 +2621,13 @@ func (g *Generator) nextLoopLabel() string {
 
 // beginLoop decides whether this loop needs a label, writes the label line if
 // so, and pushes the loop context. The caller must call g.popLoop() at the end.
-func (g *Generator) beginLoop(body *parser.BlockStatement) {
+func (g *Generator) beginLoop(loop parser.Statement, body *parser.BlockStatement) {
 	label := ""
-	if loopNeedsLabel(body, 0) {
+	if name := g.loopUserLabel[loop]; name != "" {
+		// The program named this loop itself (for EXIT FOR name).
+		label = g.labelName(name)
+		g.writeLine(label + ":")
+	} else if loopNeedsLabel(body, 0) {
 		label = g.nextLoopLabel()
 		// A Go label goes on its own line immediately before the statement.
 		g.writeLine(label + ":")
@@ -2619,7 +2660,8 @@ func loopNeedsLabel(node parser.Node, switchDepth int) bool {
 	case *parser.ExitStatement:
 		switch strings.ToUpper(n.ExitType) {
 		case "FOR", "WHILE", "DO":
-			return switchDepth > 0
+			// An EXIT that names its loop brings its own label.
+			return switchDepth > 0 && n.Label == ""
 		}
 
 	case *parser.IfStatement:
@@ -2741,6 +2783,9 @@ func (g *Generator) generateGoto(stmt *parser.GotoStatement) {
 func (g *Generator) generateLabel(stmt *parser.LabelStatement) {
 	// Go refuses a label that nothing jumps to, so a label that is only a
 	// GOSUB entry point, a RESTORE marker or simply unused is left out.
+	if g.loopLabelNames[strings.ToUpper(stmt.Name)] {
+		return // written with the loop it names (see beginLoop)
+	}
 	if g.usedLabels != nil && !g.usedLabels[strings.ToUpper(stmt.Name)] {
 		return
 	}
@@ -2851,7 +2896,13 @@ func (g *Generator) exprToGo(expr parser.Expression) string {
 		}
 		return name
 	case *parser.ConvertExpression:
-		return fmt.Sprintf("%s(%s)", g.typeSpecToGo(e.Type), g.exprToGo(e.Value))
+		goType := g.typeSpecToGo(e.Type)
+		if e.Type != nil && (e.Type.IsPointer || e.Type.IsFunc || e.Type.IsChannel) {
+			goType = "(" + goType + ")" // (*T)(p), not *T(p)
+		}
+		return fmt.Sprintf("%s(%s)", goType, g.exprToGo(e.Value))
+	case *parser.CompositeLiteral:
+		return g.compositeLiteralToGo(e)
 	case *parser.IntegerLiteral:
 		if lit := e.Token.Literal; len(lit) > 2 && lit[0] == '0' && (lit[1] == 'x' || lit[1] == 'b' || lit[1] == 'o') {
 			return lit // keep hex, binary and octal as they were written
@@ -2902,6 +2953,9 @@ func (g *Generator) exprToGo(expr parser.Expression) string {
 			}
 			if e.End != nil {
 				end = g.exprToGo(e.End)
+			}
+			if e.Max != nil {
+				return fmt.Sprintf("%s[%s:%s:%s]", g.exprToGo(e.Left), start, end, g.exprToGo(e.Max))
 			}
 			return fmt.Sprintf("%s[%s:%s]", g.exprToGo(e.Left), start, end)
 		}
@@ -3105,8 +3159,13 @@ func (g *Generator) prefixExprToGo(expr *parser.PrefixExpression) string {
 	switch expr.Operator {
 	case "NOT":
 		return fmt.Sprintf("!(%s)", g.condToGo(expr.Right))
-	case "-":
-		return fmt.Sprintf("-%s", g.exprToGo(expr.Right))
+	case "-", "+":
+		// -(-x) must not come out as --x, which Go reads as a decrement.
+		inner := g.exprToGo(expr.Right)
+		if strings.HasPrefix(inner, "-") || strings.HasPrefix(inner, "+") {
+			inner = "(" + inner + ")"
+		}
+		return expr.Operator + inner
 	default:
 		return fmt.Sprintf("%s%s", expr.Operator, g.exprToGo(expr.Right))
 	}
@@ -3197,6 +3256,9 @@ func (g *Generator) infixExprToGo(expr *parser.InfixExpression) string {
 
 	// Arithmetic and comparison: numbers of different kinds are brought to
 	// a common type first, which Go will not do by itself.
+	if expr.Operator == "/" {
+		left, right = g.fractionalDivision(expr, left, right)
+	}
 	left, right = g.convertPair(expr.Left, expr.Right, left, right)
 	switch expr.Operator {
 	case "=":
@@ -3310,6 +3372,31 @@ func (g *Generator) callExprToGo(call *parser.CallExpression) string {
 	case "CLOSE":
 		// CLOSE(channel) -> close(channel)
 		return fmt.Sprintf("close(%s)", strings.Join(args, ", "))
+	case "CLEAR":
+		// CLEAR(m) -> clear(m)
+		if len(args) == 1 {
+			return fmt.Sprintf("clear(%s)", args[0])
+		}
+	case "PRINTLN":
+		// Println(a, b) -> Go's own println, which writes to standard error.
+		return fmt.Sprintf("println(%s)", strings.Join(args, ", "))
+	case "COMPLEX":
+		if len(call.Arguments) == 2 {
+			re := g.convertTo(analyzer.DoubleType, call.Arguments[0], args[0])
+			im := g.convertTo(analyzer.DoubleType, call.Arguments[1], args[1])
+			if t := g.typeOf(call); t == analyzer.Complex64Type {
+				re, im = args[0], args[1]
+			}
+			return fmt.Sprintf("complex(%s, %s)", re, im)
+		}
+	case "REAL":
+		if len(args) == 1 {
+			return fmt.Sprintf("real(%s)", args[0])
+		}
+	case "IMAG":
+		if len(args) == 1 {
+			return fmt.Sprintf("imag(%s)", args[0])
+		}
 	case "PANIC":
 		// PANIC(msg) -> panic(msg)
 		return fmt.Sprintf("panic(%s)", strings.Join(args, ", "))
@@ -3318,18 +3405,30 @@ func (g *Generator) callExprToGo(call *parser.CallExpression) string {
 		return "recover()"
 	case "NEW":
 		// NEW(Type) -> new(Type)
+		if len(call.Arguments) == 1 {
+			if id, ok := call.Arguments[0].(*parser.Identifier); ok {
+				return fmt.Sprintf("new(%s)", g.typeSpecToGo(&parser.TypeSpec{Token: id.Token, Name: id.Value}))
+			}
+		}
 		return fmt.Sprintf("new(%s)", strings.Join(args, ", "))
 	case "STRING":
 		// STRING(bytes) or STRING(runes) -> string(...)
 		return fmt.Sprintf("string(%s)", strings.Join(args, ", "))
 	case "RUNE":
-		// RUNE(int) -> rune(int)
+		// RUNE("a") is the character itself, Go's 'a'; RUNE(n) -> rune(n)
 		if len(args) == 1 {
+			if lit, ok := call.Arguments[0].(*parser.StringLiteral); ok && utf8.RuneCountInString(lit.Value) == 1 {
+				r, _ := utf8.DecodeRuneInString(lit.Value)
+				return strconv.QuoteRune(r)
+			}
 			return fmt.Sprintf("rune(%s)", args[0])
 		}
 	case "BYTE":
-		// BYTE(int) -> byte(int)
+		// BYTE("a") -> byte('a'); BYTE(n) -> byte(n)
 		if len(args) == 1 {
+			if lit, ok := call.Arguments[0].(*parser.StringLiteral); ok && len(lit.Value) == 1 {
+				return fmt.Sprintf("byte(%s)", strconv.QuoteRune(rune(lit.Value[0])))
+			}
 			return fmt.Sprintf("byte(%s)", args[0])
 		}
 	case "PRINTF":
@@ -3428,6 +3527,36 @@ func (g *Generator) typeSpecToGo(spec *parser.TypeSpec) string {
 		return "*" + g.typeSpecToGo(spec.ElementType)
 	}
 
+	// INTEGER OR ~DOUBLE  ->  int | ~float64
+	if len(spec.Union) > 0 {
+		alts := make([]string, 0, len(spec.Union))
+		for _, alt := range spec.Union {
+			alts = append(alts, g.typeSpecToGo(alt))
+		}
+		return strings.Join(alts, " | ")
+	}
+	if spec.Tilde {
+		plain := *spec
+		plain.Tilde = false
+		return "~" + g.typeSpecToGo(&plain)
+	}
+
+	// TYPE{X AS INTEGER, Y AS STRING}  ->  struct{ X int; Y string }
+	if spec.IsStruct {
+		fields := make([]string, 0, len(spec.StructFields))
+		for _, f := range spec.StructFields {
+			field := g.toGoIdent(f.Name.Value) + " " + g.typeSpecToGo(f.Type)
+			if f.Tag != "" && !strings.Contains(f.Tag, "`") {
+				field += " `" + f.Tag + "`"
+			}
+			fields = append(fields, field)
+		}
+		if len(fields) == 0 {
+			return "struct{}"
+		}
+		return "struct{ " + strings.Join(fields, "; ") + " }"
+	}
+
 	if spec.IsChannel {
 		switch spec.ChanDir {
 		case parser.ChanRecv:
@@ -3443,6 +3572,9 @@ func (g *Generator) typeSpecToGo(spec *parser.TypeSpec) string {
 	}
 
 	if spec.IsArray {
+		if spec.AutoLen {
+			return "[...]" + g.typeSpecToGo(spec.ElementType)
+		}
 		// Slice type (dynamic array)
 		if spec.ArraySize == nil {
 			return "[]" + g.typeSpecToGo(spec.ElementType)
@@ -3527,6 +3659,18 @@ func (g *Generator) typeFromTypeSpec(spec *parser.TypeSpec) *analyzer.Type {
 		return analyzer.NewPointerType(g.typeFromTypeSpec(spec.ElementType))
 	}
 
+	if len(spec.Union) > 0 {
+		return analyzer.AnyType
+	}
+
+	if spec.IsStruct {
+		var fields []*analyzer.StructField
+		for _, f := range spec.StructFields {
+			fields = append(fields, &analyzer.StructField{Name: f.Name.Value, Type: g.typeFromTypeSpec(f.Type)})
+		}
+		return &analyzer.Type{Kind: analyzer.TypeStruct, Fields: fields}
+	}
+
 	if spec.IsChannel {
 		return analyzer.NewChannelType(g.typeFromTypeSpec(spec.ElementType))
 	}
@@ -3582,6 +3726,17 @@ func (g *Generator) isExprJSONType(expr parser.Expression) bool {
 
 // memberExprToGo generates Go code for a member expression, handling JSON specially
 func (g *Generator) memberExprToGo(expr *parser.MemberExpression) string {
+	// Account.Deposit: the method as a function. Go wants a method with a
+	// pointer receiver named through the pointer type.
+	if expr.MethodExpr {
+		if id, ok := expr.Object.(*parser.Identifier); ok {
+			typeName := g.typeSpecToGo(&parser.TypeSpec{Token: id.Token, Name: id.Value})
+			if expr.PtrRecv {
+				typeName = "(*" + typeName + ")"
+			}
+			return typeName + "." + g.toGoIdent(expr.Member.Value)
+		}
+	}
 	if g.isExprJSONType(expr.Object) {
 		// JSON access uses map bracket notation
 		return fmt.Sprintf("%s[%q]", g.exprToGo(expr.Object), expr.Member.Value)

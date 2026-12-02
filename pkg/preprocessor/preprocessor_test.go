@@ -111,3 +111,27 @@ func TestIncludeThroughSymlinkIsConfined(t *testing.T) {
 		t.Fatal("INCLUDE followed a symbolic link out of the project directory")
 	}
 }
+
+// An INCLUDE inside a block comment is commented out; one after the comment
+// has closed is not.
+func TestBlockCommentStateAfter(t *testing.T) {
+	cases := []struct {
+		line    string
+		in, out bool
+	}{
+		{`PRINT 1`, false, false},
+		{`/* open`, false, true},
+		{`still inside`, true, true},
+		{`closes */ PRINT 1`, true, false},
+		{`x = 1 /* one line */ + 2`, false, false},
+		{`PRINT "/* not a comment"`, false, false},
+		{`' /* not a comment either`, false, false},
+		{`PRINT "a\"b /*"`, false, false},
+		{`a /* b */ c /* d`, false, true},
+	}
+	for _, c := range cases {
+		if got := blockCommentStateAfter(c.line, c.in); got != c.out {
+			t.Errorf("blockCommentStateAfter(%q, %v) = %v, want %v", c.line, c.in, got, c.out)
+		}
+	}
+}

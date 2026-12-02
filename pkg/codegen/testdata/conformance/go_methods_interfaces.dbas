@@ -106,6 +106,46 @@ FUNCTION (t AS POINTER TO Tally) Write(p AS []BYTE) AS (INTEGER, ERROR)
     RETURN Len(p), NIL
 END FUNCTION
 
+' --- methods named after reserved words, as Go interfaces often require
+INTERFACE Cursor
+    FUNCTION Next() AS BOOLEAN
+    FUNCTION Type() AS STRING
+END INTERFACE
+
+TYPE Rows
+    at, last AS INTEGER
+END TYPE
+
+FUNCTION (r AS POINTER TO Rows) Next() AS BOOLEAN
+    r.at += 1
+    RETURN r.at <= r.last
+END FUNCTION
+
+FUNCTION (r AS POINTER TO Rows) Type() AS STRING
+    RETURN "rows"
+END FUNCTION
+
+FUNCTION (r AS POINTER TO Rows) Select(n AS INTEGER) AS INTEGER
+    RETURN n * 2
+END FUNCTION
+
+FUNCTION (r AS POINTER TO Rows) End() AS INTEGER
+    RETURN r.last
+END FUNCTION
+
+SUB (r AS POINTER TO Rows) Print(s AS STRING)
+    PRINT "  Print method: "; s
+END SUB
+
+FUNCTION (r AS POINTER TO Rows) If(c AS BOOLEAN) AS STRING
+    IF c THEN RETURN "yes"
+    RETURN "no"
+END FUNCTION
+
+FUNCTION (r AS POINTER TO Rows) Loop() AS STRING
+    RETURN "loop"
+END FUNCTION
+
 ' --- error: a DBasic type with an Error method
 TYPE CodeError
     Code AS INTEGER
@@ -116,9 +156,12 @@ FUNCTION (e AS POINTER TO CodeError) Error() AS STRING
 END FUNCTION
 
 FUNCTION Fail(code AS INTEGER) AS ERROR
-    ' The value has to pass through ANY: see CONFORMANCE.md, "error".
-    DIM boxed AS ANY = @CodeError{Code: code}
-    RETURN boxed.(ERROR)
+    RETURN @CodeError{Code: code}       ' a type with an Error method is an ERROR
+END FUNCTION
+
+FUNCTION Report(e AS ERROR) AS STRING
+    IF e = NIL THEN RETURN "fine"
+    RETURN "failed: " & e.Error()
 END FUNCTION
 
 FUNCTION Classify(v AS ANY) AS STRING
@@ -201,10 +244,24 @@ SUB Main()
     copied, err = io.Copy(@tally, strings.NewReader("abc"))
     PRINT "io.Writer: "; tally.bytes; " "; copied
 
+    ' --- methods called Next, Type, Select, End, Print, If, Loop
+    DIM rows AS POINTER TO Rows = @Rows{last: 3}
+    DIM cur AS Cursor = rows
+    DIM seen AS INTEGER
+    WHILE cur.Next()
+        seen += 1
+    WEND
+    PRINT "method named Next: "; seen; " "; cur.Type(); " "; rows.Select(4); " "; rows.End(); " "; rows.If(TRUE); " "; rows.Loop()
+    rows.Print("ok")
+
     err = Fail(7)
     DIM wrapped AS ERROR = fmt.Errorf("context: %w", err)
     DIM target AS POINTER TO CodeError
     PRINT "error: "; err.Error(); " | "; wrapped.Error()
     PRINT "errors.Is: "; errors.Is(wrapped, err); " errors.As: "; errors.As(wrapped, @target); " "; target.Code
     PRINT "errors.Unwrap: "; errors.Unwrap(wrapped) = err
+    DIM direct AS ERROR = @CodeError{Code: 9}
+    err = @CodeError{Code: 10}
+    PRINT "assigned straight to an ERROR: "; direct.Error(); " | "; err.Error()
+    PRINT "passed as an ERROR: "; Report(@CodeError{Code: 11}); " | "; Report(NIL)
 END SUB

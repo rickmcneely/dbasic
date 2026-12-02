@@ -1553,6 +1553,7 @@ func dbasicKeywordCompletions() []completionItem {
 		"INTERFACE", "ENUM", "EACH", "IN", "IS", "USING", "SWAP", "DATA", "READ",
 		"RESTORE", "ON", "OPEN", "CLOSE", "WRITE", "LINE", "RANDOMIZE", "CLS",
 		"LOCATE", "COLOR", "BEEP", "SLEEP", "ERASE", "DEF", "STOP", "SYSTEM", "REM",
+		"FALLTHROUGH",
 	} {
 		out = append(out, completionItem{Label: kw, Kind: ckKeyword})
 	}

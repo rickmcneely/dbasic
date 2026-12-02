@@ -12,12 +12,12 @@ DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC
 2. [Comments](#comments)
 3. [Data Types](#data-types)
 4. [Variables and Constants](#variables-and-constants) — DIM, REDIM, STATIC, SHARED, OPTION, type suffixes, names and letter case
-5. [Operators](#operators) — arithmetic, mixing number types, `&`, shifts, `+=`
-6. [Control Flow](#control-flow) — IF/SELECT CASE/SELECT TYPE/FOR/FOR EACH/WHILE/DO, EXIT/CONTINUE, GOTO/GOSUB/ON, WITH
+5. [Operators](#operators) — arithmetic, mixing number types, `&`, shifts, `+=`, `MOD=`, `x++`
+6. [Control Flow](#control-flow) — IF/SELECT CASE (FALLTHROUGH)/SELECT TYPE/FOR/FOR EACH (lists, maps, iterators)/WHILE/DO, EXIT/CONTINUE and loop labels, GOTO/GOSUB/ON, WITH
 7. [Functions and Subroutines](#functions-and-subroutines) — SUB, FUNCTION, BYREF, DEF FN, variadic and generic routines, function types, lambdas
-8. [User-Defined Types](#user-defined-types) — TYPE, methods, INTERFACE, ENUM
-9. [Arrays and Slices](#arrays-and-slices) — DIM a(n), grids, UBOUND, ERASE
-10. [Maps](#maps)
+8. [User-Defined Types](#user-defined-types) — TYPE, methods and method expressions, aliases, generic types, embedding, structs with no name, INTERFACE and type sets, ENUM
+9. [Arrays and Slices](#arrays-and-slices) — DIM a(n), grids, UBOUND, ERASE, array literals, `a[lo:hi:max]`
+10. [Maps](#maps) — and map literals
     - [Screen and Keyboard](#screen-and-keyboard) — PRINT, PRINT USING, INPUT, CLS/LOCATE/COLOR
     - [Files](#files) — OPEN, PRINT #, INPUT #, LINE INPUT #, CLOSE
     - [DATA, READ and RESTORE](#data-read-and-restore)
@@ -26,7 +26,7 @@ DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC
 12. [Pointers](#pointers)
 13. [Error Handling](#error-handling) — explicit checks; `ONERR GOTO`/`GOFUNC` sugar (no try/catch)
 14. [Concurrency](#concurrency)
-15. [Go Package Integration](#go-package-integration) — IMPORT, generic instantiation
+15. [Go Package Integration](#go-package-integration) — IMPORT (alias, blank, dot, pinned), generic instantiation
 16. [Built-in Functions](#built-in-functions)
 17. [HTTP Functions](#http-functions)
 18. [Shell Functions](#shell-functions)
@@ -110,7 +110,7 @@ must be spelled the way Go spells it.
 
 ## Comments
 
-DBasic accepts two comment styles, both terminated by end of line:
+DBasic accepts two comment styles that run to the end of the line:
 
 ```basic
 ' This is an apostrophe comment
@@ -121,6 +121,20 @@ REM REM is recognized when followed by whitespace or end of line
 ```
 
 `REM` only acts as a comment when it appears at statement-start position. Identifiers like `remainder` are unaffected.
+
+A **block comment** runs from `/*` to the next `*/`, wherever those are — in
+the middle of a line or many lines apart:
+
+```basic
+total = price /* before tax */ * quantity
+
+/* Nothing in here is read:
+   PRINT "not printed"
+*/
+```
+
+A block comment that runs past the end of a line counts as the end of that
+line. Block comments do not nest.
 
 ---
 
@@ -148,6 +162,9 @@ package asks for one:
 | `UINT32` | `uint32` | | `UINT64` | `uint64` |
 | `INT`, `INT64` | `int`, `int64` | | `FLOAT32`, `FLOAT64` | `float32`, `float64` |
 
+`COMPLEX128` and `COMPLEX64` are Go's complex numbers (two `DOUBLE`s, or
+two `SINGLE`s): see [Complex Numbers](#complex-numbers).
+
 **Numbers mix freely.** You may add an `INTEGER` to a `DOUBLE`, store a
 `DOUBLE` in an `INTEGER`, or pass an `INTEGER` where a `DOUBLE` is wanted;
 the compiler writes the conversion for you. Storing a fraction in a
@@ -172,6 +189,7 @@ even one, as `CINT` always did): `DIM n AS INTEGER = 7.6` makes `n` 8.
 | `FUNCTION(T1, T2) AS R` | A function taking T1, T2 and returning R | `func(T1, T2) R` |
 | `SUB(T1)` | A routine taking T1 and returning nothing | `func(T1)` |
 | `pkg.Type OF T` | A generic Go type with its type argument | `pkg.Type[T]` |
+| `TYPE{X AS INTEGER, Y AS STRING}` | A struct with no name ([see below](#structs-with-no-name)) | `struct{ X int; Y string }` |
 
 ### Type Literals
 
@@ -185,6 +203,20 @@ DIM perms AS INTEGER = &O755      ' octal; 0o755 works too
 ' Float
 DIM f AS DOUBLE = 3.14159
 DIM big AS DOUBLE = 6.02e23
+
+' Underscores may separate the digits of any number
+DIM million AS INTEGER = 1_000_000
+DIM word AS INTEGER = 0xFF_FF
+DIM price AS DOUBLE = 1_299.95
+
+' Hexadecimal floating point, as in Go: digits, then p and a power of two
+DIM sixteen AS DOUBLE = 0x1p4     ' 1 x 2^4
+DIM three AS DOUBLE = 0x1.8p1     ' 1.5 x 2
+
+' One character, as a number: RUNE("a") is what Go writes 'a'
+DIM letter AS RUNE = RUNE("a")    ' 97
+DIM newline AS RUNE = RUNE("\n")  ' 10
+DIM zero AS BYTE = BYTE("0")      ' 48
 
 ' String. A quote inside a string is written twice, or with a backslash.
 DIM s AS STRING = "Hello"
@@ -203,6 +235,16 @@ DIM flag AS BOOLEAN = TRUE
 ' Nil/null
 DIM ptr AS POINTER TO INTEGER = NIL
 ```
+
+`RUNE("a")` and `BYTE("a")` take exactly one character (one byte, for
+`BYTE`) written as a string, and are constants: they can be used in a
+`CONST`, a `CASE`, or arithmetic such as `ch - RUNE("0")`. The apostrophe
+Go uses for this begins a comment in BASIC. With a number, `RUNE(97)` is
+the ordinary conversion.
+
+Lists, maps and structs have literals too — `[]INTEGER{1, 2, 3}`,
+`[3]INTEGER{1, 2, 3}`, `MAP OF STRING TO INTEGER{"a": 1}`,
+`Point{X: 1, Y: 2}` — described with each type below.
 
 ---
 
@@ -249,6 +291,20 @@ CONST APP_NAME = "MyApp", VERSION = 3 ' several on one line
 ```
 
 For a run of related whole-number constants see [ENUM](#enum).
+
+A constant declared with one of BASIC's own type words — `INTEGER`, `LONG`,
+`SINGLE`, `DOUBLE`, `STRING`, `BOOLEAN` — is a plain number or text of that
+kind, and goes on mixing with every number type the way a number written in
+place would: `CONST Width AS INTEGER = 80` can be handed to a Go function
+that wants a `float32`. A constant declared with any other type — one of
+your own, a Go type, or a sized type such as `BYTE` — *has* that type:
+
+```basic
+TYPE Weekday AS INTEGER
+CONST Monday AS Weekday = 1           ' Monday.Tomorrow() works
+CONST Timeout AS time.Duration = 30 * time.Second
+CONST Top AS BYTE = 250               ' Top + 10 is an error: it does not fit a BYTE
+```
 
 ### STATIC Variables
 
@@ -349,19 +405,40 @@ REDIM PRESERVE xs(8) AS INTEGER ' grow to 8, keep first 5 values
 
 **Division.** `/` between two whole numbers gives a whole number, as in Go:
 `7 / 2` is 3. If either side has a fraction so has the result: `7 / 2.0` is
-3.5, and so is `DOUBLE(n) / 2`. `\` always gives a whole number, rounding
+3.5, and so is `DOUBLE(n) / 2`. That holds for a variable beside a number
+written as a fraction, too: with `n` an `INTEGER` holding 7, `n / 2.0` is
+3.5 (and `n / 2` is 3). `\` always gives a whole number, rounding
 fractional operands first: `7.5 \ 2` is 4.
+
+**Signs.** `-x` negates; `+x` is `x`. They may be repeated: `-(-x)` and
+`- -x` are both `x`.
 
 **Mixing types.** The two sides of an operator may be different kinds of
 number; the lesser is raised to the greater (`INTEGER` + `DOUBLE` is a
 `DOUBLE`, `INTEGER` + `LONG` a `LONG`).
 
-**Assignment shorthand.** `x += 1`, `x -= 1`, `x *= 2`, `x /= 2`, and
-`s &= "more"` each change the variable on the left.
+**Assignment shorthand.** Each of these changes the variable on the left:
+
+| Statement | Means |
+|-----------|-------|
+| `x += n`, `x -= n`, `x *= n`, `x /= n` | `x = x + n`, and so on |
+| `x MOD= n` | `x = x MOD n` (Go's `x %= n`, which is accepted too) |
+| `x <<= n`, `x >>= n` | `x = x << n`, `x = x >> n` |
+| `s &= text` | joins `text` onto the STRING `s` |
+| `x++`, `x--` | `x = x + 1`, `x = x - 1` |
+
+`x++` and `x--` are statements, not values, exactly as in Go. They are
+recognised at the end of a statement — the end of the line, before a `:`,
+or before the `ELSE` of a one-line `IF` — on a variable, a field or an
+element (`count++`, `box.Size--`, `tally[i]++`). Anywhere else two signs in
+a row are still arithmetic: `5--3` is 8. `%=` needs a space in front of it,
+because `x%` is a name (a variable with the integer suffix).
 
 **Bit operations** on whole numbers are functions: `BitAnd(a, b)`,
-`BitOr(a, b)`, `BitXor(a, b)`, `BitNot(a)` (plus the `<<` and `>>`
-operators). `AND`, `OR`, `XOR` and `NOT` are the *logical* operators.
+`BitOr(a, b)`, `BitXor(a, b)`, `BitNot(a)`, `BitAndNot(a, b)` (plus the
+`<<` and `>>` operators). `AND`, `OR`, `XOR` and `NOT` are the *logical*
+operators. There is no `&=`-style shorthand for them — `&=` joins text — so
+Go's `flags |= bit` is written `flags = BitOr(flags, bit)`.
 
 ### Comparison Operators
 
@@ -423,7 +500,7 @@ it, so `"Next: " & n + 1` shows n + 1.
 2. Member access `.`
 3. `@`, `^` (address-of, dereference)
 4. Exponentiation `^`
-5. Negation `-`  — so `-2 ^ 2` is −4
+5. Negation `-` (and unary `+`)  — so `-2 ^ 2` is −4
 6. Multiplication `*`, `/`, `\`, `MOD`, `<<`, `>>`
 7. Addition `+`, `-`
 8. String concatenation `&`
@@ -485,6 +562,9 @@ IF n > 9 THEN 200
 
 `END IF` and `ENDIF` are the same thing.
 
+Go's `if x := f(); x > 0` has no one-line form here: a statement that
+prepares for an `IF` (or a `SELECT CASE`) goes on the line before it.
+
 ### FOR Loop
 
 ```basic
@@ -525,7 +605,9 @@ NEXT
 ```
 
 The counter need not be declared: the loop creates it (a whole number, or a
-`DOUBLE` if a bound or the step has a fraction). `NEXT` may name the counter
+`DOUBLE` if a bound or the step has a fraction), and it is then still there
+after `NEXT`, holding the value that ended the loop — the first one past the
+bound, or wherever `EXIT FOR` left it. `NEXT` may name the counter
 (`NEXT i`) or not.
 
 ### FOR EACH
@@ -570,6 +652,46 @@ NEXT
 The loop variables are created by the loop and exist only inside it.
 (A map is walked in no particular order; sort the keys first if the order
 matters.)
+
+**Iterators.** `FOR EACH` also walks a Go *iterator*: a function that hands
+its values, one at a time, to a function it is given (Go's `iter.Seq` and
+`iter.Seq2`; they need Go 1.23). One written in DBasic looks like this:
+
+```basic
+FUNCTION Countdown(top AS INTEGER) AS FUNCTION(FUNCTION(INTEGER) AS BOOLEAN)
+    RETURN SUB(yield AS FUNCTION(INTEGER) AS BOOLEAN)
+        DIM n AS INTEGER = top
+        WHILE n > 0
+            IF NOT yield(n) THEN RETURN    ' the loop said EXIT FOR
+            n -= 1
+        WEND
+    END SUB
+END FUNCTION
+
+FOR EACH n IN Countdown(3)            ' 3 2 1
+    PRINT n
+NEXT
+FOR EACH name IN maps.Keys(ages)      ' Go's own iterators
+    PRINT name
+NEXT
+FOR EACH i, word IN slices.All(words) ' two values per pass
+    PRINT i; word
+NEXT
+```
+
+Go has to be told whether an iterator gives one value per pass or two, and
+the compiler can only tell it what it can see: the type of a DBasic function,
+a variable (or field, or result) declared `iter.Seq OF T` or
+`iter.Seq2 OF (K, V)`, and the standard library's one-value iterator
+functions called right there in the `FOR EACH` (`slices.Values`,
+`slices.Chunk`, `maps.Keys`, `maps.Values`, `strings.Lines`,
+`strings.SplitSeq`, `strings.FieldsSeq` and their `bytes` twins). For a
+one-value iterator from any other Go function, put it in a variable first:
+
+```basic
+DIM items AS iter.Seq OF Item = inventory.All()
+FOR EACH item IN items
+```
 
 ### WHILE Loop
 
@@ -647,6 +769,26 @@ END SELECT
 
 The first matching `CASE` runs and the rest are skipped. Ranges and `IS`
 comparisons work on strings too (`CASE "a" TO "m"`).
+
+`FALLTHROUGH`, as the last statement of a `CASE`, carries on into the
+statements of the next `CASE` (or `CASE ELSE`) without testing it — Go's
+`fallthrough`:
+
+```basic
+SELECT CASE level
+    CASE 3
+        PRINT "unlocks the vault"
+        FALLTHROUGH
+    CASE 2
+        PRINT "unlocks the office"
+        FALLTHROUGH
+    CASE ELSE
+        PRINT "unlocks the front door"
+END SELECT
+```
+
+It is a contextual word: it means this only when it stands alone on its
+line, and only there is it allowed.
 
 ### SELECT TYPE
 
@@ -738,9 +880,30 @@ LOOP WHILE line <> "EOF"
 ```
 
 `CONTINUE` is a **contextual** keyword: it only has this meaning at the start
-of a statement, standing alone or followed by `FOR`, `WHILE` or `DO`. A
-program that already uses `CONTINUE` as a variable or field name keeps
-working.
+of a statement, standing alone or followed by `FOR`, `WHILE`, `DO` or a
+label. A program that already uses `CONTINUE` as a variable or field name
+keeps working.
+
+**Naming the loop.** `EXIT` and `CONTINUE` act on the innermost loop. To
+reach a loop further out, put a label on the line before that loop and name
+it:
+
+```basic
+rows:
+FOR r = 1 TO 10
+    FOR c = 1 TO 10
+        IF grid[r][c] = 0 THEN CONTINUE rows      ' on to the next r
+        IF grid[r][c] < 0 THEN EXIT FOR rows      ' out of both loops
+        total += grid[r][c]
+    NEXT
+NEXT
+```
+
+`EXIT FOR label`, `EXIT WHILE label`, `EXIT DO label`, `CONTINUE label` (or
+`CONTINUE FOR label` …) are Go's labelled `break` and `continue`. The label
+must be the one directly before a loop that the statement is inside (a line
+number will do: `CONTINUE 100`); the loop kind written after `EXIT` is, as
+ever, documentation.
 
 ### GOTO, GOSUB and line numbers
 
@@ -756,6 +919,11 @@ Finish:
 10 PRINT "Hello"
 20 GOTO 10
 ```
+
+Every line of a numbered program may carry its number, the lines that close
+a block included (`130 NEXT`, `160 END IF`, `250 END SELECT`). A jump to
+such a line lands at the end of the block's body, so `GOTO 130` inside the
+loop is the classic way of saying "next pass".
 
 `GOSUB label` runs the subroutine that starts at the label and comes back at
 its `RETURN`. The subroutine shares the variables of the routine it is in.
@@ -1010,6 +1178,19 @@ PRINT Largest("pear", "apple")  ' pear
 With no constraint (`OF T`) the type may be anything; `AS COMPARABLE` allows
 `=` and `<>`; a Go constraint such as `cmp.Ordered` allows `<` and `>`.
 
+A constraint may also be a **type set** — a list of the types allowed,
+joined by `OR` (Go writes `|`). A `~` in front of a type means "this type or
+any type made from it" (`TYPE Meters AS DOUBLE` is made from `DOUBLE`):
+
+```basic
+FUNCTION Twice(OF T AS ~INTEGER OR ~DOUBLE)(x AS T) AS T
+    RETURN x + x
+END FUNCTION
+```
+
+A type set that is used more than once is better given a name, as an
+[INTERFACE](#interface).
+
 ### Anonymous Functions (Lambdas)
 
 A `FUNCTION(...) AS T ... END FUNCTION` or `SUB(...) ... END SUB`
@@ -1161,6 +1342,24 @@ PRINT rect.Area()  ' Outputs: 50
 rect.Print()
 ```
 
+**Any name will do.** After the receiver a method can only be a name, so it
+may be called anything a Go interface might ask for — `Next`, `Select`,
+`Type`, `End`, `Print` — reserved word or not, and is called the usual way
+(`rows.Next()`).
+
+**A method as a value.** `rect.Area` with no brackets is the method bound
+to that `rect`: `DIM f = rect.Area`, then `f()`. Named through the type
+instead — `Rectangle.Area` — it is the method as an ordinary function whose
+first argument is the receiver (Go's *method expression*):
+
+```basic
+DIM area = Rectangle.Area      ' FUNCTION(Rectangle) AS DOUBLE
+PRINT area(rect)
+
+DIM grow = Rectangle.Scale     ' Scale has a POINTER TO Rectangle receiver,
+grow(@rect, 2)                 ' so the function takes a pointer
+```
+
 ### Implementing Go Interfaces
 
 ```basic
@@ -1215,6 +1414,19 @@ PRINT Celsius(100).Fahrenheit()      ' the type's name converts to it
 This is how to give a list the methods a Go package asks for — the three
 methods of `sort.Interface`, say.
 
+**Another name for the same type.** `TYPE T AS U` makes a *new* type. With
+`=` in place of `AS` it makes an *alias*: a second name for the very same
+type, with the same methods and no conversion between the two.
+
+```basic
+TYPE Float = DOUBLE            ' a Float IS a DOUBLE
+TYPE Handler = FUNCTION(STRING) AS ERROR
+TYPE Temp = Celsius            ' has Celsius's methods
+
+DIM x AS Float = 2.5
+DIM y AS DOUBLE = x            ' nothing to convert
+```
+
 ### Generic Types
 
 A type can be written once for many kinds of content. Its type parameters
@@ -1241,6 +1453,14 @@ numbers.Push(2)
 PRINT numbers.Pop()                 ' 2
 
 DIM pair AS Pair OF (STRING, INTEGER)   ' two type arguments go in brackets
+```
+
+A literal of a generic type has the type arguments before the braces:
+
+```basic
+DIM p = Pair OF (STRING, INTEGER){Key: "answer", Value: 42}
+DIM s = Stack OF STRING{items: []STRING{"a", "b"}}
+DIM node = @Tree OF INTEGER{Val: 1}
 ```
 
 A type parameter may have a constraint, as in a generic routine:
@@ -1274,6 +1494,46 @@ TYPE MyWidget
     CustomField AS STRING
 END TYPE
 ```
+
+`EMBED POINTER TO T` embeds a pointer instead of a copy, so several values
+can share one `T`. In a literal an embedded type is named by its type:
+
+```basic
+TYPE Car
+    EMBED POINTER TO Engine
+    Name AS STRING
+END TYPE
+
+DIM engine AS POINTER TO Engine = @Engine{Power: 100}
+DIM a AS Car = Car{Engine: engine, Name: "a"}
+DIM b AS Car = Car{Engine: engine, Name: "b"}
+a.Tune(50)                     ' Engine's method...
+PRINT b.Power                  ' ...and b sees it: 150
+```
+
+### Structs With No Name
+
+A struct that is used in one place need not be declared with a `TYPE`
+block. Its type is written `TYPE{...}`, each field as `name AS type`, and
+can be used wherever a type can — and, followed by a second pair of braces,
+as a literal:
+
+```basic
+DIM pt AS TYPE{X AS INTEGER, Y AS INTEGER}
+pt.X = 3
+
+DIM origin = TYPE{X AS INTEGER, Y AS INTEGER}{0, 0}
+DIM opts = TYPE{Name AS STRING, Verbose AS BOOLEAN}{Name: "run", Verbose: TRUE}
+
+DIM cases = []TYPE{In AS INTEGER, Want AS STRING}{
+    TYPE{In AS INTEGER, Want AS STRING}{1, "one"},
+    TYPE{In AS INTEGER, Want AS STRING}{2, "two"},
+}
+```
+
+Two such types with the same fields in the same order are the same type,
+and a value converts to a named `TYPE` of that shape (`Point(pt)`). A field
+may carry a tag in backticks, as in a `TYPE` block.
 
 ### INTERFACE
 
@@ -1311,6 +1571,33 @@ Describe(c)
 An interface may `EMBED` another (`EMBED io.Reader`) to include its methods.
 Interfaces declared here and Go's own (`io.Writer`, `fmt.Stringer`,
 `error`) are the same kind of thing and mix freely.
+
+A method of an interface, like any method, may have a reserved word for its
+name (`FUNCTION Next() AS BOOLEAN`).
+
+**Type sets.** A line of an INTERFACE that lists types rather than a method
+makes it a *constraint* for generic routines — the set of types a type
+parameter may be. `OR` separates the alternatives; `~T` takes in every type
+made from `T`:
+
+```basic
+INTERFACE Number
+    ~INTEGER OR ~INT64 OR ~DOUBLE
+END INTERFACE
+
+FUNCTION SumOf(OF T AS Number)(xs AS ...T) AS T
+    DIM total AS T
+    FOR EACH x IN xs
+        total += x
+    NEXT
+    RETURN total
+END FUNCTION
+
+PRINT SumOf(1, 2, 3); SumOf(1.5, 2.25)
+```
+
+Such an interface can only be used as a constraint, not as the type of a
+variable. It may list methods as well, which the type must then have too.
 
 ### ENUM
 
@@ -1377,6 +1664,16 @@ DIM sub3 AS []INTEGER = arr[2:]    ' Elements from index 2 to end
 DIM copy AS []INTEGER = arr[:]     ' Full copy
 ```
 
+A third number limits how far the result can grow before it must move
+somewhere of its own — Go's *full slice expression*. `arr[1:3:3]` has two
+elements and room for no more, so an `APPEND` to it cannot overwrite
+`arr[3]`:
+
+```basic
+DIM head AS []INTEGER = arr[0:2:2]
+head = APPEND(head, 99)            ' arr is untouched
+```
+
 ### Arrays with DIM
 
 `DIM name(n)` makes an array whose subscripts run from 0 to n — the classic
@@ -1425,7 +1722,13 @@ exactly N elements, numbered from 0.
 
 ```basic
 DIM hash AS [32]BYTE
+DIM primes AS [4]INTEGER = [4]INTEGER{2, 3, 5, 7}
+DIM days = [...]STRING{"Sat", "Sun"}       ' ... counts the elements for you
+DIM sparse = [5]INTEGER{1: 10, 3: 30}      ' by index; the rest are zero
 ```
+
+An array is a value: assigning it copies every element, and two arrays of
+the same type compare with `=`.
 
 ### Converting Between Text and Lists
 
@@ -1470,6 +1773,27 @@ PRINT Len(phoneBook)
 FOR EACH who, number IN phoneBook
     PRINT who; ": "; number
 NEXT
+
+' Remove every entry
+CLEAR(phoneBook)
+```
+
+A map can be written out in full — its type, then `key: value` pairs in
+braces. Keys and values may be any expressions, and a long one may run
+over several lines:
+
+```basic
+DIM stock AS MAP OF STRING TO INTEGER = MAP OF STRING TO INTEGER{"apples": 3, "pears": 5}
+
+DIM capitals = MAP OF STRING TO STRING{
+    "France": "Paris",
+    "Japan": "Tokyo",
+}
+
+TYPE Ages AS MAP OF STRING TO INTEGER
+DIM ages AS Ages = Ages{"ann": 30, "bob": 41}      ' a named map type
+
+DIM q AS url.Values = url.Values{"q": []STRING{"basic"}}    ' one of Go's
 ```
 
 ### Map of Structs
@@ -1574,6 +1898,17 @@ DIM ptr AS POINTER TO Data = @d
 (^ptr).Value = 42
 ```
 
+### Converting to a Pointer Type
+
+`(POINTER TO T)(value)` converts to a pointer type — Go's `(*T)(p)`. Its
+one common use is turning an `unsafe.Pointer` back into a pointer:
+
+```basic
+DIM f AS FLOAT32 = 1.5
+DIM bits AS POINTER TO UINT32 = (POINTER TO UINT32)(unsafe.Pointer(@f))
+PRINT Hex(^bits)               ' 3FC00000
+```
+
 ---
 
 ## Error Handling
@@ -1603,6 +1938,25 @@ DIM err AS ERROR = NewError("Something went wrong")
 
 ' Formatted error
 DIM err AS ERROR = Errorf("Failed to open file: %s", filename)
+```
+
+**An error type of your own.** Any type with an `Error() AS STRING` method
+is an `ERROR`: a value of it can be returned from a `FUNCTION ... AS
+ERROR`, assigned to an `ERROR` variable, and picked out again with
+`errors.As`.
+
+```basic
+TYPE NotFound
+    Name AS STRING
+END TYPE
+
+FUNCTION (e AS POINTER TO NotFound) Error() AS STRING
+    RETURN e.Name & " was not found"
+END FUNCTION
+
+FUNCTION Lookup(name AS STRING) AS ERROR
+    RETURN @NotFound{Name: name}
+END FUNCTION
 ```
 
 ### Functions Returning Errors
@@ -1882,6 +2236,9 @@ IMPORT "github.com/charmbracelet/lipgloss" AS lipgloss
 ' Blank import (for side effects)
 IMPORT _ "image/png"
 
+' Dot import: the package's names are used with no prefix
+IMPORT . "path"
+
 ' A particular version of a third-party package
 IMPORT "github.com/google/uuid@v1.6.0" AS uuid
 ```
@@ -1889,6 +2246,17 @@ IMPORT "github.com/google/uuid@v1.6.0" AS uuid
 The short name defaults to the last part of the path (`"encoding/json"` is
 `json`); give one with `AS` when you want a different name or the path's
 last part is not a usable name.
+
+**Dot imports.** After `IMPORT . "path"`, `Base(p)` and `Ext(p)` mean
+`path.Base(p)` and `path.Ext(p)`. The names keep Go's letter case. Two
+things to know. In a program with a dot import the compiler cannot tell a
+misspelt name from one of the package's, so that mistake is reported by the
+Go build instead. And DBasic's built-ins keep their names: `Join(parts,
+sep)` is still the built-in, not `path.Join` — and if the program *uses* a
+built-in whose name the package also has, Go refuses the pair (`Join
+already declared through dot-import of package path`). A package that
+shares many names with the built-ins, as `math` does (`Abs`, `Sin`, `Floor`
+...), is better imported the ordinary way.
 
 **Versions.** A build fetches the newest version of each third-party
 package unless told otherwise, so the same program can build differently
@@ -1918,6 +2286,12 @@ keyMsg, ok = msg.(tea.KeyMsg)
 IF ok THEN
     ' Handle key message
 ENDIF
+
+' Go's named map types are indexed and written like any map
+DIM h AS http.Header = http.Header{"Accept": []STRING{"text/plain"}}
+h["X-Trace"] = []STRING{"1"}
+DIM vals AS []STRING, present AS BOOLEAN
+vals, present = h["Accept"]
 ```
 
 ### Interface-Typed Parameters
@@ -2047,6 +2421,30 @@ whole-number type this way cuts the fraction off, as Go does.)
 Most of the time no conversion needs writing at all — see
 [Primitive Types](#primitive-types).
 
+### Complex Numbers
+
+`COMPLEX128` (and the smaller `COMPLEX64`) are Go's complex numbers.
+
+| Function | Description |
+|----------|-------------|
+| `Complex(re, im)` | The complex number `re + im·i` |
+| `Real(z)` | Its real part, a `DOUBLE` |
+| `Imag(z)` | Its imaginary part, a `DOUBLE` |
+
+```basic
+IMPORT "math/cmplx"
+
+DIM z AS COMPLEX128 = Complex(3, 4)
+PRINT z; " "; Real(z); " "; Imag(z); " "; cmplx.Abs(z)     ' (3+4i) 3 4 5
+PRINT z * Complex(0, 1)                                     ' (-4+3i)
+```
+
+`+ - * /`, `=` and `<>` work between complex numbers and with numbers
+written in place (`z * 2`). There is no `2i` literal: the imaginary unit is
+`Complex(0, 1)`. A complex number does not mix with an `INTEGER` or `DOUBLE`
+*variable* — write `z * Complex(n, 0)` — and for powers, roots and the rest
+use Go's `math/cmplx`.
+
 ### Byte Functions
 
 | Function | Description |
@@ -2104,6 +2502,7 @@ Most of the time no conversion needs writing at all — see
 | `APPEND(arr, items...)` | Append to slice |
 | `Copy(dst, src)` | Copy between slices |
 | `Make(type, len, cap)` | Create slice |
+| `CLEAR(x)` | Empty a map; set every element of a list to zero (Go's `clear`) |
 
 ### I/O Functions
 
@@ -2125,6 +2524,8 @@ back an `ERROR`, so they work with `ONERR`.
 
 | Function | Result |
 |----------|--------|
+| `BitAndNot(a, b)` | `INTEGER` — `a` with the bits of `b` cleared (Go's `a &^ b`) |
+| `Println(a, b, ...)` | Go's own `println`: the values, unformatted, on standard error — a debugging aid; `PRINT` is the statement for output |
 | `Split(s, delim)` | `[]STRING` — chop a string at every separator |
 | `Join(parts, sep)` | `STRING` — glue a list back together |
 | `Reverse(s)` | `STRING` — back to front, counting whole characters |
@@ -2553,10 +2954,10 @@ pid, err = ShellStart("python -m http.server 8080")
 `DIM`, `LET`, `CONST`, `TYPE`, `AS`, `EMBED`, `IMPLEMENTS`, `REDIM`, `PRESERVE`, `STATIC`, `SHARED`, `OPTION`, `EXPLICIT`, `BASE`, `INTERFACE`\*, `ENUM`\*, `DEF`\*
 
 ### Data Type Keywords
-`INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING`, `BOOLEAN`, `BYTES`, `BSTRING`, `JSON`, `POINTER`, `CHAN`, `MAP`, `ANY`, `ERROR`, and Go's `BYTE`, `RUNE`, `INT8`…`INT64`, `UINT`…`UINT64`, `FLOAT32`, `FLOAT64`
+`INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING`, `BOOLEAN`, `BYTES`, `BSTRING`, `JSON`, `POINTER`, `CHAN`, `MAP`, `ANY`, `ERROR`, and Go's `BYTE`, `RUNE`, `INT8`…`INT64`, `UINT`…`UINT64`, `FLOAT32`, `FLOAT64`, `COMPLEX64`, `COMPLEX128`
 
 ### Control Flow Keywords
-`IF`, `THEN`, `ELSE`, `ELSEIF`, `ENDIF`, `FOR`, `EACH`\*, `IN`\*, `TO`, `STEP`, `NEXT`, `WHILE`, `WEND`, `DO`, `LOOP`, `UNTIL`, `EXIT`, `CONTINUE`, `SELECT`, `CASE`, `IS`\*, `END`, `GOTO`, `GOSUB`, `ON`\*, `RETURN`, `DEFER`, `WITH`, `STOP`\*, `SYSTEM`\*
+`IF`, `THEN`, `ELSE`, `ELSEIF`, `ENDIF`, `FOR`, `EACH`\*, `IN`\*, `TO`, `STEP`, `NEXT`, `WHILE`, `WEND`, `DO`, `LOOP`, `UNTIL`, `EXIT`, `CONTINUE`, `SELECT`, `CASE`, `IS`\*, `FALLTHROUGH`\*, `END`, `GOTO`, `GOSUB`, `ON`\*, `RETURN`, `DEFER`, `WITH`, `STOP`\*, `SYSTEM`\*
 
 ### Function Keywords
 `SUB`, `FUNCTION`, `BYREF`, `BYVAL`, `DECLARE`, `CALL`
@@ -2606,8 +3007,8 @@ What is different, and why:
 | Classic BASIC | DBasic |
 |---------------|--------|
 | A variable springs into being when first mentioned | Every variable is declared with `DIM` (or `LET`). A misspelt name is an error, not a new variable holding zero. |
-| `/` always gives a fraction | `/` between two whole numbers gives a whole number (`7 / 2` is 3). Write `7 / 2.0`, or `DOUBLE(a) / b`. |
-| `AND`, `OR`, `NOT` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`. |
+| `/` always gives a fraction | `/` between two whole numbers gives a whole number (`7 / 2` is 3). Write a fraction on either side — `7 / 2.0`, `n / 2.0` — or `DOUBLE(a) / b`. |
+| `AND`, `OR`, `NOT` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitAndNot`. |
 | `PRINT 5` shows ` 5 ` with spaces around it | Numbers print with no padding; put the spaces in your strings. |
 | `GOSUB` routines can sit anywhere | A subroutine's label must be at the outer level of its routine (see [GOTO, GOSUB and line numbers](#goto-gosub-and-line-numbers)). |
 | `GOTO` can jump into a loop | `GOTO` can leave a block but not enter one. |

@@ -1,7 +1,26 @@
-' Go conformance: basic types, literals, conversions, strings, runes, UTF-8.
+' Go conformance: basic types, literals, conversions, strings, runes, UTF-8,
+' complex numbers, alias declarations.
 ' Spec sections: Boolean / Numeric / String types, Integer / Floating-point /
 ' String literals, Conversions, Constants (untyped), Arithmetic operators
 ' (integer overflow).
+
+TYPE Float = DOUBLE                ' an alias: another name for the same type
+TYPE Celsius AS DOUBLE             ' a definition: a new type
+TYPE Degrees = Celsius             ' an alias of a defined type keeps its methods
+TYPE Reading
+    At AS Degrees
+END TYPE
+TYPE Sample = Reading
+
+FUNCTION (c AS Celsius) Fahrenheit() AS DOUBLE
+    RETURN DOUBLE(c) * 9 / 5 + 32
+END FUNCTION
+
+FUNCTION Half(x AS DOUBLE) AS DOUBLE
+    RETURN x / 2
+END FUNCTION
+
+IMPORT "math/cmplx"
 
 SUB Main()
     ' --- sized numeric types, with Go's wrap-around on overflow
@@ -32,6 +51,18 @@ SUB Main()
     ' --- literals
     PRINT "hex/bin/oct: "; 0xFF; " "; 0b101; " "; 0o17; " "; &HFF
     PRINT "exponent: "; 1e3; " "; 2.5e-3
+    PRINT "digit separators: "; 1_000_000; " "; 0xFF_FF; " "; 0b1010_1010; " "; 1_0.2_5; " "; 1_0e1_0
+    PRINT "hex floats: "; 0x1p4; " "; 0x1.8p1; " "; 0xAp-2; " "; 0X1P+2
+    PRINT "rune literals: "; RUNE("a"); " "; RUNE("é"); " "; RUNE("世"); " "; RUNE("\n"); " "; RUNE("\""); " byte: "; BYTE("A")
+    DIM letter AS RUNE = RUNE("x")
+    DIM digit AS BYTE = BYTE("7") - BYTE("0")
+    PRINT "rune arithmetic: "; STRING(letter + 1); " "; letter - RUNE("a"); " "; digit; " "; RUNE("a") < RUNE("b")
+    /* a block comment */
+    PRINT "block comments: "; 1 /* in the middle of a line */ + 2; /* and between items */ " ok"
+    /* one that runs
+       over several lines
+       PRINT "never" */
+    PRINT "after a block comment"
     PRINT "escapes: "; "tab[\t] quote[\"] backslash[\\] unicode[é]"
     PRINT "raw: "; `a\nb "q"`
     PRINT "raw len: "; Len(`a\nb`)
@@ -65,6 +96,25 @@ SUB Main()
     FOR EACH i, c IN []BYTE("aé")
         PRINT "byte "; i; " = "; c
     NEXT
+
+    ' --- complex numbers
+    DIM z AS COMPLEX128 = Complex(3, 4)
+    DIM w AS COMPLEX128 = Complex(1, -2)
+    DIM whole AS INTEGER = 2
+    PRINT "complex: "; z; " "; Real(z); " "; Imag(z); " abs "; cmplx.Abs(z)
+    PRINT "complex arithmetic: "; z + w; " "; z * w; " "; z / w; " "; -z; " "; z * 2; " "; z = Complex(3, 4)
+    PRINT "from variables: "; Complex(whole, whole + 1); " imaginary unit squared: "; Complex(0, 1) * Complex(0, 1)
+    DIM small AS COMPLEX64 = COMPLEX64(z)
+    DIM zc AS COMPLEX128
+    PRINT "complex64 and zero value: "; small; " "; COMPLEX128(small) = z; " "; zc; " "; cmplx.Sqrt(-1)
+
+    ' --- alias declarations
+    DIM rl AS Float = 3
+    DIM plain AS DOUBLE = rl               ' no conversion: Float IS a DOUBLE
+    PRINT "alias: "; Half(rl); " "; plain
+    DIM deg AS Degrees = 100
+    DIM smp AS Sample = Sample{At: deg}
+    PRINT "alias of a defined type: "; deg.Fahrenheit(); " "; smp.At.Fahrenheit()
 
     ' --- zero values
     DIM zi AS INTEGER, zs AS STRING, zb AS BOOLEAN, zf AS DOUBLE

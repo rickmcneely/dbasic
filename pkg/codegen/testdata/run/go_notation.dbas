@@ -1,0 +1,154 @@
+' The Go notation added after 0.3.0, in one program that builds with the
+' oldest toolchain the tests use: literals with a written-out type, alias
+' declarations, embedded pointers, method expressions, full slices, the
+' extra assignment operators, x++ / x--, labelled EXIT and CONTINUE,
+' FALLTHROUGH, block comments, the number spellings, rune literals, complex
+' numbers, structs with no name, type sets, dot imports.
+'
+' (Ranging over an iterator function needs Go 1.23 and is exercised by the
+' conformance suite instead.)
+
+IMPORT . "path"
+IMPORT "net/url"
+IMPORT "unsafe"
+
+TYPE Float = DOUBLE
+TYPE Ages AS MAP OF STRING TO INTEGER
+
+TYPE Engine
+    Power AS INTEGER
+END TYPE
+
+SUB (e AS POINTER TO Engine) Tune(by AS INTEGER)
+    e.Power += by
+END SUB
+
+FUNCTION (e AS Engine) Next() AS INTEGER       ' a method named after a reserved word
+    RETURN e.Power + 1
+END FUNCTION
+
+TYPE Car
+    EMBED POINTER TO Engine
+    Name AS STRING
+END TYPE
+
+TYPE Pair(OF K, V)
+    Key AS K
+    Value AS V
+END TYPE
+
+INTERFACE Number
+    ~INTEGER OR ~DOUBLE
+END INTERFACE
+
+FUNCTION Twice(OF T AS Number)(x AS T) AS T
+    RETURN x + x
+END FUNCTION
+
+TYPE Fault
+    Code AS INTEGER
+END TYPE
+
+FUNCTION (f AS POINTER TO Fault) Error() AS STRING
+    RETURN "fault " & f.Code
+END FUNCTION
+
+FUNCTION Check(n AS INTEGER) AS ERROR
+    IF n < 0 THEN RETURN @Fault{Code: n}
+    RETURN NIL
+END FUNCTION
+
+CONST Top AS BYTE = 250
+
+SUB Main()
+    ' --- literals
+    DIM primes AS [4]INTEGER = [4]INTEGER{2, 3, 5, 7}
+    DIM days = [...]STRING{"Sat", "Sun"}
+    DIM stock = MAP OF STRING TO INTEGER{
+        "apples": 3,
+        "pears": 5,
+    }
+    DIM ages AS Ages = Ages{"ann": 30}
+    DIM q AS url.Values = url.Values{"q": []STRING{"go"}}
+    DIM p = Pair OF (STRING, INTEGER){Key: "k", value: 7}
+    DIM pt = TYPE{X AS INTEGER, Y AS INTEGER}{3, 4}
+    PRINT primes[3]; " "; Len(days); " "; stock["pears"]; " "; ages["ann"]; " "; q.Get("q"); " "; p.Key; p.Value; " "; pt.X + pt.Y
+
+    ' --- types
+    DIM f AS Float = 7
+    DIM half AS DOUBLE = f / 2
+    DIM shared AS POINTER TO Engine = @Engine{Power: 100}
+    DIM car AS Car = Car{Engine: shared, Name: "one"}
+    car.Tune(50)
+    DIM tune = Engine.Tune
+    tune(shared, 1)
+    PRINT half; " "; shared.Power; " "; car.Next(); " "; Engine.Next(Engine{Power: 1}); " "; Twice(2.5); Twice(4)
+    DIM f32 AS FLOAT32 = 1.5
+    DIM bits AS UINT32 = ^(POINTER TO UINT32)(unsafe.Pointer(@f32))
+    PRINT bits = 0x3FC0_0000; " "; Base("/a/b/c.txt"); " "; Top + 5; " "; Check(-2).Error(); " "; Check(1) = NIL
+
+    ' --- slices
+    DIM whole AS []INTEGER = []INTEGER{1, 2, 3, 4, 5}
+    DIM capped = whole[1:3:3]
+    capped = APPEND(capped, 99)
+    PRINT Len(capped); Cap(whole[:2:4]); whole[3]
+    CLEAR(stock)
+    PRINT Len(stock)
+
+    ' --- numbers and characters
+    PRINT 1_000_000; " "; 0b1010_1010; " "; 0x1p4; " "; +5 - -(-3); " "; RUNE("a"); " "; STRING(RUNE("a") + 1); " "; BYTE("0")
+    DIM z AS COMPLEX128 = Complex(3, 4)
+    PRINT z * Complex(0, 1); " "; Real(z); " "; Imag(z)
+    DIM n AS INTEGER = 29
+    DIM d AS DOUBLE = n / 2.0          /* a fraction on one side: 14.5 */
+    PRINT d; " "; n / 2
+
+    ' --- assignment operators
+    n MOD= 8
+    n <<= 4
+    n >>= 2
+    n %= 7
+    n++
+    n++
+    n--
+    IF n > 0 THEN n++ ELSE n--
+    PRINT n; " "; 5--3
+
+    /* --- labelled loops: the label stands on the line
+           before the loop it names --- */
+    rows:
+    FOR a = 1 TO 4
+        FOR b = 1 TO 4
+            IF b > a THEN CONTINUE rows
+            IF a = 4 THEN EXIT FOR rows
+            PRINT a; b; " ";
+        NEXT
+    NEXT
+    PRINT "| "; a
+    DIM passes AS INTEGER
+    again:
+    DO
+        passes += 1
+        FOR EACH v IN []INTEGER{1, 2}
+            SELECT CASE v
+                CASE 2
+                    CONTINUE DO again
+            END SELECT
+        NEXT
+    LOOP UNTIL passes >= 3
+    PRINT passes
+
+    ' --- fallthrough
+    FOR EACH v IN []INTEGER{1, 2, 3}
+        SELECT CASE v
+            CASE 1
+                PRINT "one ";
+                FALLTHROUGH
+            CASE 2
+                PRINT "two ";
+                FALLTHROUGH
+            CASE ELSE
+                PRINT "rest"
+        END SELECT
+    NEXT
+END SUB

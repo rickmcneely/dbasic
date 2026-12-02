@@ -3,6 +3,8 @@ package analyzer
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/zditech/dbasic/pkg/parser"
 )
@@ -32,6 +34,19 @@ type Analyzer struct {
 	// Type parameters of the generic routine being analysed, upper-cased
 	// name -> the name as declared. Inside it, `T` is a type.
 	typeParams map[string]string
+
+	// Labels of the loops around the statement being analysed ("" for a
+	// loop with none), and the label waiting for the loop that follows it.
+	loopLabels   []string
+	pendingLabel string
+
+	// The FALLTHROUGH statements that sit where one may: last in a CASE
+	// that has another CASE after it.
+	fallthroughOK map[*parser.FallthroughStatement]bool
+
+	// dotImport is set when the program has an `IMPORT . "pkg"`: a name the
+	// program does not define may then come from that package.
+	dotImport bool
 }
 
 // New creates a new Analyzer
@@ -125,6 +140,7 @@ func (a *Analyzer) registerBuiltins() {
 	a.addBuiltin("BitOr", []*Type{AnyType, AnyType}, []*Type{IntegerType})
 	a.addBuiltin("BitXor", []*Type{AnyType, AnyType}, []*Type{IntegerType})
 	a.addBuiltin("BitNot", []*Type{AnyType}, []*Type{IntegerType})
+	a.addBuiltin("BitAndNot", []*Type{AnyType, AnyType}, []*Type{IntegerType})
 	a.addBuiltin("BitShl", []*Type{AnyType, AnyType}, []*Type{IntegerType})
 	a.addBuiltin("BitShr", []*Type{AnyType, AnyType}, []*Type{IntegerType})
 
@@ -247,10 +263,19 @@ func (a *Analyzer) registerBuiltins() {
 // generator can actually emit each one -- the two lists used to drift, and
 // a program could pass `dbasic check` and then fail `go build` with
 // "Randomize is not defined".
-var builtinNames []string
-var builtinSeen = map[string]bool{}
+//
+// The list belongs to the package, not to one Analyzer, and analyzers are
+// made on several goroutines at once (parallel tests, the language server),
+// so it is kept behind a lock.
+var (
+	builtinMu    sync.Mutex
+	builtinNames []string
+	builtinSeen  = map[string]bool{}
+)
 
 func recordBuiltinName(name string) {
+	builtinMu.Lock()
+	defer builtinMu.Unlock()
 	if builtinSeen[name] {
 		return
 	}
@@ -261,6 +286,8 @@ func recordBuiltinName(name string) {
 // BuiltinNames returns the names of all built-in functions the analyzer
 // accepts.
 func BuiltinNames() []string {
+	builtinMu.Lock()
+	defer builtinMu.Unlock()
 	out := make([]string, len(builtinNames))
 	copy(out, builtinNames)
 	return out
@@ -350,6 +377,9 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 				continue
 			}
 			a.symbols.AddImport(is.Package, is.Alias)
+			if is.Alias == "." {
+				a.dotImport = true
+			}
 		}
 	}
 
@@ -373,6 +403,7 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 			a.declareType(ts)
 		}
 	})
+	a.guarded(func() { a.declareAliases(program) })
 
 	// Third pass: collect all function/sub/method declarations
 	each(func(stmt parser.Statement) {
@@ -406,7 +437,7 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 				saved := len(a.errors)
 				varType = a.analyzeExpression(ds.Value)
 				a.errors = a.errors[:saved]
-				if spec := typeToSpec(varType); spec != nil {
+				if spec := valueTypeSpec(ds.Value, varType); spec != nil {
 					spec.Token = ds.Token
 					ds.Type = spec
 				}
@@ -443,6 +474,7 @@ func (a *Analyzer) guarded(step func()) {
 	rets, inBody, loops, typeParams := a.currentReturnTypes, a.inFunctionBody, a.loopDepth, a.typeParams
 	defer func() {
 		if recover() != nil {
+			a.loopLabels, a.pendingLabel = nil, ""
 			a.symbols.CurrentScope = scope
 			a.currentReturnTypes, a.inFunctionBody, a.loopDepth, a.typeParams = rets, inBody, loops, typeParams
 		}
@@ -498,6 +530,7 @@ func (a *Analyzer) errorWithHint(line int, format string, hint string, args ...i
 func (a *Analyzer) predeclareType(stmt *parser.TypeStatement) {
 	structType := NewStructType(stmt.Name.Value, nil)
 	structType.Implements = stmt.Implements
+	structType.Generic = len(stmt.TypeParams) > 0
 	a.types.Register(stmt.Name.Value, structType)
 }
 
@@ -506,6 +539,9 @@ func (a *Analyzer) declareType(stmt *parser.TypeStatement) {
 	// from, under its own name. For a number that name is also its Go type,
 	// which is what makes the code generator convert between a Celsius and
 	// a plain DOUBLE where they meet.
+	if stmt.Alias {
+		return // TYPE A = B: see declareAliases
+	}
 	if stmt.Underlying != nil {
 		under := a.resolveTypeSpec(stmt.Underlying)
 		existing := a.types.Lookup(stmt.Name.Value)
@@ -586,6 +622,11 @@ func (a *Analyzer) declareMethod(stmt *parser.MethodStatement) {
 		receiverTypeName = stmt.ReceiverType.Name
 	}
 
+	// A method written on an alias belongs to the type the alias names.
+	if t := a.types.Lookup(receiverTypeName); t != nil && t.AliasOf != nil {
+		receiverTypeName = t.root().Name
+	}
+
 	// Method name is TypeName.MethodName for symbol table
 	methodName := receiverTypeName + "." + stmt.Name.Value
 
@@ -600,6 +641,14 @@ func (a *Analyzer) declareMethod(stmt *parser.MethodStatement) {
 	}
 
 	symType := NewFunctionType(paramTypes, retTypes)
+
+	// An `Error() AS STRING` method makes the type usable as an ERROR.
+	if strings.EqualFold(stmt.Name.Value, "Error") && len(paramTypes) == 0 &&
+		len(retTypes) == 1 && retTypes[0] != nil && retTypes[0].Kind == TypeString {
+		if t := a.types.Lookup(receiverTypeName); t != nil {
+			t.IsError = true
+		}
+	}
 
 	sym := &Symbol{
 		Name: methodName,
@@ -690,6 +739,23 @@ func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 		return NewPointerType(elemType)
 	}
 
+	// INTEGER OR DOUBLE: a type set, which only Go can check.
+	if len(spec.Union) > 0 {
+		for _, alt := range spec.Union {
+			a.resolveTypeSpec(alt)
+		}
+		return AnyType
+	}
+
+	// TYPE{X AS INTEGER, Y AS STRING}: a struct with no name.
+	if spec.IsStruct {
+		var fields []*StructField
+		for _, f := range spec.StructFields {
+			fields = append(fields, &StructField{Name: f.Name.Value, Type: a.resolveTypeSpec(f.Type)})
+		}
+		return &Type{Kind: TypeStruct, Fields: fields}
+	}
+
 	if spec.IsChannel {
 		elemType := a.resolveTypeSpec(spec.ElementType)
 		return NewChannelType(elemType)
@@ -752,6 +818,12 @@ func (a *Analyzer) resolveTypeSpec(spec *parser.TypeSpec) *Type {
 		}
 	}
 	if baseType == nil {
+		// With a dot import in the program the name may be a type of that
+		// package; it is written into the Go as it stands.
+		if a.dotImport && spec.Token.Literal != "" && strings.EqualFold(spec.Token.Literal, spec.Name) {
+			spec.Name = spec.Token.Literal
+			return &Type{Kind: TypeExternal, Name: spec.Name}
+		}
 		a.error(spec.Token.Line, "unknown type: %s", spec.Name)
 		return AnyType
 	}
@@ -785,11 +857,11 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 	case *parser.IfStatement:
 		a.analyzeIfStatement(s)
 	case *parser.ForStatement:
-		a.analyzeForStatement(s)
+		a.inLabelledLoop(func() { a.analyzeForStatement(s) })
 	case *parser.WhileStatement:
-		a.analyzeWhileStatement(s)
+		a.inLabelledLoop(func() { a.analyzeWhileStatement(s) })
 	case *parser.DoLoopStatement:
-		a.analyzeDoLoopStatement(s)
+		a.inLabelledLoop(func() { a.analyzeDoLoopStatement(s) })
 	case *parser.SelectStatement:
 		a.analyzeSelectStatement(s)
 	case *parser.TypeStatement:
@@ -804,9 +876,19 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 		a.analyzeReturnStatement(s)
 	case *parser.ExitStatement:
 		// Valid exit types are checked by parser
+		if s.Label != "" {
+			s.Label = a.checkLoopLabel(s.Token.Line, "EXIT "+s.ExitType, s.Label)
+		}
 	case *parser.ContinueStatement:
 		if a.loopDepth == 0 {
 			a.error(s.Token.Line, "CONTINUE is only allowed inside a FOR, WHILE or DO loop")
+		} else if s.Label != "" {
+			s.Label = a.checkLoopLabel(s.Token.Line, "CONTINUE", s.Label)
+		}
+	case *parser.FallthroughStatement:
+		if !a.fallthroughOK[s] {
+			a.errorWithHint(s.Token.Line, "FALLTHROUGH must be the last statement of a CASE that has another CASE after it",
+				"it carries on into the statements of the next CASE of a SELECT CASE")
 		}
 	case *parser.GotoStatement:
 		// Label resolution is done later
@@ -842,7 +924,7 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 			}
 		}
 	case *parser.ForEachStatement:
-		a.analyzeForEachStatement(s)
+		a.inLabelledLoop(func() { a.analyzeForEachStatement(s) })
 	case *parser.ChanSelectStatement:
 		a.analyzeChanSelectStatement(s)
 	case *parser.TypeSwitchStatement:
@@ -869,6 +951,9 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 			a.analyzeExpression(n)
 		}
 	case *parser.InterfaceStatement:
+		for _, set := range s.TypeSets {
+			a.resolveTypeSpec(set)
+		}
 		a.withTypeParams(nil, func() {
 			for _, m := range s.Methods {
 				for _, prm := range m.Params {
@@ -926,7 +1011,7 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 			a.error(stmt.Token.Line, "cannot tell the type of %s from its starting value", stmt.Name.Value)
 			varType = AnyType
 		}
-		if spec := typeToSpec(varType); spec != nil {
+		if spec := valueTypeSpec(stmt.Value, varType); spec != nil {
 			spec.Token = stmt.Token
 			stmt.Type = spec
 		}
@@ -950,8 +1035,15 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 
 		if err := a.symbols.Define(sym); err != nil {
 			existing := a.symbols.CurrentScope.ResolveLocal(stmt.Name.Value)
-			if existing == nil || existing.Type == nil ||
-				existing.Type.Kind != varType.Kind {
+			// A counter that an earlier FOR created is a number already; a
+			// DIM of it as another kind of number changes nothing.
+			fromLoop := false
+			if existing != nil && existing.Type != nil {
+				_, isLoop := existing.Node.(*parser.ForStatement)
+				fromLoop = isLoop && existing.Type.IsNumeric() && varType.IsNumeric()
+			}
+			if !fromLoop && (existing == nil || existing.Type == nil ||
+				existing.Type.Kind != varType.Kind) {
 				a.error(stmt.Token.Line, "%s (cannot rebind with different type)", err.Error())
 			}
 		}
@@ -1032,6 +1124,17 @@ func (a *Analyzer) analyzeAssignmentStatement(stmt *parser.AssignmentStatement) 
 		if sym := a.resolveName(id.Value); sym != nil && sym.Kind == SymConstant {
 			a.error(stmt.Token.Line, "%s is a constant and cannot be given a new value", id.Value)
 		}
+	}
+
+	// x MOD= n, x <<= n, x >>= n work on whole numbers.
+	switch stmt.Operator {
+	case "%", "<<", ">>":
+		whole := func(t *Type) bool { return t.IsInteger() || t.Kind == TypeAny || t.Kind == TypeExternal }
+		if !whole(leftType) || !whole(rightType) {
+			name := map[string]string{"%": "MOD=", "<<": "<<=", ">>": ">>="}[stmt.Operator]
+			a.error(stmt.Token.Line, "%s works on whole numbers, not %s and %s", name, leftType.String(), rightType.String())
+		}
+		return
 	}
 
 	// s &= x  joins text; anything can be joined on.
@@ -1133,7 +1236,7 @@ func (a *Analyzer) analyzeMultiAssignmentStatement(stmt *parser.MultiAssignmentS
 	}
 
 	// Check if this is an external Go method call - skip validation
-	if mem, isMember := call.Function.(*parser.MemberExpression); isMember && a.memberMethod(mem) == nil {
+	if mem, isMember := call.Function.(*parser.MemberExpression); isMember && a.memberMethod(mem, len(call.Arguments)) == nil {
 		// External Go function call - analyze arguments and targets but don't validate return count
 		for _, arg := range call.Arguments {
 			a.analyzeExpression(arg)
@@ -1255,12 +1358,11 @@ func (a *Analyzer) analyzeForStatement(stmt *parser.ForStatement) {
 		fractional = fractional || stepType.IsFloat()
 	}
 
-	a.symbols.EnterScope("for")
-	defer a.symbols.ExitScope()
-
 	// The loop counter. If the variable already exists the loop uses it as
 	// it is; otherwise the loop creates it, counting in whole numbers unless
-	// a bound or the step is fractional.
+	// a bound or the step is fractional. A counter the loop creates belongs
+	// to the block the FOR is written in, not to the loop: it is still there,
+	// holding its last value, after NEXT.
 	varType := IntegerType
 	if existing := a.resolveName(stmt.Variable.Value); existing != nil &&
 		(existing.Kind == SymVariable || existing.Kind == SymParameter) && existing.Type != nil {
@@ -1269,16 +1371,21 @@ func (a *Analyzer) analyzeForStatement(stmt *parser.ForStatement) {
 		if !varType.IsNumeric() && varType.Kind != TypeAny {
 			a.error(stmt.Token.Line, "FOR needs a numeric counter, but %s is %s", existing.Name, varType.String())
 		}
-	} else if fractional {
-		varType = DoubleType
-		stmt.IsFloat = true
+	} else {
+		if fractional {
+			varType = DoubleType
+			stmt.IsFloat = true
+		}
+		a.symbols.Define(&Symbol{
+			Name: stmt.Variable.Value,
+			Kind: SymVariable,
+			Type: varType,
+			Node: stmt,
+		})
 	}
-	a.symbols.Define(&Symbol{
-		Name: stmt.Variable.Value,
-		Kind: SymVariable,
-		Type: varType,
-		Node: stmt,
-	})
+
+	a.symbols.EnterScope("for")
+	defer a.symbols.ExitScope()
 
 	a.loopDepth++
 	a.analyzeBlockStatement(stmt.Body)
@@ -1325,6 +1432,20 @@ func (a *Analyzer) analyzeDoLoopStatement(stmt *parser.DoLoopStatement) {
 
 func (a *Analyzer) analyzeSelectStatement(stmt *parser.SelectStatement) {
 	testType := a.analyzeExpression(stmt.TestExpr)
+
+	// A FALLTHROUGH is in order as the last statement of any CASE but the
+	// final clause (CASE ELSE, when there is one, comes last in the Go).
+	for i, c := range stmt.Cases {
+		if c.Body == nil || len(c.Body.Statements) == 0 || (i == len(stmt.Cases)-1 && stmt.Default == nil) {
+			continue
+		}
+		if ft, ok := c.Body.Statements[len(c.Body.Statements)-1].(*parser.FallthroughStatement); ok {
+			if a.fallthroughOK == nil {
+				a.fallthroughOK = map[*parser.FallthroughStatement]bool{}
+			}
+			a.fallthroughOK[ft] = true
+		}
+	}
 
 	for _, caseClause := range stmt.Cases {
 		check := func(val parser.Expression) {
@@ -1586,7 +1707,7 @@ func (a *Analyzer) analyzeReturnStatement(stmt *parser.ReturnStatement) {
 		if vt == nil || exp == nil || vt.Kind == TypeUnknown || exp.Kind == TypeUnknown {
 			continue
 		}
-		if !vt.IsCompatibleWith(exp) {
+		if !exp.IsCompatibleWith(vt) {
 			a.error(stmt.Token.Line, "return type mismatch at position %d: cannot return %s as %s",
 				i+1, vt.Name, exp.Name)
 		}
@@ -1602,9 +1723,12 @@ func (a *Analyzer) analyzeReturnStatement(stmt *parser.ReturnStatement) {
 // without this reset it would look legal and then fail to compile.
 func (a *Analyzer) withReturnTypes(rets []*Type, body func()) {
 	prevRets, prevIn, prevLoop := a.currentReturnTypes, a.inFunctionBody, a.loopDepth
+	prevLabels, prevPending := a.loopLabels, a.pendingLabel
 	a.currentReturnTypes, a.inFunctionBody, a.loopDepth = rets, true, 0
+	a.loopLabels, a.pendingLabel = nil, ""
 	body()
 	a.currentReturnTypes, a.inFunctionBody, a.loopDepth = prevRets, prevIn, prevLoop
+	a.loopLabels, a.pendingLabel = prevLabels, prevPending
 }
 
 func (a *Analyzer) analyzeLabelStatement(stmt *parser.LabelStatement) {
@@ -1687,9 +1811,18 @@ func (a *Analyzer) analyzeBlockStatement(block *parser.BlockStatement) {
 	if block == nil {
 		return
 	}
-	for _, stmt := range block.Statements {
+	for i, stmt := range block.Statements {
+		// A label on the line before a loop is that loop's name, for
+		// EXIT FOR name and CONTINUE name.
+		a.pendingLabel = ""
+		if i > 0 {
+			if ls, ok := block.Statements[i-1].(*parser.LabelStatement); ok && ls != nil {
+				a.pendingLabel = ls.Name
+			}
+		}
 		a.analyzeStatement(stmt)
 	}
+	a.pendingLabel = ""
 }
 
 // analyzeExpression works out the type of an expression, reporting anything
@@ -1772,6 +1905,8 @@ func (a *Analyzer) typeOfExpression(expr parser.Expression) *Type {
 	case *parser.ConvertExpression:
 		a.analyzeExpression(e.Value)
 		return a.resolveTypeSpec(e.Type)
+	case *parser.CompositeLiteral:
+		return a.analyzeCompositeLiteral(e)
 	case *parser.ReceiveExpression:
 		chanType := a.analyzeExpression(e.Channel)
 		if chanType.Kind == TypeAny || chanType.Kind == TypeExternal {
@@ -1834,6 +1969,9 @@ func (a *Analyzer) analyzeIdentifier(ident *parser.Identifier) *Type {
 		// A classic name for a built-in: DATE$, TIME$ ...
 		sym = a.builtinBySuffix(ident.Value)
 		if sym == nil {
+			if a.dotImport {
+				return AnyType // a name from the dot-imported package, perhaps
+			}
 			a.error(ident.Token.Line, "undefined: %s", ident.Value)
 			return AnyType
 		}
@@ -1866,6 +2004,8 @@ func (a *Analyzer) canonicalizeStructLiteral(lit *parser.StructLiteral, t *Type)
 		switch {
 		case field != nil:
 			name = field.Name
+		case a.embeddedName(t, written) != "":
+			name = a.embeddedName(t, written) // Outer{Inner: ...}: an embedded type is a field too
 		case known:
 			a.error(lit.Token.Line, "type %s has no field %s", t.Name, written)
 		}
@@ -1896,8 +2036,13 @@ func (a *Analyzer) analyzePrefixExpression(expr *parser.PrefixExpression) *Type 
 
 	switch expr.Operator {
 	case "-":
-		if !rightType.IsNumeric() {
+		if !rightType.IsNumeric() && !rightType.IsComplex() {
 			a.error(expr.Token.Line, "cannot negate non-numeric type")
+		}
+		return rightType
+	case "+":
+		if !rightType.IsNumeric() && !rightType.IsComplex() && rightType.Kind != TypeAny && rightType.Kind != TypeExternal {
+			a.error(expr.Token.Line, "unary + needs a number, got %s", rightType.String())
 		}
 		return rightType
 	case "NOT":
@@ -1962,7 +2107,7 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 			a.error(expr.Token.Line, "arithmetic operators require numeric operands")
 			return AnyType
 		}
-		return a.arithmeticType(expr.Left, expr.Right, leftType, rightType)
+		return a.arithmeticType(expr.Operator, expr.Left, expr.Right, leftType, rightType)
 
 	case "&":
 		// String concatenation
@@ -1999,7 +2144,12 @@ func (a *Analyzer) analyzeInfixExpression(expr *parser.InfixExpression) *Type {
 // memberMethod returns the symbol of the method a member expression calls
 // when the object is one of the program's own types, respelling the member
 // the way the method was declared. It returns nil for Go methods.
-func (a *Analyzer) memberMethod(mem *parser.MemberExpression) *Symbol {
+//
+// nargs is the number of arguments it is being called with.
+func (a *Analyzer) memberMethod(mem *parser.MemberExpression, nargs int) *Symbol {
+	if sym := a.methodExpression(mem, nargs); sym != nil {
+		return sym // Type.Method(receiver, args...)
+	}
 	if id, ok := mem.Object.(*parser.Identifier); ok && (a.resolveName(id.Value) == nil || a.isPackageName(id.Value)) {
 		// A bare name we do not know is most likely a package, which we
 		// know only by its import path. Leave it for Go to judge.
@@ -2024,7 +2174,7 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 		// A method of one of the program's own types: we know what it gives
 		// back. Anything else is Go's business -- analyze the arguments but
 		// don't check types.
-		method := a.memberMethod(mem)
+		method := a.memberMethod(mem, len(call.Arguments))
 		for _, arg := range call.Arguments {
 			a.analyzeExpression(arg)
 		}
@@ -2090,6 +2240,29 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 				a.analyzeExpression(call.Arguments[0])
 				call.ConvertTo = t.Name
 				return t
+			}
+		}
+
+		// RUNE("a"), BYTE("a"): the character itself, as a number -- what
+		// Go writes 'a'.
+		if sym == nil && len(call.Arguments) == 1 {
+			if lit, ok := call.Arguments[0].(*parser.StringLiteral); ok {
+				switch strings.ToUpper(ident.Value) {
+				case "RUNE":
+					a.analyzeExpression(lit)
+					if utf8.RuneCountInString(lit.Value) != 1 {
+						a.errorWithHint(call.Token.Line, "RUNE(%q) needs exactly one character",
+							"RUNE(\"a\") is the character a; for a whole string use []RUNE(text)", lit.Value)
+					}
+					return RuneType
+				case "BYTE":
+					a.analyzeExpression(lit)
+					if len(lit.Value) != 1 {
+						a.errorWithHint(call.Token.Line, "BYTE(%q) needs exactly one single-byte character",
+							"BYTE(\"a\") is the byte 97; for a whole string use []BYTE(text)", lit.Value)
+					}
+					return ByteType
+				}
 			}
 		}
 
@@ -2180,7 +2353,39 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 
 	// Check for Go builtin functions that need special handling
 	if ident, ok := call.Function.(*parser.Identifier); ok {
-		switch strings.ToUpper(ident.Value) {
+		upper := strings.ToUpper(ident.Value)
+		// Go's own built-ins, unless the program has something of the name.
+		if a.resolveName(ident.Value) == nil {
+			switch upper {
+			case "CLEAR":
+				// CLEAR(m) empties a map; CLEAR(xs) zeroes a list.
+				if len(call.Arguments) == 1 {
+					a.analyzeExpression(call.Arguments[0])
+					return VoidType
+				}
+			case "PRINTLN":
+				for _, arg := range call.Arguments {
+					a.analyzeExpression(arg)
+				}
+				return VoidType
+			case "COMPLEX":
+				if len(call.Arguments) == 2 {
+					re, im := a.analyzeExpression(call.Arguments[0]), a.analyzeExpression(call.Arguments[1])
+					if re.Kind == TypeSingle && im.Kind == TypeSingle {
+						return Complex64Type
+					}
+					return Complex128Type
+				}
+			case "REAL", "IMAG":
+				if len(call.Arguments) == 1 {
+					if a.analyzeExpression(call.Arguments[0]) == Complex64Type {
+						return SingleType
+					}
+					return DoubleType
+				}
+			}
+		}
+		switch upper {
 		case "APPEND":
 			// APPEND(slice, element...) returns the same slice type
 			if len(call.Arguments) >= 1 {
@@ -2320,6 +2525,10 @@ func (a *Analyzer) resolveFunctionCall(call *parser.CallExpression) *Symbol {
 			sym = a.builtinBySuffix(fn.Value)
 		}
 		if sym == nil {
+			if a.dotImport {
+				// It may come from the dot-imported package; Go will say.
+				return &Symbol{Name: fn.Value, Kind: SymFunction}
+			}
 			a.error(call.Token.Line, "undefined function: %s", fn.Value)
 			return nil
 		}
@@ -2328,7 +2537,7 @@ func (a *Analyzer) resolveFunctionCall(call *parser.CallExpression) *Symbol {
 		a.info.ExprTypes[fn] = sym.Type
 		return sym
 	case *parser.MemberExpression:
-		if method := a.memberMethod(fn); method != nil {
+		if method := a.memberMethod(fn, len(call.Arguments)); method != nil {
 			return method
 		}
 		// Package.Function call
@@ -2357,8 +2566,21 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 				a.error(expr.Token.Line, "map key type mismatch: expected %s, got %s",
 					leftType.KeyType.String(), indexType.String())
 			}
+		} else if leftType.Kind == TypeAny || leftType.Kind == TypeExternal || leftType.Kind == TypeJSON ||
+			(leftType.Kind == TypePointer && leftType.ElementType != nil && leftType.ElementType.Kind == TypeExternal) {
+			// A Go value we cannot see into may be a map keyed by anything
+			// (http.Header, url.Values): Go checks the key.
 		} else if !indexType.IsInteger() && indexType.Kind != TypeAny && indexType.Kind != TypeExternal {
 			a.error(expr.Token.Line, "array index must be integer")
+		}
+	}
+	if expr.Max != nil {
+		maxType := a.analyzeExpression(expr.Max)
+		if !maxType.IsInteger() && maxType.Kind != TypeAny && maxType.Kind != TypeExternal {
+			a.error(expr.Token.Line, "slice capacity limit must be integer")
+		}
+		if leftType.Kind == TypeString {
+			a.error(expr.Token.Line, "a STRING cannot be sliced with a capacity limit (s[lo:hi:max])")
 		}
 	}
 
@@ -2410,6 +2632,18 @@ func (a *Analyzer) analyzeIndexExpression(expr *parser.IndexExpression) *Type {
 }
 
 func (a *Analyzer) analyzeMemberExpression(expr *parser.MemberExpression) *Type {
+	// Account.Deposit: a method named through its type is a function that
+	// takes the receiver as its first argument.
+	if method := a.methodExpression(expr, -1); method != nil && method.Type != nil {
+		recv := a.types.Lookup(expr.Object.(*parser.Identifier).Value)
+		if expr.PtrRecv {
+			recv = NewPointerType(recv)
+		}
+		params := append([]*Type{recv}, method.Type.ParamTypes...)
+		t := NewFunctionType(params, method.Type.ReturnTypes)
+		t.Variadic = method.Type.Variadic
+		return t
+	}
 	objType := a.analyzeExpression(expr.Object)
 
 	// Check for package access
@@ -2442,6 +2676,14 @@ func (a *Analyzer) analyzeMemberExpression(expr *parser.MemberExpression) *Type 
 				expr.Member.Value = node.Name.Value
 			}
 			return method.Type
+		}
+		// An embedded type is reached by its own name: car.Engine.
+		if name := a.embeddedName(structType, expr.Member.Value); name != "" {
+			expr.Member.Value = name
+			if t := a.types.Lookup(name); t != nil {
+				return t
+			}
+			return AnyType
 		}
 		if !known || structType.Implements != "" {
 			return AnyType // may come from an embedded Go type

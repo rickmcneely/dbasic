@@ -1,7 +1,9 @@
-' Go conformance: map types, index expressions on maps, comma-ok, delete,
-' len, range over a map.
+' Go conformance: map types and literals, index expressions on maps,
+' comma-ok, delete, clear, len, range over a map.
 
 IMPORT "sort"
+
+TYPE Ages AS MAP OF STRING TO INTEGER      ' a map type with a name
 
 TYPE Key
     A AS INTEGER
@@ -62,6 +64,32 @@ SUB Main()
         counts[c] += 1
     NEXT
     PRINT "rune keys: "; counts[RUNE(108)]
+
+    ' --- map literals: the type, then key: value pairs
+    DIM stock AS MAP OF STRING TO INTEGER = MAP OF STRING TO INTEGER{"apples": 3, "pears": 5}
+    DIM limit AS INTEGER = 7
+    DIM word AS STRING = "plums"
+    DIM byName = MAP OF STRING TO INTEGER{
+        "one": 1,
+        word: limit,                   ' keys and values are expressions
+        "two": 1 + 1,
+    }
+    PRINT "map literal: "; Len(stock); " "; stock["pears"]; " "; Len(byName); " "; byName["plums"]; " "; byName["two"]
+    DIM points = MAP OF Key TO []STRING{Key{A: 1, B: "x"}: []STRING{"p", "q"}}
+    PRINT "struct keys, slice values: "; Len(points[Key{A: 1, B: "x"}])
+    DIM none2 = MAP OF INTEGER TO BOOLEAN{}
+    PRINT "empty literal: "; Len(none2); " "; none2 = NIL
+    DIM table = MAP OF STRING TO MAP OF STRING TO INTEGER{"x": MAP OF STRING TO INTEGER{"y": 3}}
+    PRINT "nested literal: "; table["x"]["y"]
+    DIM ages AS Ages = Ages{"ann": 30, "bob": 41}      ' a literal of a named map type
+    PRINT "named map type: "; Len(ages); " "; ages["bob"]
+
+    ' --- clear
+    CLEAR(stock)
+    PRINT "clear: "; Len(stock); " "; stock = NIL
+    DIM nums AS []INTEGER = []INTEGER{4, 5, 6}
+    CLEAR(nums)                        ' a list keeps its length; every element is zeroed
+    PRINT "clear on a list: "; Len(nums); " "; nums[1]
 
     ' a nil map reads as empty
     DIM none AS MAP OF STRING TO INTEGER = NIL

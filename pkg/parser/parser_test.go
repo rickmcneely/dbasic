@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zditech/dbasic/pkg/lexer"
@@ -905,6 +906,112 @@ func TestKeywordsWorkAsMemberNames(t *testing.T) {
 		p.ParseProgram()
 		if len(p.Errors()) > 0 {
 			t.Errorf("%s: %v", in, p.Errors())
+		}
+	}
+}
+
+// The newer Go-facing notation parses, and the forms it sits beside still
+// mean what they did.
+func TestGoNotationParses(t *testing.T) {
+	src := `IMPORT . "path"
+TYPE Float = DOUBLE
+TYPE Car
+    EMBED POINTER TO Engine
+END TYPE
+INTERFACE Number
+    ~INTEGER OR ~DOUBLE
+END INTERFACE
+FUNCTION (r AS Rows) Next() AS BOOLEAN
+    RETURN TRUE
+END FUNCTION
+SUB Main()
+    DIM a = [3]INTEGER{1, 2, 3}
+    DIM b = [...]STRING{"x"}
+    DIM c = [1, 2, 3]
+    DIM m = MAP OF STRING TO INTEGER{"a": 1,
+        "b": 2,
+    }
+    DIM p = Pair OF (STRING, INTEGER){Key: "k", Value: 1}
+    DIM q = url.Values{"q": xs}
+    DIM s = TYPE{X AS INTEGER}{1}
+    DIM t = xs[0:1:2]
+    DIM u = (POINTER TO INTEGER)(v)
+    DIM w = (pointer + 1) * 2
+    x MOD= 2
+    x <<= 1
+    x++
+    y = a--b
+    rows:
+    FOR i = 1 TO 2
+        IF i = 1 THEN CONTINUE rows
+        EXIT FOR rows
+    NEXT
+    SELECT CASE x
+        CASE 1
+            FALLTHROUGH
+        CASE 2
+    END SELECT
+    fallthrough = 5
+    continue = 6
+END SUB
+`
+	p := New(lexer.New(src))
+	program := p.ParseProgram()
+	if errs := p.Errors(); len(errs) > 0 {
+		t.Fatalf("parse errors:\n%s", strings.Join(errs, "\n"))
+	}
+	count := map[string]int{}
+	Inspect(program, func(n Node) bool {
+		switch v := n.(type) {
+		case *CompositeLiteral:
+			count["composite"]++
+		case *ArrayLiteral:
+			count["plain list"]++
+		case *ConvertExpression:
+			count["conversion"]++
+		case *FallthroughStatement:
+			count["fallthrough"]++
+		case *IndexExpression:
+			if v.Max != nil {
+				count["full slice"]++
+			}
+		case *ExitStatement:
+			if v.Label == "rows" {
+				count["labelled exit"]++
+			}
+		case *ContinueStatement:
+			if v.Label == "rows" {
+				count["labelled continue"]++
+			}
+		case *AssignmentStatement:
+			count["assign "+v.Operator]++
+		case *TypeStatement:
+			if v.Alias {
+				count["alias"]++
+			}
+			for _, e := range v.Embedded {
+				if e.Pointer {
+					count["embedded pointer"]++
+				}
+			}
+		case *InterfaceStatement:
+			count["type sets"] += len(v.TypeSets)
+		case *MethodStatement:
+			if v.Name.Value == "Next" {
+				count["method Next"]++
+			}
+		}
+		return true
+	})
+	want := map[string]int{
+		"composite": 6, "plain list": 1, "conversion": 1, "fallthrough": 1, "full slice": 1,
+		"labelled exit": 1, "labelled continue": 1, "assign %": 1, "assign <<": 1, "assign +": 1,
+		"assign ": 3, // y = a--b, fallthrough = 5, continue = 6
+		"alias":   1, "embedded pointer": 1, "type sets": 1, "method Next": 1,
+	}
+	for k, n := range want {
+		if count[k] != n {
+			t.Errorf("%s: found %d, want %d", k, count[k], n)
 		}
 	}
 }

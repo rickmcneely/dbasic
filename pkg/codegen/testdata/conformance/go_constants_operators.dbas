@@ -2,6 +2,8 @@
 ' ENUM in place of iota, named types, arithmetic / comparison / logical /
 ' shift operators, bit operations, assignment operators, precedence.
 
+IMPORT "time"
+
 CONST Limit = 10                       ' untyped: fits any numeric type
 CONST Ratio = Limit * 2.5
 CONST Greeting AS STRING = "hi"        ' typed
@@ -11,6 +13,8 @@ CONST Wide = 1 << 100                  ' wider than any machine integer
 
 TYPE Weekday AS INTEGER                ' type definition: a new type
 CONST Monday AS Weekday = 1
+CONST Top AS BYTE = 250                ' a sized type: the constant is a BYTE
+CONST Pause AS time.Duration = 1500 * time.Millisecond     ' a Go type
 
 FUNCTION (d AS Weekday) Tomorrow() AS Weekday
     RETURN d + 1
@@ -29,9 +33,13 @@ SUB Main()
     DIM f AS FLOAT32 = Limit
     PRINT "untyped constant adapts: "; d; " "; b; " "; f
     PRINT "constant expressions: "; Ratio; " "; Huge; " "; KB; " "; MB
-    DIM day AS Weekday = Monday            ' the constant itself is untyped in the Go
+    DIM day AS Weekday = Monday
     PRINT "arbitrary precision: "; Wide >> 98
     PRINT "typed: "; Greeting; " "; Monday; " "; day.Tomorrow()
+    PRINT "a typed constant has its type's methods: "; Monday.Tomorrow(); " "; Monday + 1; " "; Monday * 2.5
+    DIM topCopy = Top                      ' takes the constant's type: BYTE
+    topCopy += 10                          ' ... so this wraps round
+    PRINT "typed with a sized type and a Go type: "; Top + 5; " "; topCopy; " "; Pause.Seconds(); " "; Pause
     PRINT "enum: "; Low; " "; Medium; " "; High; " "; Extreme
     DIM lv AS Level = Medium
     PRINT "enum variable: "; lv = Medium; " "; lv + 1
@@ -41,10 +49,11 @@ SUB Main()
     PRINT "+ - *: "; x + y; " "; x - y; " "; x * y
     PRINT "integer / and remainder: "; x / y; " "; x MOD y; " "; -x / y; " "; -x MOD y
     PRINT "float /: "; 17.0 / 5
-    PRINT "unary minus: "; -x; " "; 0 - -x
+    PRINT "unary minus: "; -x; " "; 0 - -x; " "; -(-x); " "; - -x; " "; -(-(-x))
+    PRINT "unary plus: "; +x; " "; +(-x); " "; x - +y; " "; + +x; " "; -+x
     PRINT "shifts: "; 1 << 4; " "; 256 >> 2; " "; -16 >> 2
     PRINT "bit ops: and "; BitAnd(12, 10); " or "; BitOr(12, 10); " xor "; BitXor(12, 10); " not "; BitNot(12)
-    PRINT "and-not via BitAnd/BitNot: "; BitAnd(12, BitNot(4))
+    PRINT "and-not: "; BitAndNot(12, 4); " "; BitAnd(12, BitNot(4))
     PRINT "precedence: "; 1 + 2 * 3; " "; (1 + 2) * 3; " "; 2 + 8 >> 1; " "; 10 - 4 - 3
 
     PRINT "min / max (two numbers): "; Min(3, 9); " "; Max(2.5, 1.5)
@@ -64,6 +73,26 @@ SUB Main()
     DIM n AS INTEGER = 5
     n += 3 : n -= 1 : n *= 4 : n /= 2
     PRINT "op-assign: "; n
+    n = 29
+    n MOD= 8 : PRINT "remainder, shift left, shift right: "; n;
+    n <<= 4 : PRINT " "; n;
+    n >>= 2 : PRINT " "; n;
+    n %= 7                             ' the Go spelling, with a space before it
+    PRINT " "; n
+    n++
+    n++
+    n--
+    PRINT "increment / decrement: "; n
+    DIM steps AS []INTEGER = []INTEGER{0, 0}
+    steps[1]++ : steps[1]++ : steps[0]--
+    IF n > 0 THEN n++ ELSE n--
+    PRINT "on an element, and in a one-line IF: "; steps[0]; " "; steps[1]; " "; n; " but 5--3 is still "; 5--3
+    DIM flags AS INTEGER = 0b0110
+    flags = BitOr(flags, 0b1000)       ' flags |= 8
+    flags = BitAnd(flags, 0b1100)      ' flags &= 12
+    flags = BitXor(flags, 0b0001)      ' flags ^= 1
+    flags = BitAndNot(flags, 0b0100)   ' flags &^= 4
+    PRINT "bit op-assign, written out: "; flags
     DIM s AS STRING = "a"
     s += "b" : s &= "c"
     PRINT "string op-assign: "; s

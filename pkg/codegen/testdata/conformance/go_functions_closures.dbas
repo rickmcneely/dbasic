@@ -54,6 +54,10 @@ SUB (a AS POINTER TO Acc) Add(n AS INTEGER)
     a.total += n
 END SUB
 
+FUNCTION (a AS Acc) Describe() AS STRING
+    RETURN "acc " & a.total
+END FUNCTION
+
 SUB Trace(s AS STRING)
     PRINT "  deferred "; s
 END SUB
@@ -148,9 +152,22 @@ SUB Main()
 
     ' method value: bound to its receiver
     DIM acc AS Acc
-    DIM adder = acc.Add                    ' (type inferred: see CONFORMANCE.md)
+    DIM adder = acc.Add
     adder(5) : adder(6)
+    DIM named AS SUB(INTEGER) = acc.Add    ' the same, with its type written out
+    named(10)
     PRINT "method value: "; acc.total
+
+    ' method expression: the method as a function, receiver first
+    DIM addTo = Acc.Add                    ' Go's (*Acc).Add -- Add has a pointer receiver
+    addTo(@acc, 100)
+    DIM show AS FUNCTION(Acc) AS STRING = Acc.Describe
+    PRINT "method expression: "; acc.total; " "; show(acc); " "; Acc.Describe(Acc{total: 1})
+    Acc.Add(@acc, 1000)
+    PRINT "called in place: "; acc.total
+
+    ' Go's println writes to standard error, unformatted
+    Println("println:", 42, TRUE)
 
     PRINT "defer is last-in first-out:"
     DeferOrder()

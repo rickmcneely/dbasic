@@ -869,3 +869,136 @@ func TestAnalyzeNilProgramDoesNotPanic(t *testing.T) {
 		t.Error("expected an error for a nil program")
 	}
 }
+
+// analyzeFull parses and analyses a whole program the way the compiler
+// does, and returns the errors.
+func analyzeFull(t *testing.T, src string) []string {
+	t.Helper()
+	p := parser.New(lexer.New(src))
+	program := p.ParseProgram()
+	p.WrapTopLevel(program)
+	if errs := p.Errors(); len(errs) > 0 {
+		t.Fatalf("does not parse: %v", errs)
+	}
+	a := New()
+	_, errs := a.Analyze(program)
+	return errs
+}
+
+// Mistakes in the Go-facing notation are reported by DBasic, in its own
+// words, rather than left for the Go build to trip over.
+func TestAnalyzeGoNotationErrors(t *testing.T) {
+	cases := []struct{ name, src, want string }{
+		{"exit to a label no loop has",
+			"SUB Main()\nFOR i = 1 TO 3\nEXIT FOR outer\nNEXT\nEND SUB\n", "no loop around this statement is labelled outer"},
+		{"continue to a label that is not on a loop",
+			"SUB Main()\nouter:\nPRINT 1\nFOR i = 1 TO 3\nCONTINUE outer\nNEXT\nEND SUB\n", "no loop around this statement is labelled outer"},
+		{"a label does not reach into a lambda",
+			"SUB Main()\nouter:\nFOR i = 1 TO 3\nDIM f = SUB()\nFOR j = 1 TO 2\nEXIT FOR outer\nNEXT\nEND SUB\nNEXT\nEND SUB\n",
+			"no loop around this statement is labelled outer"},
+		{"fallthrough in the last case",
+			"SUB Main()\nDIM x AS INTEGER\nSELECT CASE x\nCASE 1\nFALLTHROUGH\nEND SELECT\nEND SUB\n", "FALLTHROUGH must be the last statement"},
+		{"fallthrough in the middle of a case",
+			"SUB Main()\nDIM x AS INTEGER\nSELECT CASE x\nCASE 1\nFALLTHROUGH\nPRINT 1\nCASE 2\nEND SELECT\nEND SUB\n", "FALLTHROUGH must be the last statement"},
+		{"fallthrough outside a select",
+			"SUB Main()\nFALLTHROUGH\nEND SUB\n", "FALLTHROUGH must be the last statement"},
+		{"a rune of two characters",
+			"SUB Main()\nDIM r AS RUNE = RUNE(\"ab\")\nEND SUB\n", "needs exactly one character"},
+		{"a byte that is not one byte",
+			"SUB Main()\nDIM b AS BYTE = BYTE(\"é\")\nEND SUB\n", "needs exactly one single-byte character"},
+		{"two variables over a one-value iterator",
+			"SUB Main()\nDIM seq AS SUB(FUNCTION(INTEGER) AS BOOLEAN)\nFOR EACH a, b IN seq\nNEXT\nEND SUB\n", "takes one variable, not two"},
+		{"MOD= on a fraction",
+			"SUB Main()\nDIM d AS DOUBLE\nd MOD= 2\nEND SUB\n", "MOD= works on whole numbers"},
+		{"an alias of itself",
+			"TYPE Circular = Circular\nSUB Main()\nEND SUB\n", "cannot be another name for itself"},
+		{"a map literal with the wrong kind of key",
+			"SUB Main()\nDIM m = MAP OF STRING TO INTEGER{1: 2}\nEND SUB\n", "map key type mismatch"},
+		{"a field the generic type does not have",
+			"TYPE Box(OF T)\nItem AS T\nEND TYPE\nSUB Main()\nDIM b = Box OF INTEGER{Wrong: 1}\nEND SUB\n", "has no field Wrong"},
+		{"a full slice of a string",
+			"SUB Main()\nDIM s AS STRING\nDIM t = s[0:1:2]\nEND SUB\n", "cannot be sliced with a capacity limit"},
+	}
+	for _, c := range cases {
+		errs := analyzeFull(t, c.src)
+		if !strings.Contains(strings.Join(errs, "\n"), c.want) {
+			t.Errorf("%s: want an error containing %q, got %v", c.name, c.want, errs)
+		}
+	}
+}
+
+// ...and the correct forms are accepted.
+func TestAnalyzeGoNotationAccepted(t *testing.T) {
+	src := `TYPE Meters = DOUBLE
+TYPE Inner
+    N AS INTEGER
+END TYPE
+TYPE Outer
+    EMBED POINTER TO Inner
+END TYPE
+TYPE MyErr
+    Code AS INTEGER
+END TYPE
+FUNCTION (e AS POINTER TO MyErr) Error() AS STRING
+    RETURN "bad"
+END FUNCTION
+FUNCTION (e AS POINTER TO MyErr) Next() AS BOOLEAN
+    RETURN FALSE
+END FUNCTION
+FUNCTION Fail() AS ERROR
+    RETURN @MyErr{Code: 1}
+END FUNCTION
+CONST Limit AS BYTE = 7
+SUB Main()
+    DIM o AS Outer = Outer{Inner: @Inner{N: 1}}
+    DIM m AS Meters = 2
+    DIM d AS DOUBLE = m / 2.0
+    DIM e AS ERROR = @MyErr{}
+    DIM f = MyErr.Next
+    DIM xs = [3]INTEGER{1, 2, 3}
+    DIM cut = xs[0:1:2]
+    DIM z AS COMPLEX128 = Complex(1, 2) * Complex(0, 1)
+    DIM n AS INTEGER = +5
+    n MOD= 3
+    n <<= 2
+    n++
+    outer:
+    FOR i = 1 TO 3
+        FOR j = 1 TO 3
+            SELECT CASE j
+                CASE 1
+                    FALLTHROUGH
+                CASE 2
+                    CONTINUE outer
+                CASE ELSE
+                    EXIT FOR outer
+            END SELECT
+        NEXT
+    NEXT
+    PRINT i; " "; o.N; d; Real(z); cut[0]; f(@MyErr{}); Limit; e = NIL
+END SUB
+`
+	if errs := analyzeFull(t, src); len(errs) > 0 {
+		t.Errorf("unexpected errors:\n%s", strings.Join(errs, "\n"))
+	}
+}
+
+// Analyzers are made on several goroutines at once -- by parallel tests and
+// by the language server -- so making one must not touch shared state
+// without a lock. Run with -race, this used to fail (and without it, to die
+// now and then with "concurrent map read and map write").
+func TestNewIsSafeToCallConcurrently(t *testing.T) {
+	done := make(chan int, 16)
+	for i := 0; i < 16; i++ {
+		go func() {
+			a := New()
+			_, errs := a.Analyze(parse("DIM x AS INTEGER\n"))
+			done <- len(errs) + len(BuiltinNames())*0
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		if n := <-done; n != 0 {
+			t.Errorf("unexpected errors from a concurrent analysis")
+		}
+	}
+}

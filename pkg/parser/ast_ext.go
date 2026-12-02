@@ -140,6 +140,10 @@ type InterfaceStatement struct {
 	Name     *Identifier
 	Embedded []string
 	Methods  []*InterfaceMethod
+	// TypeSets are the lines that list types instead of methods --
+	// `INTEGER OR ~DOUBLE` -- which make the interface a constraint for
+	// generic routines.
+	TypeSets []*TypeSpec
 }
 
 func (s *InterfaceStatement) statementNode()       {}
@@ -178,6 +182,7 @@ const (
 	EachMap     // map: one variable is the key
 	EachChannel // channel: values until it is closed
 	EachCount   // a whole number n: 0 .. n-1
+	EachSeq     // an iterator function giving one value per pass (iter.Seq)
 )
 
 // ForEachStatement is `FOR EACH v IN xs` or `FOR EACH k, v IN xs`.
@@ -284,3 +289,57 @@ func (e *ConvertExpression) TokenLiteral() string { return e.Token.Literal }
 func (e *ConvertExpression) String() string {
 	return e.Type.String() + "(" + e.Value.String() + ")"
 }
+
+// CompositeLiteral is a literal whose type takes more than a plain name to
+// write: a map (MAP OF STRING TO INTEGER{"a": 1}), a fixed-size array
+// ([3]INTEGER{1, 2, 3}), a generic type (Pair OF (STRING, INTEGER){...}), a
+// struct with no name, or a named map type written with keys that are not
+// plain names (template.FuncMap{"up": f}).
+//
+// Keys and Values run in step; Keys[i] is nil for an element written with
+// no key.
+type CompositeLiteral struct {
+	Token  lexer.Token
+	Type   *TypeSpec
+	Keys   []Expression
+	Values []Expression
+	// FieldKeys is set by the parser when a key that is a plain name is
+	// most likely a field name (the type is not written as a map or list).
+	FieldKeys bool
+	// KeyIsField is filled in by the analyzer: whether Keys[i] is the name
+	// of a struct field (and so not an expression to evaluate).
+	KeyIsField []bool
+}
+
+func (e *CompositeLiteral) expressionNode()      {}
+func (e *CompositeLiteral) TokenLiteral() string { return e.Token.Literal }
+func (e *CompositeLiteral) String() string {
+	var out strings.Builder
+	if e.Type != nil {
+		out.WriteString(e.Type.String())
+	}
+	out.WriteString("{")
+	for i, v := range e.Values {
+		if i > 0 {
+			out.WriteString(", ")
+		}
+		if i < len(e.Keys) && e.Keys[i] != nil {
+			out.WriteString(e.Keys[i].String() + ": ")
+		}
+		if v != nil {
+			out.WriteString(v.String())
+		}
+	}
+	out.WriteString("}")
+	return out.String()
+}
+
+// FallthroughStatement is FALLTHROUGH at the end of a CASE: carry on into
+// the next CASE's statements, as Go's fallthrough does.
+type FallthroughStatement struct {
+	Token lexer.Token
+}
+
+func (s *FallthroughStatement) statementNode()       {}
+func (s *FallthroughStatement) TokenLiteral() string { return s.Token.Literal }
+func (s *FallthroughStatement) String() string       { return "FALLTHROUGH" }

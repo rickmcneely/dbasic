@@ -153,12 +153,18 @@ func (p *Preprocessor) processFile(filename string, depth int) (string, error) {
 	// Regex to match INCLUDE "filename" (case insensitive)
 	includeRe := regexp.MustCompile(`(?i)^\s*INCLUDE\s+"([^"]+)"\s*(?:'.*)?$`)
 
+	// Whether the line being read begins inside a /* block comment */ that
+	// an earlier line opened. An INCLUDE there is commented out.
+	inBlockComment := false
+
 	for scanner.Scan() {
 		lineNum++
 		line := scanner.Text()
+		commentedOut := inBlockComment
+		inBlockComment = blockCommentStateAfter(line, inBlockComment)
 
 		// Check for INCLUDE directive
-		if matches := includeRe.FindStringSubmatch(line); matches != nil {
+		if matches := includeRe.FindStringSubmatch(line); matches != nil && !commentedOut {
 			includePath := matches[1]
 
 			// Resolve the include path relative to the current file
@@ -227,4 +233,35 @@ func (r *Result) GetOriginalLocation(line int) (string, int) {
 	}
 	mapping := r.LineMap[line-1]
 	return mapping.File, mapping.Line
+}
+
+// blockCommentStateAfter follows /* and */ across one line of source and
+// reports whether a block comment is still open at its end. Comment markers
+// inside a string, or after the apostrophe of a line comment, do not count.
+func blockCommentStateAfter(line string, inBlock bool) bool {
+	inString := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inBlock:
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+		case inString:
+			if c == '\\' {
+				i++ // an escaped character, whatever it is
+			} else if c == '"' {
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '\'':
+			return false // the rest of the line is a comment
+		case c == '/' && i+1 < len(line) && line[i+1] == '*':
+			inBlock = true
+			i++
+		}
+	}
+	return inBlock
 }

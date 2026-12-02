@@ -54,9 +54,11 @@ func (g *Generator) isConstExpr(e parser.Expression) bool {
 	case *parser.IntegerLiteral, *parser.FloatLiteral:
 		return true
 	case *parser.Identifier:
-		return g.constSymbol(n.Value) != nil
+		cs := g.constSymbol(n.Value)
+		// A CONST with a type of its own is a value of that type.
+		return cs != nil && !analyzer.ConstKeepsType(cs.Type)
 	case *parser.PrefixExpression:
-		return n.Operator == "-" && g.isConstExpr(n.Right)
+		return (n.Operator == "-" || n.Operator == "+") && g.isConstExpr(n.Right)
 	case *parser.InfixExpression:
 		switch n.Operator {
 		case "+", "-", "*", "/":
@@ -83,6 +85,45 @@ func (g *Generator) hasFraction(e parser.Expression) bool {
 		return g.hasFraction(n.Left) || g.hasFraction(n.Right)
 	}
 	return false
+}
+
+// isFloatConst reports whether a constant expression is written as a
+// fraction somewhere -- 2.0, 1e3, or a CONST defined that way -- whether or
+// not its value happens to be whole.
+func (g *Generator) isFloatConst(e parser.Expression) bool {
+	switch n := e.(type) {
+	case *parser.FloatLiteral:
+		return true
+	case *parser.Identifier:
+		if cs := g.constSymbol(n.Value); cs != nil && cs.Value != nil {
+			return g.isFloatConst(cs.Value)
+		}
+	case *parser.PrefixExpression:
+		return g.isFloatConst(n.Right)
+	case *parser.InfixExpression:
+		return g.isFloatConst(n.Left) || g.isFloatConst(n.Right)
+	}
+	return false
+}
+
+// fractionalDivision makes `n / 2.0` a division of fractions when n is a
+// whole-number variable. Go would quietly turn the 2.0 into the integer 2
+// and divide whole numbers; in DBasic a fraction on either side of `/` gives
+// a fraction. (`n / 2.5` is already handled by convertPair, which sees a
+// constant that cannot be a whole number.)
+func (g *Generator) fractionalDivision(expr *parser.InfixExpression, ls, rs string) (string, string) {
+	lt, rt := g.typeOf(expr.Left), g.typeOf(expr.Right)
+	if lt == nil || rt == nil || !lt.IsNumeric() || !rt.IsNumeric() {
+		return ls, rs
+	}
+	lc, rc := g.isConstExpr(expr.Left), g.isConstExpr(expr.Right)
+	switch {
+	case rc && !lc && lt.IsInteger() && g.isFloatConst(expr.Right) && !g.hasFraction(expr.Right):
+		ls = "float64(" + ls + ")"
+	case lc && !rc && rt.IsInteger() && g.isFloatConst(expr.Left) && !g.hasFraction(expr.Left):
+		rs = "float64(" + rs + ")"
+	}
+	return ls, rs
 }
 
 // roundTo renders the conversion of a fractional value to a whole-number
@@ -249,10 +290,15 @@ func (g *Generator) generateRoutineBody(body *parser.BlockStatement) {
 	defer func() {
 		g.usedLabels, g.labelSpelling, g.gosubTargets, g.varReads = savedUsed, savedSpelling, savedGosub, savedReads
 	}()
+	savedLoopLabel, savedLoopNames, savedContinued := g.loopUserLabel, g.loopLabelNames, g.continuedLabels
+	defer func() {
+		g.loopUserLabel, g.loopLabelNames, g.continuedLabels = savedLoopLabel, savedLoopNames, savedContinued
+	}()
 	g.usedLabels = map[string]bool{}
 	g.labelSpelling = map[string]string{}
 	g.gosubTargets = map[string]bool{}
 	g.varReads = countReads(body)
+	g.collectLoopLabels(body)
 
 	jumps := false
 	parser.Inspect(body, func(n parser.Node) bool {
@@ -538,6 +584,13 @@ func (g *Generator) makeArray(elemGo string, bounds []parser.Expression) string 
 func (g *Generator) indexToGo(container *analyzer.Type, index parser.Expression) string {
 	idx := g.exprToGo(index)
 	isMap := container != nil && (container.Kind == analyzer.TypeMap || container.Kind == analyzer.TypeJSON)
+	// A Go value indexed by something that is not a number is a map too
+	// (http.Header, url.Values).
+	if container == nil || container.Kind == analyzer.TypeAny || container.Kind == analyzer.TypeExternal {
+		if it := g.typeOf(index); it != nil && !it.IsNumeric() && it.Kind != analyzer.TypeAny && it.Kind != analyzer.TypeExternal {
+			isMap = true
+		}
+	}
 	if g.optionBase == 1 && !isMap {
 		idx = "(" + idx + " - 1)"
 	}
@@ -556,7 +609,7 @@ func (g *Generator) generateForEach(stmt *parser.ForEachStatement) {
 	collType := g.typeOf(stmt.Collection)
 	isString := collType != nil && collType.Kind == analyzer.TypeString
 
-	g.beginLoop(stmt.Body)
+	g.beginLoop(stmt, stmt.Body)
 	defer g.popLoop()
 
 	saved := g.currentScope
@@ -594,6 +647,16 @@ func (g *Generator) generateForEach(stmt *parser.ForEachStatement) {
 		if collType != nil {
 			define(stmt.Value, collType.ElementType)
 		}
+		uses = append(uses, val)
+	case parser.EachSeq:
+		// An iterator that gives one value per pass.
+		g.writeLine(fmt.Sprintf("for %s := range %s {", val, coll))
+		elem := analyzer.AnyType
+		if collType != nil && len(collType.ParamTypes) == 1 && collType.ParamTypes[0] != nil &&
+			len(collType.ParamTypes[0].ParamTypes) == 1 {
+			elem = collType.ParamTypes[0].ParamTypes[0]
+		}
+		define(stmt.Value, elem)
 		uses = append(uses, val)
 	case parser.EachCount:
 		g.writeLine(fmt.Sprintf("for %s := 0; %s < int(%s); %s++ {", val, val, coll, val))
@@ -1046,6 +1109,9 @@ func (g *Generator) generateInterface(stmt *parser.InterfaceStatement) {
 	for _, e := range stmt.Embedded {
 		g.writeLine(g.namedTypeToGo(e))
 	}
+	for _, set := range stmt.TypeSets {
+		g.writeLine(g.typeSpecToGo(set)) // int | ~float64
+	}
 	for _, m := range stmt.Methods {
 		sig := fmt.Sprintf("%s(%s)", g.toGoIdent(m.Name.Value), g.generateParams(m.Params))
 		if rets := g.generateReturnTypes(m.ReturnTypes); rets != "" {
@@ -1207,4 +1273,81 @@ func (g *Generator) indexCallToGo(call *parser.CallExpression) string {
 		}
 	}
 	return out
+}
+
+// --- loops with a name ----------------------------------------------------
+
+// collectLoopLabels finds the loops of a routine that the program names --
+// a label on the line before the loop, which some EXIT or CONTINUE inside
+// then refers to. Go attaches such a label to the loop statement itself, so
+// it is written out with the loop rather than where it stands.
+func (g *Generator) collectLoopLabels(body *parser.BlockStatement) {
+	g.loopUserLabel = map[parser.Statement]string{}
+	g.loopLabelNames = map[string]bool{}
+	g.continuedLabels = map[string]bool{}
+
+	referenced := map[string]bool{}
+	parser.Inspect(body, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.FunctionLiteral:
+			return false // its loops are its own
+		case *parser.ExitStatement:
+			if s.Label != "" {
+				referenced[strings.ToUpper(s.Label)] = true
+			}
+		case *parser.ContinueStatement:
+			if s.Label != "" {
+				referenced[strings.ToUpper(s.Label)] = true
+				g.continuedLabels[strings.ToUpper(s.Label)] = true
+			}
+		}
+		return true
+	})
+	if len(referenced) == 0 {
+		return
+	}
+	parser.Inspect(body, func(n parser.Node) bool {
+		if _, isLambda := n.(*parser.FunctionLiteral); isLambda {
+			return false
+		}
+		block, ok := n.(*parser.BlockStatement)
+		if !ok || block == nil {
+			return true
+		}
+		for i := 1; i < len(block.Statements); i++ {
+			label, isLabel := block.Statements[i-1].(*parser.LabelStatement)
+			if !isLabel || label == nil || !referenced[strings.ToUpper(label.Name)] {
+				continue
+			}
+			switch block.Statements[i].(type) {
+			case *parser.ForStatement, *parser.ForEachStatement, *parser.WhileStatement, *parser.DoLoopStatement:
+				g.loopUserLabel[block.Statements[i]] = label.Name
+				g.loopLabelNames[strings.ToUpper(label.Name)] = true
+			}
+		}
+		return true
+	})
+}
+
+// --- literals with a written-out type --------------------------------------
+
+// compositeLiteralToGo renders MAP OF K TO V{...}, [3]T{...}, a literal of
+// a generic type or of a struct with no name.
+func (g *Generator) compositeLiteralToGo(lit *parser.CompositeLiteral) string {
+	parts := make([]string, 0, len(lit.Values))
+	for i, v := range lit.Values {
+		value := g.exprToGo(v)
+		if i >= len(lit.Keys) || lit.Keys[i] == nil {
+			parts = append(parts, value)
+			continue
+		}
+		key := ""
+		if id, isName := lit.Keys[i].(*parser.Identifier); isName && i < len(lit.KeyIsField) && lit.KeyIsField[i] {
+			key = g.toGoIdent(id.Value) // a field name, not a variable
+		} else {
+			key = g.exprToGo(lit.Keys[i])
+		}
+		parts = append(parts, key+": "+value)
+	}
+	return g.typeSpecToGo(lit.Type) + "{" + strings.Join(parts, ", ") + "}"
 }

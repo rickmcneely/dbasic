@@ -8,8 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/zditech/dbasic/pkg/analyzer"
 )
 
 // conformanceGoVersion is the `go` line for the module a conformance
@@ -65,12 +63,6 @@ func TestConformance(t *testing.T) {
 	if err != nil || len(sources) == 0 {
 		t.Fatalf("no programs found in testdata/conformance (%v)", err)
 	}
-
-	// The first analyzer.New() fills a package-level table of built-in
-	// names without a lock. Make that first call here, before the parallel
-	// subtests each make their own, or `-run TestConformance` on its own
-	// dies with "concurrent map read and map write".
-	analyzer.New()
 
 	update := *updateOutputs
 	goMod := "module dbasic_program\n\ngo " + conformanceGoVersion() + "\n"

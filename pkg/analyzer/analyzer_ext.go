@@ -140,7 +140,9 @@ func typeToSpec(t *Type) *parser.TypeSpec {
 		TypeJSON, TypeBytes, TypeError:
 		return &parser.TypeSpec{Name: t.Name}
 	case TypeStruct, TypeExternal:
-		if t.Name == "" {
+		// A generic type's name alone is not a type (Stack is not, Stack OF
+		// INTEGER is), and a struct may have no name at all.
+		if t.Name == "" || t.Generic {
 			return nil
 		}
 		return &parser.TypeSpec{Name: t.Name}
@@ -165,6 +167,23 @@ func typeToSpec(t *Type) *parser.TypeSpec {
 	return nil
 }
 
+// ConstKeepsType reports whether `CONST name AS T = v` makes a Go constant
+// of type T. It does for a named type, a Go type and Go's sized number
+// types (BYTE, UINT16 ...). For BASIC's own words -- INTEGER, LONG, SINGLE,
+// DOUBLE, STRING, BOOLEAN -- the constant stays untyped, as `const x = v`
+// is in Go: its kind is the same, and it goes on mixing with every number
+// type the way a number written in place would.
+func ConstKeepsType(spec *parser.TypeSpec) bool {
+	if spec == nil || spec.IsPointer || spec.IsChannel || spec.IsMap || spec.IsArray || spec.IsFunc {
+		return false
+	}
+	switch strings.ToUpper(spec.Name) {
+	case "", "INT", "INT64", "FLOAT32", "FLOAT64":
+		return false
+	}
+	return !IsCoreTypeName(spec.Name)
+}
+
 // isConstExpr reports whether an expression is a constant in the Go sense:
 // number literals and CONSTs, and arithmetic on them. Go lets such a value
 // take on whatever number type it is used with.
@@ -174,9 +193,17 @@ func (a *Analyzer) isConstExpr(e parser.Expression) bool {
 		return true
 	case *parser.Identifier:
 		sym := a.resolveName(n.Value)
-		return sym != nil && sym.Kind == SymConstant
+		if sym == nil || sym.Kind != SymConstant {
+			return false
+		}
+		// A constant with a type of its own (CONST Monday AS Weekday) is a
+		// value of that type, not a number free to become any type.
+		if cs, ok := sym.Node.(*parser.ConstStatement); ok && ConstKeepsType(cs.Type) {
+			return false
+		}
+		return true
 	case *parser.PrefixExpression:
-		return n.Operator == "-" && a.isConstExpr(n.Right)
+		return (n.Operator == "-" || n.Operator == "+") && a.isConstExpr(n.Right)
 	case *parser.InfixExpression:
 		switch n.Operator {
 		case "+", "-", "*", "/":
@@ -212,23 +239,47 @@ func (a *Analyzer) constHasFraction(e parser.Expression) bool {
 // Celsius times 9 still a Celsius -- unless the constant has a fraction and
 // the value is a whole number, in which case both become DOUBLE. Two values
 // of different types meet at the greater of the two.
-func (a *Analyzer) arithmeticType(left, right parser.Expression, lt, rt *Type) *Type {
+//
+// Division is the one operator where a constant written as a fraction counts
+// even when its value is whole: `n / 2.0` is a division of fractions.
+func (a *Analyzer) arithmeticType(op string, left, right parser.Expression, lt, rt *Type) *Type {
 	lc, rc := a.isConstExpr(left), a.isConstExpr(right)
 	switch {
 	case lc && rc:
 		return PromoteNumeric(lt, rt)
 	case lc:
-		if a.constHasFraction(left) && rt.IsInteger() {
+		if (a.constHasFraction(left) || (op == "/" && a.constIsFloat(left))) && rt.IsInteger() {
 			return DoubleType
 		}
 		return rt
 	case rc:
-		if a.constHasFraction(right) && lt.IsInteger() {
+		if (a.constHasFraction(right) || (op == "/" && a.constIsFloat(right))) && lt.IsInteger() {
 			return DoubleType
 		}
 		return lt
 	}
 	return PromoteNumeric(lt, rt)
+}
+
+// constIsFloat reports whether a constant expression is written as a
+// fraction somewhere in it (2.0, 1e3, or a CONST defined that way), whether
+// or not the value happens to be whole.
+func (a *Analyzer) constIsFloat(e parser.Expression) bool {
+	switch n := e.(type) {
+	case *parser.FloatLiteral:
+		return true
+	case *parser.Identifier:
+		if sym := a.resolveName(n.Value); sym != nil && sym.Kind == SymConstant {
+			if cs, ok := sym.Node.(*parser.ConstStatement); ok && cs.Value != nil {
+				return a.constIsFloat(cs.Value)
+			}
+		}
+	case *parser.PrefixExpression:
+		return a.constIsFloat(n.Right)
+	case *parser.InfixExpression:
+		return a.constIsFloat(n.Left) || a.constIsFloat(n.Right)
+	}
+	return false
 }
 
 // isTruthy reports whether a type may stand as a condition: a boolean, or a
@@ -257,7 +308,7 @@ func (a *Analyzer) declareGlobalDims(body *parser.BlockStatement) {
 			saved := len(a.errors)
 			varType = a.analyzeExpression(ds.Value)
 			a.errors = a.errors[:saved]
-			spec := typeToSpec(varType)
+			spec := valueTypeSpec(ds.Value, varType)
 			if spec == nil {
 				// Cannot be named, so it cannot be declared program-wide;
 				// it stays an ordinary variable of Main.
@@ -363,6 +414,7 @@ func (a *Analyzer) methodSymbol(objType *Type, member string) *Symbol {
 	if objType.Kind == TypePointer && objType.ElementType != nil {
 		objType = objType.ElementType
 	}
+	objType = objType.root() // methods belong to the type an alias names
 	// A struct's methods, or the methods an INTERFACE declares. (A Go type
 	// has a dotted name, pkg.Type, and is never found here.)
 	if (objType.Kind != TypeStruct && objType.Kind != TypeExternal) || objType.Name == "" {
@@ -443,6 +495,21 @@ func (a *Analyzer) analyzeForEachStatement(stmt *parser.ForEachStatement) {
 		// A Go value we cannot see into: assume it is a list.
 		stmt.Kind = parser.EachSlice
 		keyType = AnyType
+	}
+	// An iterator -- a function that hands its values to a callback, Go's
+	// iter.Seq -- gives one value per pass, or two (iter.Seq2). Go has to be
+	// told which, by the number of loop variables.
+	switch arity, first, second := a.iteratorShape(stmt.Collection, collType); arity {
+	case 1:
+		stmt.Kind = parser.EachSeq
+		valType = first
+		if stmt.Key != nil {
+			a.errorWithHint(stmt.Token.Line, "this iterator gives one value at a time, so FOR EACH takes one variable, not two",
+				"write: FOR EACH "+stmt.Value.Value+" IN ...")
+		}
+	case 2:
+		stmt.Kind = parser.EachSlice
+		keyType, valType = first, second
 	}
 	if valType == nil {
 		valType = AnyType
@@ -598,7 +665,7 @@ func convertibleTypeName(name string) *Type {
 	if t == nil {
 		return nil
 	}
-	if t.IsNumeric() || t.Kind == TypeString || t.Kind == TypeBoolean || t.Kind == TypeBytes {
+	if t.IsNumeric() || t.Kind == TypeString || t.Kind == TypeBoolean || t.Kind == TypeBytes || t.IsComplex() {
 		return t
 	}
 	return nil
@@ -615,4 +682,256 @@ func indexableKind(t *Type) bool {
 		return true
 	}
 	return false
+}
+
+// valueTypeSpec is the type to write for `DIM x = value`. A literal that
+// spells out its own type gives exactly that; anything else goes by the
+// type the analyzer worked out (see typeToSpec).
+func valueTypeSpec(value parser.Expression, t *Type) *parser.TypeSpec {
+	if lit, ok := value.(*parser.CompositeLiteral); ok && lit.Type != nil {
+		if lit.Type.AutoLen {
+			return nil // [...]T{...}: only Go can count it
+		}
+		spec := *lit.Type
+		return &spec
+	}
+	return typeToSpec(t)
+}
+
+// analyzeCompositeLiteral checks a literal written with its full type, and
+// settles for each key whether it is a field name or a value.
+func (a *Analyzer) analyzeCompositeLiteral(lit *parser.CompositeLiteral) *Type {
+	t := a.resolveTypeSpec(lit.Type)
+	if t == nil {
+		t = AnyType
+	}
+	keyed := t
+	if keyed.AliasOf != nil {
+		keyed = keyed.root()
+	}
+	isStruct := keyed.Kind == TypeStruct
+	// In a map or a list a key is a value like any other (a variable, a
+	// constant); in a struct it is the name of a field.
+	keysAreValues := !isStruct && (!lit.FieldKeys || keyed.Kind == TypeMap || keyed.Kind == TypeSlice ||
+		keyed.Kind == TypeArray || keyed.Kind == TypeJSON)
+	lit.KeyIsField = make([]bool, len(lit.Keys))
+	for i, key := range lit.Keys {
+		if key != nil {
+			id, isName := key.(*parser.Identifier)
+			switch {
+			case isName && !keysAreValues:
+				lit.KeyIsField[i] = true
+				if isStruct {
+					field, known := a.findField(keyed, id.Value)
+					if field != nil {
+						id.Value = field.Name
+					} else if known && keyed.Implements == "" {
+						a.error(lit.Token.Line, "type %s has no field %s", keyed.String(), id.Value)
+					}
+				}
+			default:
+				kt := a.analyzeExpression(key)
+				if keyed.Kind == TypeMap && keyed.KeyType != nil && !keyed.KeyType.IsCompatibleWith(kt) {
+					a.error(lit.Token.Line, "map key type mismatch: expected %s, got %s", keyed.KeyType.String(), kt.String())
+				}
+			}
+		}
+		if i < len(lit.Values) {
+			a.analyzeExpression(lit.Values[i])
+		}
+	}
+	return t
+}
+
+// declareAliases gives each `TYPE A = B` the type it is another name for.
+// It runs after every other type is fully declared, and follows an alias of
+// an alias whichever order they were written in.
+func (a *Analyzer) declareAliases(program *parser.Program) {
+	pending := map[string]*parser.TypeStatement{}
+	var order []*parser.TypeStatement
+	for _, st := range program.Statements {
+		if ts, ok := st.(*parser.TypeStatement); ok && ts != nil && ts.Alias && ts.Name != nil {
+			pending[strings.ToUpper(ts.Name.Value)] = ts
+			order = append(order, ts)
+		}
+	}
+	var resolve func(ts *parser.TypeStatement, depth int)
+	resolve = func(ts *parser.TypeStatement, depth int) {
+		key := strings.ToUpper(ts.Name.Value)
+		if pending[key] == nil {
+			return
+		}
+		delete(pending, key)
+		if ts.Underlying == nil {
+			return
+		}
+		// An alias of another alias: that one first.
+		if other := pending[strings.ToUpper(ts.Underlying.Name)]; other != nil && depth < 32 {
+			resolve(other, depth+1)
+		}
+		under := a.resolveTypeSpec(ts.Underlying)
+		existing := a.types.Lookup(ts.Name.Value)
+		if existing == nil || under == nil || under == existing {
+			if under == existing {
+				a.error(ts.Token.Line, "TYPE %s = %s: a type cannot be another name for itself", ts.Name.Value, ts.Underlying.String())
+			}
+			return
+		}
+		alias := *under
+		alias.Name = ts.Name.Value
+		alias.AliasOf = under
+		*existing = alias
+	}
+	for _, ts := range order {
+		resolve(ts, 0)
+	}
+}
+
+// inLabelledLoop analyses a loop with its label, if the line before it was
+// one, on record for the EXITs and CONTINUEs inside.
+func (a *Analyzer) inLabelledLoop(loop func()) {
+	a.loopLabels = append(a.loopLabels, a.pendingLabel)
+	a.pendingLabel = ""
+	depth := len(a.loopLabels)
+	loop()
+	if len(a.loopLabels) >= depth {
+		a.loopLabels = a.loopLabels[:depth-1]
+	}
+}
+
+// checkLoopLabel makes sure the label of `EXIT FOR label` or `CONTINUE
+// label` names a loop the statement is inside, and returns it as declared.
+func (a *Analyzer) checkLoopLabel(line int, verb, label string) string {
+	for i := len(a.loopLabels) - 1; i >= 0; i-- {
+		if a.loopLabels[i] != "" && strings.EqualFold(a.loopLabels[i], label) {
+			return a.loopLabels[i]
+		}
+	}
+	a.errorWithHint(line, "%s %s: no loop around this statement is labelled %s",
+		"put the label on the line just before the loop:  "+label+":", verb, label, label)
+	return label
+}
+
+// methodExpression recognises Type.Method -- a method named through its
+// type instead of through a value -- and marks the expression as one. It
+// returns the method's symbol, or nil when mem is anything else. nargs is
+// the number of arguments the expression is being called with, or -1 when
+// it is not being called.
+//
+// Names are not case-sensitive, so with a type Acc and a variable acc,
+// `Acc.Add` could be either. A call settles it by its arguments: the method
+// called through a value takes its own parameters, through the type one
+// more (the receiver). Where that does not decide -- the expression is not
+// called, or the method takes any number of arguments -- it is the type
+// only if it is written exactly as the type is and not as the variable is.
+func (a *Analyzer) methodExpression(mem *parser.MemberExpression, nargs int) *Symbol {
+	id, ok := mem.Object.(*parser.Identifier)
+	if !ok || mem.Member == nil || a.symbols.GetImport(id.Value) != nil {
+		return nil
+	}
+	t := a.types.Lookup(id.Value)
+	if t == nil || t.root().Name == "" {
+		return nil
+	}
+	sym := a.symbols.GlobalScope.ResolveLocal(t.root().Name + "." + mem.Member.Value)
+	if sym == nil || sym.Type == nil {
+		return nil
+	}
+	if v := a.resolveName(id.Value); v != nil {
+		own := len(sym.Type.ParamTypes)
+		switch {
+		case nargs == own+1 && !sym.Type.Variadic:
+			// receiver first: through the type
+		case nargs == own && !sym.Type.Variadic:
+			return nil // through the variable
+		case v.Name == id.Value || t.Name != id.Value:
+			return nil
+		}
+	}
+	mem.MethodExpr = true
+	id.Value = t.Name
+	if node, isMethod := sym.Node.(*parser.MethodStatement); isMethod && node.Name != nil {
+		mem.Member.Value = node.Name.Value
+		mem.PtrRecv = node.ReceiverType != nil && node.ReceiverType.IsPointer
+	} else if i := strings.LastIndex(sym.Name, "."); i >= 0 {
+		mem.Member.Value = sym.Name[i+1:]
+	}
+	return sym
+}
+
+// seqFunctions are the standard library's functions that return a one-value
+// iterator (iter.Seq), by import path. FOR EACH cannot see the type of what
+// a Go function returns, and Go needs to know how many variables to bind.
+var seqFunctions = map[string]map[string]bool{
+	"slices":  {"Values": true, "Chunk": true},
+	"maps":    {"Keys": true, "Values": true},
+	"strings": {"Lines": true, "SplitSeq": true, "SplitAfterSeq": true, "FieldsSeq": true, "FieldsFuncSeq": true},
+	"bytes":   {"Lines": true, "SplitSeq": true, "SplitAfterSeq": true, "FieldsSeq": true, "FieldsFuncSeq": true},
+}
+
+// iteratorShape reports whether a FOR EACH collection is an iterator
+// function, and if so how many values it yields per pass (1 or 2) and their
+// types. arity is 0 for anything else, or when it cannot be told.
+func (a *Analyzer) iteratorShape(coll parser.Expression, t *Type) (arity int, first, second *Type) {
+	first, second = AnyType, AnyType
+	if t == nil {
+		return 0, first, second
+	}
+	switch t.Kind {
+	case TypeSub, TypeFunction:
+		// FUNCTION(yield AS FUNCTION(T) AS BOOLEAN): an iterator written
+		// out as a function type.
+		if len(t.ParamTypes) != 1 || t.ParamTypes[0] == nil || len(t.ReturnTypes) != 0 {
+			return 0, first, second
+		}
+		yield := t.ParamTypes[0]
+		if yield.Kind != TypeFunction || len(yield.ReturnTypes) != 1 || yield.ReturnTypes[0].Kind != TypeBoolean {
+			return 0, first, second
+		}
+		switch len(yield.ParamTypes) {
+		case 1:
+			return 1, yield.ParamTypes[0], second
+		case 2:
+			return 2, yield.ParamTypes[0], yield.ParamTypes[1]
+		}
+		return 0, first, second
+	case TypeExternal:
+		if t.PackagePath == "iter" {
+			switch {
+			case strings.HasSuffix(t.Name, ".Seq"):
+				return 1, first, second
+			case strings.HasSuffix(t.Name, ".Seq2"):
+				return 2, first, second
+			}
+		}
+	}
+	// slices.Values(xs), maps.Keys(m) ... called in place.
+	if call, ok := coll.(*parser.CallExpression); ok {
+		if mem, ok := call.Function.(*parser.MemberExpression); ok && mem.Member != nil {
+			if pkg, ok := mem.Object.(*parser.Identifier); ok && a.isPackageName(pkg.Value) {
+				if imp := a.symbols.GetImport(pkg.Value); imp != nil && seqFunctions[imp.Path][mem.Member.Value] {
+					return 1, first, second
+				}
+			}
+		}
+	}
+	return 0, first, second
+}
+
+// embeddedName returns the field name an embedded type goes by in a struct
+// -- the type's own name, without its package -- if the struct embeds a
+// type called name, and "" otherwise.
+func (a *Analyzer) embeddedName(structType *Type, name string) string {
+	for _, emb := range structType.Embedded {
+		base := emb
+		if i := strings.LastIndex(base, "."); i >= 0 {
+			base = base[i+1:]
+		} else if t := a.types.Lookup(emb); t != nil && t.Name != "" {
+			base = t.Name
+		}
+		if strings.EqualFold(base, name) {
+			return base
+		}
+	}
+	return ""
 }
