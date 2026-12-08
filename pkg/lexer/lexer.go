@@ -20,6 +20,11 @@ type Lexer struct {
 	// upper-cased with the &), so that `count&=5` and `Fact&(n)` are read
 	// as that name and not as a string join. See readTypeSuffix.
 	longNames map[string]bool
+
+	// noCgoEnd is set once a search for the END CGO line has run to the end
+	// of the input without finding one. No later search can find one
+	// either, so a file of lone CGO lines is not searched again for each.
+	noCgoEnd bool
 }
 
 // longRoutine finds a FUNCTION or SUB whose name ends in the LONG suffix.
@@ -52,6 +57,50 @@ func (l *Lexer) GetSourceLine(lineNum int) string {
 		return ""
 	}
 	return l.lines[lineNum-1]
+}
+
+// maxExcerpt is the longest source line an error message shows whole.
+const maxExcerpt = 240
+
+// Excerpt returns the part of a source line that an error message shows
+// under the error, and the column of the error within it. A line of
+// ordinary length is shown as it is. Of a very long one only the stretch
+// around the column is: a file can have thousands of errors on one line,
+// and showing the whole line for each made megabytes of messages out of
+// kilobytes of source.
+func Excerpt(line string, column int) (string, int) {
+	if len(line) <= maxExcerpt {
+		return line, column
+	}
+	start := 0
+	if column > maxExcerpt/2 {
+		start = column - maxExcerpt/2
+	}
+	if start > len(line)-maxExcerpt {
+		start = len(line) - maxExcerpt
+	}
+	end := start + maxExcerpt
+	if end > len(line) {
+		end = len(line)
+	}
+	// Do not cut a character in two.
+	for start > 0 && start < len(line) && line[start]&0xC0 == 0x80 {
+		start++
+	}
+	for end < len(line) && line[end]&0xC0 == 0x80 {
+		end--
+	}
+	text := line[start:end]
+	if end < len(line) {
+		text += "..."
+	}
+	if start > 0 {
+		text = "..." + text
+		if column > 0 {
+			column = column - start + 3
+		}
+	}
+	return text, column
 }
 
 // GetSource returns the full source code
@@ -303,7 +352,13 @@ func (l *Lexer) NextToken() Token {
 				tok.Column = startCol
 				return tok
 			}
+			identStart := l.position
 			tok.Literal = l.readIdentifier()
+			if text, ok := l.readCgoBlock(identStart, tok.Literal); ok {
+				tok.Type, tok.Literal = TOKEN_CGO_BLOCK, text
+				tok.Line, tok.Column = startLine, startCol
+				return tok
+			}
 			tok.Literal += l.readTypeSuffix(tok.Literal)
 			// REM acts as a comment-to-end-of-line: when an identifier
 			// "REM" is followed by whitespace or end-of-line, swallow the
@@ -818,4 +873,66 @@ func (l *Lexer) Tokenize() []Token {
 		}
 	}
 	return tokens
+}
+
+// readCgoBlock recognises the block that holds C source for cgo:
+//
+//	CGO
+//	#include <math.h>
+//	static int twice(int n) { return 2 * n; }
+//	END CGO
+//
+// What stands between the two lines is C, not BASIC: an apostrophe there is
+// a character constant, not a comment. So it is taken whole, as written,
+// and handed on as one token. CGO is not a reserved word: the block is
+// recognised only when the word stands alone on its line and a line reading
+// END CGO follows somewhere below. The identifier has just been read; start
+// is where it began. On success the lexer is left at the end of the END CGO
+// line.
+func (l *Lexer) readCgoBlock(start int, word string) (string, bool) {
+	if l.noCgoEnd || !strings.EqualFold(word, "CGO") {
+		return "", false
+	}
+	blank := func(s string) bool { return strings.Trim(s, " \t\r") == "" }
+	lineStart := strings.LastIndexByte(l.input[:start], '\n') + 1
+	if !blank(l.input[lineStart:start]) {
+		return "", false
+	}
+	rest := l.input[l.position:]
+	nl := strings.IndexByte(rest, '\n')
+	if nl < 0 || !blank(rest[:nl]) {
+		return "", false
+	}
+	body := rest[nl+1:]
+	var text []string
+	consumed := nl + 1
+	for {
+		end := strings.IndexByte(body, '\n')
+		line := body
+		if end >= 0 {
+			line = body[:end]
+		}
+		if strings.EqualFold(strings.Join(strings.Fields(line), " "), "END CGO") {
+			consumed += len(line)
+			break
+		}
+		if end < 0 {
+			l.noCgoEnd = true
+			return "", false // no END CGO: the word is an ordinary name
+		}
+		text = append(text, strings.TrimRight(line, "\r"))
+		consumed += end + 1
+		body = body[end+1:]
+	}
+	// Move to the end of the END CGO line, keeping count of the lines.
+	stop := l.position + consumed
+	l.line += strings.Count(l.input[l.position:stop], "\n")
+	l.column = stop - strings.LastIndexByte(l.input[:stop], '\n')
+	l.position, l.readPosition = stop, stop+1
+	if stop >= len(l.input) {
+		l.ch = 0
+	} else {
+		l.ch = l.input[stop]
+	}
+	return strings.Join(text, "\n"), true
 }

@@ -85,3 +85,14 @@ func (s *FieldStatement) String() string {
 	}
 	return "FIELD #" + s.File.String() + ", " + strings.Join(parts, ", ")
 }
+
+// CgoStatement is a `CGO ... END CGO` block: C source for cgo, which the
+// generated Go carries as the comment above `import "C"`.
+type CgoStatement struct {
+	Token lexer.Token
+	Text  string
+}
+
+func (s *CgoStatement) statementNode()       {}
+func (s *CgoStatement) TokenLiteral() string { return "CGO" }
+func (s *CgoStatement) String() string       { return "CGO\n" + s.Text + "\nEND CGO" }

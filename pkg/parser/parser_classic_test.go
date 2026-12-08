@@ -161,16 +161,40 @@ END FUNCTION
 // What is not supported says so, and says what to use.
 func TestClassicRefusalsExplainThemselves(t *testing.T) {
 	for src, want := range map[string]string{
-		"ON TIMER(1) GOSUB Tick\nTick:\nRETURN\n": "event trapping",
-		"TIMER ON\n":                  "event trapping",
-		"RUN\n":                       "RUN with no program name",
-		"FOR i = 1 TO 2\nNEXT i, j\n": "NEXT names more loops than are open",
-		"DIM s AS STRING * \n":        "length of the string",
-		"DEF FNa (x)\n  FNa = x\n":    "END DEF",
+		"ON PEN GOSUB Tick\nTick:\nRETURN\n":    "event trapping",
+		"ON COM(1) GOSUB Tick\nTick:\nRETURN\n": "event trapping",
+		"ON TIMER GOSUB Tick\nTick:\nRETURN\n":  "expected (",
+		"RUN\n":                                 "RUN with no program name",
+		"FOR i = 1 TO 2\nNEXT i, j\n":           "NEXT names more loops than are open",
+		"DIM s AS STRING * \n":                  "length of the string",
+		"DEF FNa (x)\n  FNa = x\n":              "END DEF",
 	} {
 		_, errs := parseClassic(t, src)
 		if !strings.Contains(strings.Join(errs, "\n"), want) {
 			t.Errorf("%q: errors do not mention %q:\n%s", src, want, strings.Join(errs, "\n"))
 		}
+	}
+}
+
+// Event traps: the clock and the keyboard.
+func TestEventTrapsParse(t *testing.T) {
+	prog, errs := parseClassic(t, "ON TIMER(2) GOSUB Tick\nON KEY(11) GOSUB Up\nTIMER ON : TIMER STOP : TIMER OFF\n"+
+		"KEY(11) ON\nKEY(n + 1) STOP\nKEY(1) OFF\nKEY OFF\nkey(3) = 4\ntimer = 5\nTick:\nUp:\nRETURN\n")
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors:\n%s", strings.Join(errs, "\n"))
+	}
+	var got []string
+	Inspect(prog, func(n Node) bool {
+		switch s := n.(type) {
+		case *OnGotoStatement:
+			got = append(got, s.String())
+		case *EventSwitchStatement:
+			got = append(got, s.String())
+		}
+		return true
+	})
+	want := "ON TIMER(2) GOSUB Tick|ON KEY(11) GOSUB Up|TIMER ON|TIMER STOP|TIMER OFF|KEY(11) ON|KEY((n + 1)) STOP|KEY(1) OFF"
+	if strings.Join(got, "|") != want {
+		t.Errorf("got  %s\nwant %s", strings.Join(got, "|"), want)
 	}
 }

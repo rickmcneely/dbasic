@@ -170,6 +170,8 @@ func Inspect(node Node, fn func(Node) bool) {
 		expr(n.Expression)
 	case *OnGotoStatement:
 		expr(n.Selector)
+	case *EventSwitchStatement:
+		expr(n.Key)
 	case *DataStatement:
 		exprs(n.Values)
 	case *ReadStatement:

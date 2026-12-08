@@ -1,0 +1,94 @@
+' Classic BASIC conformance: event trapping.
+'
+'   ON TIMER(n) GOSUB label   TIMER ON / OFF / STOP
+'   ON KEY(n) GOSUB label     KEY(n) ON / OFF / STOP
+'
+' The program looks for events between its statements, as QuickBASIC did,
+' and the subroutine runs there, in the middle of whatever was going on.
+' Nothing here prints from inside a handler, and every answer is a fact that
+' holds however the clock falls, so the output is the same on every run.
+
+DIM ticks AS INTEGER, seen AS INTEGER, laps AS LONG, t0 AS DOUBLE
+DIM f1 AS INTEGER, k$, typed$
+
+' ---- the clock ------------------------------------------------------------
+' (QuickBASIC took whole seconds; a fraction is allowed here.)
+ON TIMER(0.05) GOSUB Tick
+
+' Nothing happens until TIMER ON.
+t0 = TIMER
+DO : LOOP UNTIL TIMER - t0 > 0.2
+PRINT "before TIMER ON, ticks: "; ticks
+
+TIMER ON
+DO
+    laps = laps + 1         ' the handler runs between these statements
+LOOP UNTIL ticks >= 3
+PRINT "TIMER ON: three ticks arrived while a loop was running: "; ticks >= 3
+PRINT "the loop was not held up: "; laps > 3
+
+' TIMER STOP holds events back: the clock runs on, the subroutine does not.
+TIMER STOP
+seen = ticks
+t0 = TIMER
+DO : LOOP UNTIL TIMER - t0 > 0.2
+PRINT "TIMER STOP: ticks while stopped: "; ticks - seen
+' ...and the one held back is delivered as soon as trapping is on again.
+TIMER ON
+PRINT "TIMER ON again: the tick held back arrived at once: "; ticks > seen
+
+' TIMER OFF forgets it altogether.
+TIMER OFF
+seen = ticks
+t0 = TIMER
+DO : LOOP UNTIL TIMER - t0 > 0.2
+TIMER ON
+TIMER OFF
+PRINT "TIMER OFF: ticks afterwards: "; ticks - seen
+
+' A SUB is watched as well: the handler runs in the middle of it.
+TIMER ON
+Busy
+TIMER OFF
+
+' SLEEP ends early when an event arrives.
+ON TIMER(0.05) GOSUB Tick
+t0 = TIMER
+TIMER ON
+SLEEP 5
+TIMER OFF
+PRINT "SLEEP 5 was cut short by the timer: "; TIMER - t0 < 4
+
+' ---- the keyboard ---------------------------------------------------------
+' F1 is trapped; the other keys go to INKEY$ as usual, and so do F2 and the
+' up arrow, which have a subroutine but were never switched on.
+ON KEY(1) GOSUB PressedF1
+ON KEY(2) GOSUB PressedF1
+ON KEY(11) GOSUB PressedF1
+KEY(1) ON
+DO
+    k$ = INKEY$
+    IF LEN(k$) = 1 THEN typed$ = typed$ + k$
+    IF LEN(k$) = 2 THEN typed$ = typed$ + "<" + STR$(ASC(RIGHT$(k$, 1))) + ">"
+LOOP UNTIL k$ = "q"
+PRINT "F1 was trapped: "; f1 = 1; "; INKEY$ saw: "; typed$
+KEY(1) OFF
+END
+
+Tick:
+    ticks = ticks + 1
+    RETURN
+
+PressedF1:
+    f1 = f1 + 1
+    RETURN
+
+SUB Busy
+    DIM n AS LONG, before AS INTEGER
+    SHARED ticks
+    before = ticks
+    DO
+        n = n + 1
+    LOOP UNTIL ticks > before
+    PRINT "inside a SUB a tick arrived too: "; ticks > before
+END SUB

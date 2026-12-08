@@ -877,6 +877,28 @@ END SUB
 
 ---
 
+### Embedding Files and Calling C
+
+```basic
+IMPORT "embed"
+EMBEDDED banner$ FROM "banner.txt"                 ' a STRING, filled in at build time
+EMBEDDED logo AS BYTES FROM "img/logo.png"
+EMBEDDED site AS embed.FS FROM "static", "tmpl/*.html"
+
+CGO
+#include <math.h>
+static int twice(int n) { return 2 * n; }
+END CGO
+IMPORT "C"
+
+SUB Main()
+    PRINT banner$; INTEGER(C.twice(21))
+END SUB
+```
+
+`EMBEDDED` paths are relative to the program and stay inside its directory.
+A `CGO` block needs a C compiler to build and cannot be cross-compiled.
+
 ## Built-in Functions
 
 The runtime library provides these built-in functions:
@@ -1117,8 +1139,22 @@ Also there: `SUB name` with no brackets, `SUB name STATIC`, `DEF FN … END
 DEF`, `NEXT j, i`, `MID$(s$, i, n) = t$`, `LSET`, `RSET`, `MKI$`/`CVI` and
 family, `WRITE`, `LPRINT` (to standard error), `POS(0)`, `CSRLIN`, `WIDTH`,
 `VIEW PRINT`, `INPUT$(n)`, `SLEEP`, `SHELL "command"`, `ENVIRON`, `COMMAND$`,
-`CHAIN`, and `'$INCLUDE: 'file'`. Not there, by design: undeclared
-variables, `INKEY$`, graphics and sound, bitwise `AND`/`OR`, event trapping,
+`CHAIN`, and `'$INCLUDE: 'file'`.
+
+**Keys and events.** `k$ = INKEY$` gives the key pressed, or `""`; an arrow
+or function key is `CHR$(0)` and its scan code (`CHR$(0) + "H"` is up).
+`ON TIMER(n) GOSUB label` with `TIMER ON` / `OFF` / `STOP` runs a subroutine
+every n seconds; `ON KEY(n) GOSUB label` with `KEY(n) ON` / `OFF` / `STOP`
+runs one for a key (1–10 are F1–F10, 11–14 the arrows up, left, right,
+down). Events are looked for between statements.
+
+**Undeclared variables.** A program that begins `OPTION IMPLICIT` need not
+declare its variables: a new name is a STRING, INTEGER, LONG, SINGLE or
+DOUBLE by its suffix (`$ % & ! #`), else by `DEFINT` and its relatives, else
+a DOUBLE; an array used without `DIM` runs from 0 to 10. Without the option
+an undeclared name is an error.
+
+Not there, by design: graphics and sound, bitwise `AND`/`OR`,
 `PEEK`/`POKE`. See "Coming from Classic BASIC" in
 [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md) and the measured table in
 [CONFORMANCE.md](CONFORMANCE.md).

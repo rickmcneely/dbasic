@@ -14,6 +14,11 @@ import (
 
 // Generator generates Go code from a DBasic AST
 type Generator struct {
+	// events is set for a program that traps events (ON TIMER, ON KEY).
+	events bool
+	// embeds are the file patterns of the EMBEDDED declarations.
+	embeds []string
+
 	program      *parser.Program
 	symbols      *analyzer.SymbolTable
 	types        *analyzer.TypeRegistry
@@ -174,6 +179,20 @@ func (g *Generator) Generate() string {
 		}
 	}
 
+	// A program that traps events looks for them between its statements.
+	parser.Inspect(g.program, func(n parser.Node) bool {
+		switch s := n.(type) {
+		case *parser.OnGotoStatement:
+			g.events = g.events || s.Event != ""
+		case *parser.EventSwitchStatement:
+			g.events = true
+		}
+		return !g.events
+	})
+	if g.events {
+		g.useRuntime("dbEvents")
+	}
+
 	// Apply OPTION pragmas (OPTION BASE 0|1, etc.) before any other pass.
 	for _, st := range g.program.Statements {
 		if op, ok := st.(*parser.OptionStatement); ok && op.Kind == "BASE" {
@@ -264,6 +283,7 @@ func (g *Generator) Generate() string {
 		g.writeLine("")
 		g.writeLine("func main() {")
 		g.indent++
+		g.output.WriteString(mainStartMark)
 		g.writeLine("Main()")
 		g.indent--
 		g.writeLine("}")
@@ -283,6 +303,14 @@ func (g *Generator) Generate() string {
 		mark += "; dbPrintRow++"
 	}
 	body = strings.ReplaceAll(body, fastPrintMark, mark)
+
+	// A program that reads single keys leaves the terminal as it found it,
+	// whether Main returns or panics (see runtime_keys.go).
+	atStart := ""
+	if g.runtimeFuncs["InKey"] {
+		atStart = "\tdbKeyStart()\n\tdefer dbKeyRestore()\n"
+	}
+	body = strings.ReplaceAll(body, mainStartMark, atStart)
 
 	// Now the header, with everything the body turned out to need.
 	g.output = strings.Builder{}
@@ -1323,6 +1351,12 @@ func (g *Generator) generateRuntimeFunctions() {
 	sort.Strings(names)
 	for _, funcName := range names {
 		if def, ok := runtimeFuncDefs[funcName]; ok {
+			if g.runtimeFuncs["InKey"] {
+				def = keyboardPatches(funcName, def)
+			}
+			if g.runtimeFuncs["dbEvents"] {
+				def = eventPatches(funcName, def)
+			}
 			g.writeLine("")
 			// Write each line of the function definition
 			for _, line := range strings.Split(def, "\n") {
@@ -1336,6 +1370,7 @@ func (g *Generator) generateRuntimeFunctions() {
 
 func (g *Generator) generateImports() {
 	if len(g.imports) == 0 && len(g.autoImports) == 0 {
+		g.generateCgoImport()
 		return
 	}
 
@@ -1383,6 +1418,20 @@ func (g *Generator) generateImports() {
 		}
 		return sorted[a] < sorted[b]
 	})
+
+	// cgo: the C of the program's CGO blocks goes, as a comment, directly
+	// above an import "C" of its own.
+	if g.generateCgoImport() {
+		kept := sorted[:0]
+		for _, line := range sorted {
+			if line != `"C"` {
+				kept = append(kept, line)
+			}
+		}
+		if sorted = kept; len(sorted) == 0 {
+			return
+		}
+	}
 
 	g.writeLine("import (")
 	g.indent++
@@ -1484,6 +1533,11 @@ func (g *Generator) generateGlobalVariables() {
 	for _, stmt := range g.program.Statements {
 		switch s := stmt.(type) {
 		case *parser.DimStatement:
+			if len(s.Embed) > 0 {
+				closeBlock()
+				g.generateEmbedded(s)
+				continue
+			}
 			open()
 			g.generateDimStatement(s)
 		case *parser.ConstStatement:
@@ -1801,6 +1855,9 @@ func (g *Generator) generateBlockStatement(block *parser.BlockStatement) {
 	for _, stmt := range block.Statements {
 		g.generateStatement(stmt)
 	}
+	if g.events && len(block.Statements) == 0 {
+		g.writeLine(eventCheck) // an empty loop still looks for events
+	}
 }
 
 // stmtLine returns the source line number associated with a statement,
@@ -1814,6 +1871,9 @@ func stmtLine(stmt parser.Statement) int {
 
 func (g *Generator) generateStatement(stmt parser.Statement) {
 	g.emitLineDirective(stmtLine(stmt))
+	if g.events && eventCheckBefore(stmt) {
+		g.writeLine(eventCheck)
+	}
 	if g.trap != nil && g.generateTrapped(stmt) {
 		return
 	}
@@ -1879,6 +1939,8 @@ func (g *Generator) generateStatementBody(stmt parser.Statement) {
 		g.generateTypeSwitch(s)
 	case *parser.GosubStatement:
 		g.generateGosub(s)
+	case *parser.EventSwitchStatement:
+		g.generateEventSwitch(s)
 	case *parser.OnGotoStatement:
 		g.generateOnGoto(s)
 	case *parser.ReadStatement:

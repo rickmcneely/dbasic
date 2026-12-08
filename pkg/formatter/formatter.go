@@ -76,6 +76,22 @@ func formatTokens(tokens []lexer.Token) string {
 			continue
 		}
 
+		// CGO ... END CGO holds C, not BASIC: it is written back exactly as
+		// it stands.
+		if len(line) == 1 && line[0].Type == lexer.TOKEN_CGO_BLOCK {
+			if pendingBlank && haveOutput {
+				out.WriteString("\n")
+				pendingBlank = false
+			}
+			out.WriteString("CGO\n")
+			if line[0].Literal != "" {
+				out.WriteString(line[0].Literal + "\n")
+			}
+			out.WriteString("END CGO\n")
+			haveOutput = true
+			continue
+		}
+
 		// Find first significant (non-comment) token.
 		leadIdx := -1
 		for i, t := range line {
@@ -388,7 +404,18 @@ func endsWithThen(line []lexer.Token) bool {
 	return false
 }
 
+// maxIndent is the deepest a line is indented. Each unclosed block indents
+// the lines after it one step more, so the output for n blocks that are
+// opened and never closed grows as n squared: a file of 100 KB of nothing
+// but `IF a THEN` lines came out as 200 MB. No real program is nested
+// anywhere near this deeply (the compiler refuses one that is); lines
+// further in than this simply stay at this depth.
+const maxIndent = 100
+
 func writeIndent(sb *strings.Builder, n int) {
+	if n > maxIndent {
+		n = maxIndent
+	}
 	for i := 0; i < n; i++ {
 		sb.WriteString(indentUnit)
 	}

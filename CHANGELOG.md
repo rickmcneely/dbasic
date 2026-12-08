@@ -1,5 +1,107 @@
 # Changelog
 
+## Unreleased
+
+The *No* rows of `docs/CONFORMANCE.md` are worked through. The Go table goes
+from three to two (writing your own package, and the `//go:` directives
+other than embed); the Classic BASIC table from six to three, all three
+hardware (graphics, sound, `PEEK`/`POKE`).
+
+Nothing existing changes meaning: every earlier `.out` in the test suite is
+unchanged.
+
+### Classic BASIC
+
+- `OPTION IMPLICIT`: in a program that says so, a name first met without a
+  declaration is a variable — typed by its suffix (`$ % & ! #`), else by
+  `DEFINT` and its relatives, else DOUBLE — and an array used without `DIM`
+  has subscripts 0 to 10. Module-level code, each SUB and each FUNCTION have
+  their own variables; a name in a `SHARED`, or used by a `DEF FN`, is the
+  program's. The default is unchanged: an undeclared name is an error.
+  `OPTION EXPLICIT` together with `OPTION IMPLICIT` is refused.
+- `INKEY$`: the key pressed, or `""`; arrows and function keys as `CHR$(0)`
+  and the scan code. The terminal reads single keys without echo while the
+  program runs (output and Ctrl+C untouched), returns to lines around
+  `INPUT` / `LINE INPUT`, and is restored on every way out. Standard library
+  only — the generated program gets one small Go file per operating system
+  beside `main.go`; `dbasic emit -o DIR` writes them all.
+- Event trapping: `ON TIMER(n) GOSUB label` with `TIMER ON` / `OFF` /
+  `STOP`, and `ON KEY(n) GOSUB label` with `KEY(n) ON` / `OFF` / `STOP`
+  (F1–F12 and the arrows). Events are looked for between statements — a
+  flag read, emitted only in programs that trap — and the handler runs on
+  the main goroutine. `SLEEP n` ends early on an event. `KEY ON` / `KEY OFF`
+  are accepted.
+- `PRINT` works out `POS(0)`, `CSRLIN` and `INKEY$` after the items before
+  them have been printed: `PRINT "abc"; POS(0)` shows 4, not 1. Such a PRINT
+  is now generated as more than one call; every other PRINT generates the Go
+  it did. A FUNCTION of the program's own that itself prints is still called
+  before its line appears.
+- A subscript held in a SINGLE or DOUBLE variable is rounded to a whole
+  number (it was a Go build error).
+
+### Go
+
+- `//go:embed`: `EMBEDDED name [AS type] FROM "path", …` declares a
+  program-wide STRING, BYTES or `embed.FS` filled from files at build time.
+  Paths are relative to the program and confined to its directory, as
+  `INCLUDE` is (`--allow-external-includes` lifts that for symbolic links).
+- cgo: `CGO … END CGO` holds C source, taken as it stands, for
+  `IMPORT "C"`. Building needs a C compiler and says so when there is none;
+  `--target` cross-builds of such a program are refused. `dbasic fmt` leaves
+  the block alone.
+- `dbasic emit -o DIR` writes the whole generated program into a directory.
+
+### Security
+
+- The text of a CGO block is the one piece of source that reaches the
+  generated Go as other than a quoted string or a sanitised name: it becomes
+  line comments above `import "C"`, and cannot be made into anything else
+  (`TestCgoBlockCannotLeaveItsComment`). It is C that is compiled at build
+  time; see the README's Security / Trust Model.
+- `EMBEDDED` paths go into the Go quoted, and files from outside the project
+  directory are refused (`TestEmbedPatternCannotCarryCode`,
+  `TestCopyEmbedsStaysInTheProject`).
+- A small hostile file could hang or crash `check`, `fmt` and the LSP:
+  nesting a few hundred thousand levels deep overflowed the stack, and some
+  bracket shapes made the parser re-read the same text an exponential number
+  of times (60 brackets would never finish). Nesting deeper than 500 levels
+  is now an error, the re-reading is gone, a long CGO block is found in
+  linear time, and an error message shows at most 240 characters of its line
+  (`TestDeepNestingIsAnErrorNotACrash`, `TestNestedTriesDoNotDoubleTheWork`,
+  `TestErrorsOnALongLineStaySmall`).
+- `dbasic fmt` indents at most 100 levels; unclosed blocks made output grow
+  as the square of the input (`TestUnclosedBlocksDoNotBlowUpTheOutput`).
+- The LSP refuses a message whose Content-Length is over 64 MB instead of
+  allocating it (`TestHugeContentLengthIsRefused`).
+- Diagnostics escape control characters and bidirectional overrides, so a
+  file's text cannot send escape sequences to the terminal
+  (`TestTermSafeDisarmsEscapes`).
+- An import path that starts with `-` is refused, so a pinned
+  `IMPORT "path@version"` cannot become an option to `go get`
+  (`TestImportPathCannotBeAnOption`).
+- Embedding stops after 100,000 files (links that fan out could name one
+  file millions of times), and neither the embed copy nor `emit -o DIR`
+  writes through a symbolic link (`TestCopyEmbedsIsBounded`,
+  `TestWriteGeneratedRefusesLinks`).
+- Temporary build directories are removed on every exit, including failed
+  builds and programs that exit non-zero.
+- A method or function literal whose bracketed result list is cut off by
+  the end of the file (an open `/*` can swallow the rest) no longer hangs
+  the parser: it went round forever adding an error each time, until the
+  machine ran out of memory (`TestResultListCutOffByEndOfFile`).
+- The tests that rely on symbolic links skip where links do not really work
+  — Wine reports one made but makes something else.
+
+### Still No, and why
+
+- Writing your own package: the runtime behind PRINT, INPUT and files is
+  written into each generated file and keeps its state there, so a second
+  package would have a second, disagreeing copy; and the analyzer cannot yet
+  see into a package's declarations. The row in `docs/CONFORMANCE.md` has
+  the detail.
+- `//go:build`, `//go:generate`, function pragmas; graphics, sound,
+  `PEEK`/`POKE`.
+
 ## 0.4.0
 
 The Go side of the language is filled in: of the 148 rows of the Go table in

@@ -624,7 +624,53 @@ func (g *Generator) generateGosub(stmt *parser.GosubStatement) {
 	g.writeLine(gosubFuncName(stmt.Label) + "()")
 }
 
+// eventCheckBefore reports whether a statement is one a program that traps
+// events looks for them in front of: anything that does something.
+func eventCheckBefore(stmt parser.Statement) bool {
+	switch s := stmt.(type) {
+	case *parser.DimStatement:
+		return false
+	case *parser.LabelStatement, *parser.ConstStatement, *parser.DataStatement, *parser.OptionStatement,
+		*parser.SharedStatement, *parser.TypeStatement, *parser.SubStatement, *parser.FunctionStatement,
+		*parser.MethodStatement, *parser.ImportStatement, *parser.InterfaceStatement, *parser.EnumStatement:
+		return false
+	case *parser.BlockStatement:
+		return s != nil && !s.Inline // the statements of a group have their own
+	}
+	return true
+}
+
+var eventModes = map[string]int{"OFF": 0, "ON": 1, "STOP": 2}
+
+// generateEventSwitch generates TIMER ON / OFF / STOP and KEY(n) ON / OFF /
+// STOP.
+func (g *Generator) generateEventSwitch(stmt *parser.EventSwitchStatement) {
+	if stmt.Event == "KEY" {
+		g.useRuntime("dbKeyEvents")
+		g.writeLine(fmt.Sprintf("dbKeySwitch(%s, %d)",
+			g.convertTo(analyzer.IntegerType, stmt.Key, g.exprToGo(stmt.Key)), eventModes[stmt.Mode]))
+		return
+	}
+	g.useRuntime("dbEvents")
+	g.writeLine(fmt.Sprintf("dbTimerSwitch(%d)", eventModes[stmt.Mode]))
+}
+
 func (g *Generator) generateOnGoto(stmt *parser.OnGotoStatement) {
+	// ON TIMER(n) GOSUB label, ON KEY(n) GOSUB label: the subroutine is
+	// handed to the runtime, to be called when the event comes.
+	if stmt.Event != "" && len(stmt.Labels) == 1 {
+		arg := g.exprToGo(stmt.Selector)
+		if stmt.Event == "KEY" {
+			g.useRuntime("dbKeyEvents")
+			g.writeLine(fmt.Sprintf("dbOnKey(%s, %s)",
+				g.convertTo(analyzer.IntegerType, stmt.Selector, arg), gosubFuncName(stmt.Labels[0])))
+			return
+		}
+		g.useRuntime("dbEvents")
+		g.writeLine(fmt.Sprintf("dbOnTimer(%s, %s)",
+			g.convertTo(analyzer.DoubleType, stmt.Selector, arg), gosubFuncName(stmt.Labels[0])))
+		return
+	}
 	g.writeLine(fmt.Sprintf("switch %s {", g.exprToGo(stmt.Selector)))
 	for i, label := range stmt.Labels {
 		if stmt.IsGosub {
@@ -732,6 +778,17 @@ func (g *Generator) makeArray(elemGo string, bounds []parser.Expression) string 
 func (g *Generator) indexToGo(container *analyzer.Type, index parser.Expression) string {
 	idx := g.exprToGo(index)
 	isMap := container != nil && (container.Kind == analyzer.TypeMap || container.Kind == analyzer.TypeJSON)
+	// A subscript held in a variable with a fraction (the X of an OPTION
+	// IMPLICIT program, a DOUBLE loop counter) is rounded to a whole number,
+	// as BASIC did. Go refuses such a subscript outright.
+	if container != nil {
+		switch container.Kind {
+		case analyzer.TypeSlice, analyzer.TypeArray, analyzer.TypeString, analyzer.TypeBytes:
+			if it := g.typeOf(index); it != nil && it.IsFloat() {
+				idx = g.convertTo(analyzer.IntegerType, index, idx)
+			}
+		}
+	}
 	// DIM a(1 TO 10): the array counts from its own lower bound.
 	if container != nil && container.HasLower && !isMap {
 		switch {
@@ -1084,6 +1141,11 @@ func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
 		}
 		args = append(args, fmt.Sprintf("dbUsing(%s)", strings.Join(vals, ", ")))
 	} else {
+		// Go works out every argument of a call before making it, where
+		// BASIC printed each item before working out the next. An item that
+		// can tell the difference -- POS(0), CSRLIN, INKEY$ -- therefore
+		// starts a new call, once what stands before it has been written.
+		screen := stmt.File == nil && !stmt.Printer
 		for _, it := range items {
 			switch {
 			case it.Sep == ",":
@@ -1091,6 +1153,10 @@ func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
 			case it.Sep == ";":
 				// carry straight on: nothing to emit
 			case it.Value != nil:
+				if screen && len(args) > 1 && g.seesOutput(it.Value) {
+					g.writeLine(fmt.Sprintf("dbPrint(%s)", strings.Join(args, ", ")))
+					args = args[:1]
+				}
 				args = append(args, g.printItemToGo(it.Value))
 			}
 		}
@@ -1099,6 +1165,50 @@ func (g *Generator) generatePrint(stmt *parser.PrintStatement) {
 		args = append(args, "dbNewline{}")
 	}
 	g.writeLine(fmt.Sprintf("dbPrint(%s)", strings.Join(args, ", ")))
+}
+
+// outputBuiltins are the built-in functions whose answer depends on what
+// has been printed so far, or that read the keyboard.
+var outputBuiltins = map[string]bool{
+	"POS": true, "CSRLIN": true, "INPUTCHARS": true, "INPUT": true, "INPUTINT": true,
+	"INPUTFLOAT": true, "INKEY": true, "SLEEPKEY": true,
+}
+
+// seesOutput reports whether the value of an expression depends on what is
+// on the screen: it asks where the cursor is, or reads the keyboard.
+//
+// A FUNCTION of the program's own is deliberately not counted, though it
+// may PRINT: its output has always come before the line that calls it, and
+// splitting there would also let another goroutine's PRINT into the middle
+// of the line.
+func (g *Generator) seesOutput(e parser.Expression) bool {
+	found := false
+	parser.Inspect(e, func(n parser.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *parser.FunctionLiteral:
+			return false // not run here
+		case *parser.Identifier:
+			if g.info != nil && g.info.BuiltinValues[x] && !g.userTopLevel[strings.ToUpper(x.Value)] {
+				found = outputBuiltins[strings.ToUpper(x.Value)]
+			}
+		case *parser.CallExpression:
+			id, isName := x.Function.(*parser.Identifier)
+			if !isName || x.IsIndex || x.ConvertTo != "" || g.userTopLevel[strings.ToUpper(id.Value)] {
+				return true
+			}
+			if g.currentScope != nil {
+				if sym := g.currentScope.Resolve(id.Value); sym != nil && !sym.Builtin {
+					return true // a variable of that name
+				}
+			}
+			found = outputBuiltins[strings.ToUpper(id.Value)]
+		}
+		return !found
+	})
+	return found
 }
 
 // printsPlainly reports whether fmt.Println shows a value exactly as PRINT

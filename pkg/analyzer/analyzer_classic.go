@@ -25,6 +25,7 @@ func (a *Analyzer) registerClassicBuiltins() {
 
 	// The keyboard, the screen and the printer.
 	a.addBuiltin("SleepKey", none, none)
+	a.addBuiltin("InKey", none, str)             // INKEY$
 	a.addVariadicBuiltin("InputChars", num, str) // INPUT$(n) / INPUT$(n, #file)
 	a.addBuiltin("CsrLin", none, num)
 	a.addBuiltin("Pos", []*Type{AnyType}, num)
@@ -424,4 +425,23 @@ func (a *Analyzer) arrayFieldType(mem *parser.MemberExpression) *Type {
 		return field.Type
 	}
 	return nil
+}
+
+// checkEvent checks the n of ON TIMER(n) and ON KEY(n) where it is written
+// as a number: a timer counts whole seconds from 1 to 86400, and the keys
+// that can be trapped are F1 to F10 (1 to 10), the arrows (11 up, 12 left,
+// 13 right, 14 down) and F11 and F12 (30 and 31).
+func (a *Analyzer) checkEvent(line int, event string, arg parser.Expression) {
+	n, ok := a.constInt(arg)
+	if !ok {
+		return
+	}
+	switch {
+	case event == "TIMER" && (n < 1 || n > 86400):
+		a.errorWithHint(line, "ON TIMER(n) counts seconds, from 1 to 86400",
+			"ON TIMER(1) GOSUB Tick runs the subroutine at Tick once a second")
+	case event == "KEY" && !((n >= 1 && n <= 14) || n == 30 || n == 31):
+		a.errorWithHint(line, "KEY(%d) is not a key that can be trapped",
+			"1 to 10 are F1 to F10; 11, 12, 13 and 14 the up, left, right and down arrows; 30 and 31 F11 and F12", n)
+	}
 }

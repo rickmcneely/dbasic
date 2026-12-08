@@ -12,6 +12,7 @@ const (
 	TOKEN_NEWLINE
 	TOKEN_COMMENT
 	TOKEN_BLOCK_COMMENT // /* ... */ (the literal is the whole comment, markers included)
+	TOKEN_CGO_BLOCK     // CGO ... END CGO (the literal is the C text between the two lines)
 
 	// Literals
 	TOKEN_IDENT       // identifier
@@ -175,6 +176,7 @@ var tokenNames = map[TokenType]string{
 	TOKEN_RAW_STRING:    "RAWSTRING",
 	TOKEN_NEWLINE:       "NEWLINE",
 	TOKEN_COMMENT:       "COMMENT",
+	TOKEN_CGO_BLOCK:     "CGO_BLOCK",
 	TOKEN_BLOCK_COMMENT: "BLOCK_COMMENT",
 	TOKEN_IDENT:         "IDENT",
 	TOKEN_INT:           "INT",

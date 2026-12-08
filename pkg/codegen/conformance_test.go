@@ -81,9 +81,17 @@ func TestConformance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			goCode, errs := compileFull(string(src), name+".dbas")
+			goCode, gen, errs := compileProgram(string(src), name+".dbas")
 			if len(errs) > 0 {
 				t.Fatalf("does not compile:\n%s", strings.Join(errs, "\n"))
+			}
+
+			// A program that uses cgo needs a C compiler; without one
+			// there is nothing to measure.
+			if gen.UsesCgo() {
+				if why := cgoUnavailable(goBin); why != "" {
+					t.Skip("cgo: " + why)
+				}
 			}
 
 			dir := t.TempDir()
@@ -93,6 +101,13 @@ func TestConformance(t *testing.T) {
 				}
 			}
 			write("main.go", goCode)
+			for _, f := range gen.AuxFiles() {
+				write(f.Name, f.Content)
+			}
+			// EMBEDDED files are found beside the program.
+			if err := CopyEmbeds(filepath.Dir(srcPath), dir, gen.EmbedPatterns(), false); err != nil {
+				t.Fatal(err)
+			}
 			write("go.mod", goMod)
 
 			env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
@@ -138,4 +153,27 @@ func TestConformance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cgoUnavailable says why a program that uses cgo cannot be built on this
+// machine, or "" if it can.
+func cgoUnavailable(goBin string) string {
+	env := func(name string) string {
+		out, err := exec.Command(goBin, "env", name).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if env("CGO_ENABLED") != "1" {
+		return "CGO_ENABLED is not 1"
+	}
+	cc := strings.Fields(env("CC"))
+	if len(cc) == 0 {
+		return "no C compiler is configured"
+	}
+	if _, err := exec.LookPath(cc[0]); err != nil {
+		return "no C compiler: " + cc[0] + " is not on PATH"
+	}
+	return ""
 }

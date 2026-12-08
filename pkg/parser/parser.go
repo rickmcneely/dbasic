@@ -74,6 +74,13 @@ type Parser struct {
 	withStack   []Expression
 	withCounter int
 
+	// depth counts how deeply the construct being parsed is nested (see
+	// enter), and gaveUpTries remembers where a statement or literal that
+	// has to be tried one way first turned out not to be that (see
+	// triedAndFailed).
+	depth       int
+	gaveUpTries map[tryKey]bool
+
 	// abortBlock is set when a block is found to be unclosed because the
 	// END SUB / END FUNCTION of the routine around it has been reached. The
 	// blocks in between unwind without consuming that END, which is left
@@ -92,6 +99,8 @@ type Parser struct {
 	// nextList is set when a NEXT names more than one loop (NEXT j, i) and
 	// the loops after the first are still to be closed.
 	nextList bool
+	// defSteps is the history of defTypes, handed to the Program.
+	defSteps []DefTypeStep
 }
 
 // formatError creates a formatted error message with source context
@@ -107,7 +116,7 @@ func (p *Parser) formatError(line, column int, message string, hint string) stri
 	sb.WriteString("\n")
 
 	// Get source line and show context
-	sourceLine := p.l.GetSourceLine(line)
+	sourceLine, column := lexer.Excerpt(p.l.GetSourceLine(line), column)
 	if sourceLine != "" {
 		sb.WriteString(fmt.Sprintf("  %d | %s\n", line, sourceLine))
 		if column > 0 {
@@ -329,10 +338,16 @@ func (p *Parser) ParseProgram() *Program {
 		p.nextToken()
 	}
 
+	program.DefTypes = p.defSteps
 	return program
 }
 
 func (p *Parser) parseStatement() Statement {
+	if !p.enter() {
+		p.depth--
+		return nil
+	}
+	defer p.leave(1)
 	// A reserved word followed by `=`, `[`, `,` or `.` is being used as a
 	// variable name, not as a statement.
 	if softKeywords[p.curToken.Type] && p.peekMakesName() {
@@ -413,6 +428,8 @@ func (p *Parser) parseStatement() Statement {
 		return p.parseDimList(true)
 	case lexer.TOKEN_SHARED:
 		return p.parseSharedStatement()
+	case lexer.TOKEN_CGO_BLOCK:
+		return &CgoStatement{Token: p.curToken, Text: p.curToken.Literal}
 	case lexer.TOKEN_OPTION:
 		return p.parseOptionStatement()
 	case lexer.TOKEN_DECLARE:
@@ -739,10 +756,16 @@ func (p *Parser) parseOptionStatement() *OptionStatement {
 			return nil
 		}
 		stmt.Value = v
+	case lexer.TOKEN_IDENT:
+		if strings.EqualFold(p.curToken.Literal, "IMPLICIT") {
+			stmt.Kind = "IMPLICIT"
+			return stmt
+		}
+		fallthrough
 	default:
 		msg := p.formatError(p.curToken.Line, p.curToken.Column,
 			"unknown OPTION pragma: "+p.curToken.Literal,
-			"supported: OPTION EXPLICIT, OPTION BASE 0|1")
+			"supported: OPTION EXPLICIT, OPTION IMPLICIT, OPTION BASE 0|1")
 		p.errors = append(p.errors, msg)
 		return nil
 	}
@@ -823,6 +846,11 @@ func (p *Parser) parseLetStatement() Statement {
 }
 
 func (p *Parser) parseTypeSpec() *TypeSpec {
+	if !p.enter() {
+		p.depth--
+		return nil
+	}
+	defer p.leave(1)
 	spec := &TypeSpec{Token: p.curToken}
 
 	// A struct with no name: TYPE{X AS INTEGER, Y AS INTEGER}
@@ -1696,18 +1724,7 @@ func (p *Parser) parseMethodStatement(funcToken lexer.Token) *MethodStatement {
 		p.nextToken()
 
 		// Check for multiple return types
-		if p.curTokenIs(lexer.TOKEN_LPAREN) {
-			p.nextToken()
-			for !p.curTokenIs(lexer.TOKEN_RPAREN) {
-				stmt.ReturnTypes = append(stmt.ReturnTypes, p.parseTypeSpec())
-				if p.peekTokenIs(lexer.TOKEN_COMMA) {
-					p.nextToken()
-				}
-				p.nextToken()
-			}
-		} else {
-			stmt.ReturnTypes = append(stmt.ReturnTypes, p.parseTypeSpec())
-		}
+		stmt.ReturnTypes = p.parseReturnTypeList()
 	}
 
 	p.nextToken()
@@ -1978,18 +1995,7 @@ func (p *Parser) parseFunctionLiteral() Expression {
 			return nil
 		}
 		p.nextToken()
-		if p.curTokenIs(lexer.TOKEN_LPAREN) {
-			p.nextToken()
-			for !p.curTokenIs(lexer.TOKEN_RPAREN) {
-				lit.ReturnTypes = append(lit.ReturnTypes, p.parseTypeSpec())
-				if p.peekTokenIs(lexer.TOKEN_COMMA) {
-					p.nextToken()
-				}
-				p.nextToken()
-			}
-		} else {
-			lit.ReturnTypes = append(lit.ReturnTypes, p.parseTypeSpec())
-		}
+		lit.ReturnTypes = p.parseReturnTypeList()
 	}
 
 	p.nextToken()
@@ -2311,6 +2317,14 @@ func (p *Parser) isEndToken(tokens ...lexer.TokenType) bool {
 // Expression parsing
 
 func (p *Parser) parseExpression(precedence int) Expression {
+	// Every operand nests one level, and so does every operator applied to
+	// what stands on its left: a + b + c is (a + b) + c, a tree as deep as
+	// the chain is long.
+	levels := 1
+	defer func() { p.leave(levels) }()
+	if !p.enter() {
+		return nil
+	}
 	prefix := p.prefixParseFns[p.curToken.Type]
 	if prefix == nil {
 		msg := p.formatError(p.curToken.Line, p.curToken.Column,
@@ -2322,6 +2336,10 @@ func (p *Parser) parseExpression(precedence int) Expression {
 	leftExp := prefix()
 
 	for !p.peekTokenIs(lexer.TOKEN_NEWLINE) && precedence < p.peekPrecedence() {
+		levels++
+		if !p.enter() {
+			return nil
+		}
 		infix := p.infixParseFns[p.peekToken.Type]
 		if infix == nil {
 			if p.peekWordOperator() != 0 {
@@ -2602,13 +2620,18 @@ func (p *Parser) parseArrayLiteral() Expression {
 	}
 
 	// A fixed-size array literal: [3]INTEGER{1, 2, 3} or [...]INTEGER{1, 2, 3}.
-	if lit := p.tryArrayLiteral(startToken); lit != nil {
-		return lit
+	arr, first, haveFirst := p.tryArrayLiteral(startToken)
+	if arr != nil {
+		return arr
 	}
 
 	// Regular array literal: [expr1, expr2]
 	lit := &ArrayLiteral{Token: startToken}
-	lit.Elements = p.parseExpressionList(lexer.TOKEN_RBRACKET)
+	if haveFirst {
+		lit.Elements = p.parseExpressionListAfter(first, lexer.TOKEN_RBRACKET)
+	} else {
+		lit.Elements = p.parseExpressionList(lexer.TOKEN_RBRACKET)
+	}
 	return lit
 }
 
@@ -2688,7 +2711,13 @@ func (p *Parser) parseExpressionList(end lexer.TokenType) []Expression {
 	}
 
 	p.nextToken()
-	list = append(list, p.parseExpression(LOWEST))
+	return p.parseExpressionListAfter(p.parseExpression(LOWEST), end)
+}
+
+// parseExpressionListAfter is parseExpressionList once the first expression
+// of the list has been parsed.
+func (p *Parser) parseExpressionListAfter(first Expression, end lexer.TokenType) []Expression {
+	list := []Expression{first}
 	list = p.wrapTrailingSpread(list)
 
 	for p.peekTokenIs(lexer.TOKEN_COMMA) {

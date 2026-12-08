@@ -25,6 +25,8 @@ func TestBrokenInputNeverCrashes(t *testing.T) {
 	for _, pattern := range []string{
 		filepath.Join("testdata", "run", "*.dbas"),
 		filepath.Join("testdata", "conformance", "basic_*.dbas"),
+		filepath.Join("testdata", "conformance", "go_cgo.dbas"),
+		filepath.Join("testdata", "conformance", "go_embed.dbas"),
 		filepath.Join("..", "..", "examples", "*.dbas"),
 	} {
 		matches, _ := filepath.Glob(pattern)

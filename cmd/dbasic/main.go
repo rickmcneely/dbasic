@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zditech/dbasic/pkg/analyzer"
 	"github.com/zditech/dbasic/pkg/codegen"
@@ -39,7 +40,7 @@ var (
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
-		os.Exit(1)
+		exit(1)
 	}
 
 	command := os.Args[1]
@@ -73,7 +74,7 @@ func main() {
 		if len(files) == 0 {
 			errorf("no input file specified")
 			fmt.Fprintln(os.Stderr, "Usage: "+usage)
-			os.Exit(1)
+			exit(1)
 		}
 		return files[0]
 	}
@@ -84,7 +85,7 @@ func main() {
 	case "run":
 		run(needFile("dbasic run [-debug] <file.dbas> [-- program arguments]"))
 	case "emit":
-		emit(needFile("dbasic emit [-debug] <file.dbas>"))
+		emit(needFile("dbasic emit [-debug] [-o directory] <file.dbas>"))
 	case "check":
 		check(needFile("dbasic check <file.dbas>"))
 	case "fmt", "format":
@@ -111,7 +112,7 @@ func main() {
 		} else {
 			errorf("unknown command: %s", command)
 			printUsage()
-			os.Exit(1)
+			exit(1)
 		}
 	}
 }
@@ -146,9 +147,61 @@ func splitArgs(fs *flag.FlagSet, args []string) (flags, files []string) {
 	return flags, files
 }
 
+// tempDirs are the build directories made so far. A deferred RemoveAll does
+// not run when the command ends through os.Exit -- which is how every
+// failed build, and every program that returns a non-zero status, ends it
+// -- so exit removes them: nothing of a program is left behind in /tmp.
+var tempDirs []string
+
+func exit(code int) {
+	for _, dir := range tempDirs {
+		os.RemoveAll(dir)
+	}
+	os.Exit(code)
+}
+
 // errorf prints an error message to stderr
 func errorf(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
+	fmt.Fprint(os.Stderr, termSafe(fmt.Sprintf("error: "+format+"\n", args...)))
+}
+
+// termSafe makes a diagnostic fit to print on a terminal. An error message
+// quotes the source it is about -- the offending line, a name, a file name
+// -- and `dbasic check` is run on files from other people. A file must not
+// be able to drive the terminal through its own error messages (clear the
+// screen, hide text, change the window title), so every control character
+// but the newline and the tab is shown as \xNN instead of being sent.
+func termSafe(s string) string {
+	clean := true
+	for i := 0; i < len(s) && clean; i++ {
+		c := s[i]
+		clean = (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t'
+	}
+	if clean {
+		return s
+	}
+	var sb strings.Builder
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		switch {
+		case r == '\n' || r == '\t':
+			sb.WriteRune(r)
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&sb, "\\x%02x", s[0])
+		case r < 0x20 || (r >= 0x7f && r < 0xa0):
+			// C0 controls, DEL, and the C1 controls (U+009B is a
+			// one-character ESC [ to many terminals).
+			fmt.Fprintf(&sb, "\\x%02x", r)
+		case r == 0x2028 || r == 0x2029 || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+			// Line separators and the bidirectional overrides, which
+			// reorder what is shown.
+			fmt.Fprintf(&sb, "\\u%04x", r)
+		default:
+			sb.WriteString(s[:size])
+		}
+		s = s[size:]
+	}
+	return sb.String()
 }
 
 // goToolFilter strips noise from `go build` / `go mod tidy` stderr so the
@@ -408,7 +461,7 @@ func cleanGoToolMultilineHints(line string) string {
 
 // warnf prints a warning message to stderr
 func warnf(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "warning: "+format+"\n", args...)
+	fmt.Fprint(os.Stderr, termSafe(fmt.Sprintf("warning: "+format+"\n", args...)))
 }
 
 // infof prints an info message to stderr (only in verbose mode)
@@ -461,6 +514,86 @@ type CompileResult struct {
 	// Pins are the module versions the program asked for by writing
 	// IMPORT "path@version", in source order ("path@version" each).
 	Pins []string
+	// Aux are the files that go beside main.go: the per-system halves of a
+	// runtime helper (INKEY$).
+	Aux []codegen.BuildFile
+	// Embeds are the file patterns of the EMBEDDED declarations; the files
+	// are copied beside main.go for //go:embed to find.
+	Embeds []string
+	// Cgo is set for a program with a CGO block or IMPORT "C": building it
+	// needs cgo and a C compiler.
+	Cgo bool
+}
+
+// checkCgo makes sure a program that uses cgo can be built here, and says
+// plainly why not when it cannot. goos and goarch are the --target, empty
+// for a build for this machine.
+func checkCgo(result *CompileResult, goos, goarch string) error {
+	if !result.Cgo {
+		return nil
+	}
+	const what = "this program uses cgo (a CGO block or IMPORT \"C\")"
+	if (goos != "" && goos != runtime.GOOS) || (goarch != "" && goarch != runtime.GOARCH) {
+		return fmt.Errorf("%s and cannot be cross-compiled with --target: a cross-build is made with cgo switched off, "+
+			"since it would need a C compiler for %s/%s. Build it on the machine it is for", what, goos, goarch)
+	}
+	goEnv := func(name string) string {
+		out, err := exec.Command("go", "env", name).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	cc := goEnv("CC")
+	if fields := strings.Fields(cc); len(fields) > 0 {
+		cc = fields[0]
+	}
+	if _, err := exec.LookPath(cc); cc == "" || err != nil {
+		return fmt.Errorf("%s, and no C compiler was found (looked for %q). Install gcc or clang, or set CC", what, cc)
+	}
+	if goEnv("CGO_ENABLED") != "1" {
+		return fmt.Errorf("%s, and cgo is switched off (CGO_ENABLED=0). Set CGO_ENABLED=1", what)
+	}
+	return nil
+}
+
+// writeBuildFiles puts the generated program into dir: main.go and whatever
+// has to stand beside it.
+func writeBuildFiles(dir string, result *CompileResult) error {
+	if err := writeGenerated(filepath.Join(dir, "main.go"), result.GoCode); err != nil {
+		return err
+	}
+	for _, f := range result.Aux {
+		if err := writeGenerated(filepath.Join(dir, f.Name), f.Content); err != nil {
+			return err
+		}
+	}
+	// EMBEDDED files are named relative to the program, and confined to
+	// its directory just as INCLUDE is.
+	return codegen.CopyEmbeds(filepath.Dir(result.SourceFile), dir, result.Embeds, allowExternalIncludes)
+}
+
+// writeGenerated writes one generated file. `dbasic emit -o DIR` may be
+// pointed at the directory of a project that came from somewhere else, and
+// such a project can hold a symbolic link called main.go that leads to any
+// file the user can write. Writing through it would overwrite that file, so
+// a link where a generated file belongs is refused.
+func writeGenerated(path, content string) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is in the way: it is %s, not an ordinary file; remove it first",
+			path, describeMode(info.Mode()))
+	}
+	return os.WriteFile(path, []byte(content), 0644)
+}
+
+func describeMode(mode os.FileMode) string {
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return "a symbolic link"
+	case mode.IsDir():
+		return "a directory"
+	}
+	return "a special file"
 }
 
 // modulePins collects the IMPORT "path@version" requests of a program.
@@ -480,7 +613,8 @@ func modulePins(program *parser.Program) []string {
 // Without a pin a build takes whatever version is newest that day.
 func applyModulePins(dir string, pins []string, env []string) error {
 	for _, pin := range pins {
-		get := exec.Command("go", "get", pin)
+		// After "--" nothing is an option, whatever it begins with.
+		get := exec.Command("go", "get", "--", pin)
 		get.Dir = dir
 		get.Env = env
 		filter := &goToolFilter{out: os.Stderr}
@@ -588,6 +722,9 @@ func compile(filename string) (*CompileResult, error) {
 	g.SetInfo(a.Info())
 	g.SetSourceFile(filepath.Base(filename)) // Set source file for error messages
 	result.GoCode = g.Generate()
+	result.Aux = g.AuxFiles()
+	result.Embeds = g.EmbedPatterns()
+	result.Cgo = g.UsesCgo()
 	result.Pins = modulePins(program)
 
 	infof("generated %d bytes of Go code", len(result.GoCode))
@@ -602,16 +739,16 @@ func printErrors(result *CompileResult) {
 	for _, e := range result.Errors {
 		// If the message already contains formatting (newlines), print as-is
 		if strings.Contains(e.Message, "\n") {
-			fmt.Fprint(os.Stderr, e.Message)
+			fmt.Fprint(os.Stderr, termSafe(e.Message))
 		} else {
-			fmt.Fprintln(os.Stderr, e.String())
+			fmt.Fprintln(os.Stderr, termSafe(e.String()))
 		}
 	}
 	for _, w := range result.Warnings {
 		if strings.Contains(w.Message, "\n") {
-			fmt.Fprint(os.Stderr, w.Message)
+			fmt.Fprint(os.Stderr, termSafe(w.Message))
 		} else {
-			fmt.Fprintf(os.Stderr, "warning: %s\n", w.String())
+			fmt.Fprint(os.Stderr, termSafe(fmt.Sprintf("warning: %s\n", w.String())))
 		}
 	}
 }
@@ -621,11 +758,11 @@ func check(filename string) {
 	if err != nil {
 		printErrors(result)
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	for _, w := range result.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w.String())
+		warnf("%s", w.String())
 	}
 
 	fmt.Printf("%s: OK\n", filename)
@@ -639,11 +776,11 @@ func testCommand(path string) {
 	files, err := findTestFiles(path)
 	if err != nil {
 		errorf("scanning %s: %v", path, err)
-		os.Exit(1)
+		exit(1)
 	}
 	if len(files) == 0 {
 		errorf("no *_test.dbas files found under %s", path)
-		os.Exit(1)
+		exit(1)
 	}
 	totalPassed, totalFailed := 0, 0
 	for _, f := range files {
@@ -660,7 +797,7 @@ func testCommand(path string) {
 	fmt.Fprintf(os.Stderr, "\n=== TOTAL: %d passed, %d failed across %d file(s) ===\n",
 		totalPassed, totalFailed, len(files))
 	if totalFailed > 0 {
-		os.Exit(1)
+		exit(1)
 	}
 }
 
@@ -734,14 +871,16 @@ func runTestFile(filename string) (passed, failed int, err error) {
 	g.SetSourceFile(filepath.Base(filename))
 	g.SetTestMode(testNames)
 	goCode := g.Generate()
+	if err := checkCgo(&CompileResult{Cgo: g.UsesCgo()}, "", ""); err != nil {
+		return 0, 0, err
+	}
 
 	tempDir, err := os.MkdirTemp("", "dbasic-test-*")
 	if err != nil {
 		return 0, 0, err
 	}
 	defer os.RemoveAll(tempDir)
-	goFile := filepath.Join(tempDir, "main.go")
-	if err := os.WriteFile(goFile, []byte(goCode), 0644); err != nil {
+	if err := writeBuildFiles(tempDir, &CompileResult{GoCode: goCode, SourceFile: filename, Aux: g.AuxFiles(), Embeds: g.EmbedPatterns()}); err != nil {
 		return 0, 0, err
 	}
 	cmdInit := exec.Command("go", "mod", "init", "dbasic_test")
@@ -787,7 +926,7 @@ func docFile(filename, outFile string) {
 	src, err := os.ReadFile(filename)
 	if err != nil {
 		errorf("reading %s: %v", filename, err)
-		os.Exit(1)
+		exit(1)
 	}
 	l := lexer.New(string(src))
 	tokens := l.Tokenize()
@@ -807,7 +946,7 @@ func docFile(filename, outFile string) {
 		for _, e := range p.Errors() {
 			fmt.Fprintln(os.Stderr, e)
 		}
-		os.Exit(1)
+		exit(1)
 	}
 
 	var sb strings.Builder
@@ -826,7 +965,7 @@ func docFile(filename, outFile string) {
 	}
 	if err := os.WriteFile(outFile, []byte(out), 0644); err != nil {
 		errorf("writing %s: %v", outFile, err)
-		os.Exit(1)
+		exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "Wrote: %s\n", outFile)
 }
@@ -1021,7 +1160,7 @@ func formatFiles(filenames []string) {
 		}
 	}
 	if exitCode != 0 {
-		os.Exit(exitCode)
+		exit(exitCode)
 	}
 }
 
@@ -1030,14 +1169,30 @@ func emit(filename string) {
 	if err != nil {
 		printErrors(result)
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	for _, w := range result.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w.String())
+		warnf("%s", w.String())
 	}
 
+	// -o names a directory to write the whole program into: main.go and
+	// any files that belong beside it.
+	if outputFile != "" {
+		err := os.MkdirAll(outputFile, 0755)
+		if err == nil {
+			err = writeBuildFiles(outputFile, result)
+		}
+		if err != nil {
+			errorf("writing %s: %v", outputFile, err)
+			exit(1)
+		}
+		return
+	}
 	fmt.Print(result.GoCode)
+	if n := len(result.Aux) + len(result.Embeds); n > 0 {
+		fmt.Fprintf(os.Stderr, "note: to build, this program needs %d more file(s) beside main.go; `dbasic emit -o DIR` writes them all\n", n)
+	}
 }
 
 func build(filename, outputName string) {
@@ -1045,18 +1200,23 @@ func build(filename, outputName string) {
 	if err != nil {
 		printErrors(result)
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	for _, w := range result.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w.String())
+		warnf("%s", w.String())
 	}
 
 	// Parse cross-compile target
 	goos, goarch, err := parseTarget(targetSpec)
 	if err != nil {
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
+	}
+
+	if err := checkCgo(result, goos, goarch); err != nil {
+		errorf("%v", err)
+		exit(1)
 	}
 
 	// Determine output name (auto-append .exe for windows targets)
@@ -1072,16 +1232,15 @@ func build(filename, outputName string) {
 	tempDir, err := os.MkdirTemp("", "dbasic-*")
 	if err != nil {
 		errorf("creating temp directory: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 	defer os.RemoveAll(tempDir)
+	tempDirs = append(tempDirs, tempDir)
 
-	// Write Go source file
-	goFile := filepath.Join(tempDir, "main.go")
-	err = os.WriteFile(goFile, []byte(result.GoCode), 0644)
-	if err != nil {
-		errorf("writing Go file: %v", err)
-		os.Exit(1)
+	// Write the Go source
+	if err = writeBuildFiles(tempDir, result); err != nil {
+		errorf("preparing the build: %v", err)
+		exit(1)
 	}
 
 	// Initialize Go module in temp directory
@@ -1091,7 +1250,7 @@ func build(filename, outputName string) {
 	modInit.Stderr = nil
 	if err := modInit.Run(); err != nil {
 		errorf("initializing Go module: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Offline mode: scan the user's module cache for the modules this
@@ -1104,7 +1263,7 @@ func build(filename, outputName string) {
 		if len(requires) > 0 {
 			if err := appendRequires(filepath.Join(tempDir, "go.mod"), requires); err != nil {
 				errorf("writing offline requires: %v", err)
-				os.Exit(1)
+				exit(1)
 			}
 			infof("offline: pinned %d cached module(s)", len(requires))
 		}
@@ -1114,7 +1273,7 @@ func build(filename, outputName string) {
 	// Versions the program pinned with IMPORT "path@version" go in first.
 	if err := applyModulePins(tempDir, result.Pins, tidyEnv); err != nil {
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Run go mod tidy to fetch dependencies
@@ -1130,7 +1289,7 @@ func build(filename, outputName string) {
 			fmt.Fprintln(os.Stderr, "hint: if proxy.golang.org is unreachable but you have the modules cached locally, retry with --offline")
 		}
 		errorf("fetching dependencies: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Determine output path
@@ -1143,7 +1302,7 @@ func build(filename, outputName string) {
 		cwd, err := os.Getwd()
 		if err != nil {
 			errorf("getting current directory: %v", err)
-			os.Exit(1)
+			exit(1)
 		}
 		outputPath = filepath.Join(cwd, outputName)
 	}
@@ -1161,7 +1320,9 @@ func build(filename, outputName string) {
 	if goos != "" || goarch != "" {
 		// Cross-compiling: disable CGO (target toolchain typically unavailable)
 		// and set the target via env vars.
-		buildEnv = append(buildEnv, "CGO_ENABLED=0")
+		if !result.Cgo {
+			buildEnv = append(buildEnv, "CGO_ENABLED=0")
+		}
 		if goos != "" {
 			buildEnv = append(buildEnv, "GOOS="+goos)
 		}
@@ -1177,7 +1338,7 @@ func build(filename, outputName string) {
 	if err := cmd.Run(); err != nil {
 		buildFilter.Flush()
 		errorf("building executable: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 	buildFilter.Flush()
 
@@ -1379,27 +1540,31 @@ func run(filename string) {
 	if err != nil {
 		printErrors(result)
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	for _, w := range result.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w.String())
+		warnf("%s", w.String())
+	}
+
+	if err := checkCgo(result, "", ""); err != nil {
+		errorf("%v", err)
+		exit(1)
 	}
 
 	// Create temp directory
 	tempDir, err := os.MkdirTemp("", "dbasic-*")
 	if err != nil {
 		errorf("creating temp directory: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 	defer os.RemoveAll(tempDir)
+	tempDirs = append(tempDirs, tempDir)
 
-	// Write Go source file
-	goFile := filepath.Join(tempDir, "main.go")
-	err = os.WriteFile(goFile, []byte(result.GoCode), 0644)
-	if err != nil {
-		errorf("writing Go file: %v", err)
-		os.Exit(1)
+	// Write the Go source
+	if err = writeBuildFiles(tempDir, result); err != nil {
+		errorf("preparing the build: %v", err)
+		exit(1)
 	}
 
 	// Initialize Go module
@@ -1409,13 +1574,13 @@ func run(filename string) {
 	modInit.Stderr = nil
 	if err := modInit.Run(); err != nil {
 		errorf("initializing Go module: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Versions the program pinned with IMPORT "path@version" go in first.
 	if err := applyModulePins(tempDir, result.Pins, os.Environ()); err != nil {
 		errorf("%v", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Run go mod tidy to fetch dependencies
@@ -1427,7 +1592,7 @@ func run(filename string) {
 	if err := modTidy.Run(); err != nil {
 		tidyFilter.Flush()
 		errorf("fetching dependencies: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 	tidyFilter.Flush()
 
@@ -1445,7 +1610,7 @@ func run(filename string) {
 	if err := buildCmd.Run(); err != nil {
 		buildFilter.Flush()
 		errorf("building: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 	buildFilter.Flush()
 
@@ -1456,9 +1621,9 @@ func run(filename string) {
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			os.Exit(exitErr.ExitCode())
+			exit(exitErr.ExitCode())
 		}
 		errorf("running program: %v", err)
-		os.Exit(1)
+		exit(1)
 	}
 }

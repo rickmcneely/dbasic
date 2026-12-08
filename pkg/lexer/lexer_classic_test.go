@@ -80,3 +80,52 @@ func TestAmpersandSuffixOrJoin(t *testing.T) {
 		}
 	}
 }
+
+// CGO ... END CGO is taken whole, as one token; the word is otherwise an
+// ordinary name.
+func TestCgoBlock(t *testing.T) {
+	src := "x = 1\n  CGO  \n#include <a.h>\nchar c = 'x'; // \"q\"\n\n end  cgo\nPRINT cgo\ncgo = 2\n"
+	var kinds []TokenType
+	var block Token
+	l := New(src)
+	for tok := l.NextToken(); tok.Type != TOKEN_EOF; tok = l.NextToken() {
+		kinds = append(kinds, tok.Type)
+		if tok.Type == TOKEN_CGO_BLOCK {
+			block = tok
+		}
+	}
+	if want := "#include <a.h>\nchar c = 'x'; // \"q\"\n"; block.Literal != want {
+		t.Errorf("block text = %q, want %q", block.Literal, want)
+	}
+	if block.Line != 2 {
+		t.Errorf("block starts on line %d, want 2", block.Line)
+	}
+	want := []TokenType{TOKEN_IDENT, TOKEN_ASSIGN, TOKEN_INT, TOKEN_NEWLINE, TOKEN_CGO_BLOCK, TOKEN_NEWLINE,
+		TOKEN_PRINT, TOKEN_IDENT, TOKEN_NEWLINE, TOKEN_IDENT, TOKEN_ASSIGN, TOKEN_INT, TOKEN_NEWLINE}
+	if len(kinds) != len(want) {
+		t.Fatalf("got %d tokens, want %d: %v", len(kinds), len(want), kinds)
+	}
+	for i := range want {
+		if kinds[i] != want[i] {
+			t.Errorf("token %d is %v, want %v", i, kinds[i], want[i])
+		}
+	}
+
+	// The PRINT after the block is on the line it is written on.
+	l = New(src)
+	for tok := l.NextToken(); tok.Type != TOKEN_EOF; tok = l.NextToken() {
+		if tok.Type == TOKEN_PRINT && tok.Line != 7 {
+			t.Errorf("PRINT after the block is reported on line %d, want 7", tok.Line)
+		}
+	}
+
+	// With no END CGO, or with something else on the line, it is a name.
+	for _, plain := range []string{"cgo\nPRINT 1\n", "cgo = 1\nEND CGO\n", "x = cgo\nEND CGO\n", "CGO\n"} {
+		l := New(plain)
+		for tok := l.NextToken(); tok.Type != TOKEN_EOF; tok = l.NextToken() {
+			if tok.Type == TOKEN_CGO_BLOCK {
+				t.Errorf("%q was read as a CGO block", plain)
+			}
+		}
+	}
+}

@@ -1,0 +1,45 @@
+' Go conformance: cgo.
+'
+' The C goes between CGO and END CGO, as it stands -- it is not BASIC, so an
+' apostrophe in it is a character constant -- and IMPORT "C" makes it
+' visible as C.name. Building this needs a C compiler; where there is none
+' the test is skipped.
+CGO
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+/* A C comment, with a ' in it and a // too. */
+static int add(int a, int b) { return a + b; }
+
+static void shout(char *s) {
+    for (; *s; s++) *s = (char)toupper((unsigned char)*s);
+}
+
+typedef struct { int x, y; } point;
+static int manhattan(point p) { return abs(p.x) + abs(p.y); }
+
+#define ANSWER 42
+END CGO
+IMPORT "C"
+IMPORT "unsafe"
+
+SUB Main()
+    ' A C function, C's int, and the conversion back.
+    PRINT "C.add(2, 3): "; INTEGER(C.add(2, 3))
+    DIM n AS C.int = 7
+    PRINT "a C.int variable: "; INTEGER(n * 6)
+
+    ' A C string: made, changed in place by C, read back, freed.
+    DIM cs = C.CString("hello from basic")
+    DEFER C.free(unsafe.Pointer(cs))
+    C.shout(cs)
+    PRINT "C.strlen: "; INTEGER(C.strlen(cs)); ", after C changed it: "; C.GoString(cs)
+
+    ' A C struct and a #define.
+    DIM p AS C.point
+    p.x = -3
+    p.y = 4
+    PRINT "a C struct passed by value: "; INTEGER(C.manhattan(p))
+    PRINT "a #define: "; INTEGER(C.ANSWER)
+END SUB

@@ -37,8 +37,8 @@ which is what `dbasic build` gets from `go mod init`.
 
 | | Yes | Different | No | Rows |
 |---|---|---|---|---|
-| Go | 120 | 25 | 3 | 148 |
-| Classic BASIC | 98 | 27 | 6 | 131 |
+| Go | 122 | 25 | 2 | 149 |
+| Classic BASIC | 99 | 29 | 3 | 131 |
 
 **Go.** The language is there: every type, methods, interfaces (method
 sets and type sets), embedding, generics, closures, defer / panic / recover,
@@ -47,9 +47,10 @@ and the standard library called directly with DBasic code passed in as
 callbacks and DBasic types satisfying Go interfaces. Where a row says
 *Different* the thing is done through a spelling of DBasic's own: bit
 operations are functions because `&` and `^` belong to BASIC, an ENUM does
-the work of `iota`, a FUNCTION has one implicit named result. What is not
-available is everything about the build rather than the language: writing a
-package for other programs to import, cgo, and `//go:` directives.
+the work of `iota`, a FUNCTION has one implicit named result. cgo and
+`//go:embed` are there too, as `CGO … END CGO` and `EMBEDDED`. What is not
+available is two things about the build rather than the language: writing a
+package for other programs to import, and the remaining `//go:` directives.
 
 **Classic BASIC.** Structured programs and plain line-numbered ones both
 carry over: declarations and the type suffixes, DEFINT and its relatives,
@@ -57,10 +58,11 @@ arrays with any bounds, records with fixed-length strings and arrays in
 them, every form of IF / SELECT CASE / FOR / WHILE / DO, GOTO and GOSUB,
 SUB / FUNCTION / DEF FN, DATA, PRINT and PRINT USING, INPUT, the string and
 maths functions, sequential, RANDOM and BINARY files, and run-time error
-trapping with ON ERROR GOTO and RESUME. What does not carry over is what
-was tied to the PC of the time and its interpreter: graphics, sound,
-INKEY$, PEEK/POKE and event trapping. Each of those rows says why, and what
-to use.
+trapping with ON ERROR GOTO and RESUME, INKEY$, and event trapping with ON
+TIMER and ON KEY. A listing that never declares its variables runs under
+OPTION IMPLICIT. What does not carry over is what was tied to the hardware
+of the PC: graphics, sound and PEEK/POKE. Each of those rows says why, and
+what to use.
 
 ### Deliberate departures
 
@@ -69,14 +71,14 @@ from Classic BASIC") gives the reason, it is quoted.
 
 | Departure | Reason given |
 |---|---|
-| Variables must be declared | "A misspelt name is an error, not a new variable holding zero." |
+| Variables must be declared, unless the program says `OPTION IMPLICIT` | "A misspelt name is an error, not a new variable holding zero." |
 | `/` on two whole numbers gives a whole number | "as in Go" — `7 / 2` is 3; write `7 / 2.0` or `DOUBLE(a) / b` |
 | `AND` `OR` `XOR` `NOT` `EQV` `IMP` are logical, not bitwise | "a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`." |
 | Numbers print with no padding | "put the spaces in your strings" |
 | A GOSUB subroutine or an error handler sits at the outer level of its routine; GOTO cannot enter a block | "rules, which come from the Go underneath" |
 | `ON ERROR GOTO` guards whole statements, not the condition of an IF or a loop; no TRY/CATCH | "Errors are values handed back by the call that failed"; the classic trap is there for classic programs |
-| No `INKEY$`, `SCREEN`, `PSET`, `LINE`, `PLAY` | "Not built in. For single keypresses and full-screen text use the Charm packages; for graphics and sound, Ebitengine." |
-| No event trapping, no `PEEK` / `POKE` | no interpreter between statements; no flat memory |
+| No `SCREEN`, `PSET`, `LINE`, `PLAY` | "Not built in. For full-screen text use the Charm packages; for graphics and sound, Ebitengine." |
+| No `PEEK` / `POKE` | no flat memory |
 | `LPRINT` writes to standard error | there is no printer |
 | A record on disk uses QuickBASIC's sizes (INTEGER 2 bytes, LONG 4) though the variables are 64-bit | so that its files can be read; a value that does not fit is error 6 |
 | Names are case-insensitive (Go's are not) | BASIC's rule; names from Go packages keep Go's case |
@@ -199,7 +201,7 @@ the Go spelling is used unchanged.
 | Variadic parameters, spread `xs...` | `nums AS ...INTEGER`, `F(xs...)` | **Yes** | `go_functions_closures` |
 | Methods with value and pointer receivers | `FUNCTION (r AS T) M()`, `SUB (r AS POINTER TO T) M()` | **Yes** | `go_methods_interfaces` |
 | A method named like a reserved word (`Next`, …) | `FUNCTION (r AS T) Next() AS BOOLEAN` | **Yes** | After the receiver, and in an INTERFACE, a method may have any name: Next, Select, Type, End, Print, If, Loop are all exercised, declared and called. `go_methods_interfaces` |
-| Declaring your own packages | `INCLUDE "file.dbas"` | **No** | A program is always one `package main`; INCLUDE pastes source in. An importable package needs a module of its own, a package clause, and Go's rule that only capitalised names are exported — which case-insensitive names cannot honour. Not attempted. |
+| Declaring your own packages | `INCLUDE "file.dbas"` | **No** | A program is always one `package main`; INCLUDE pastes source in. Investigated, and left out because a second package cannot be made *sound* yet, for two reasons that are both about the compiler's own design. (1) The runtime behind PRINT, INPUT, files, DATA and ERR is written into each generated file and keeps state there — the cursor column, the one reader on the keyboard, the table of open files. A second package would get a second copy, and `PRINT a, b` or `INPUT` on either side of the package line would silently disagree (two readers on one keyboard lose lines). The runtime has to become one shared, importable package first. (2) To the analyzer an imported package is Go it cannot see into, so a DBasic package imported by a DBasic program would lose, at its boundary, exactly what makes it DBasic: names in any case, numbers that mix, `BYREF`, array bounds. The compiler would have to read the package's declarations. What is settled is the export rule, which is not the obstacle: a name declared with a capital first letter is exported, spelled as declared. Until then a program of many files is many `INCLUDE`s in one package (`examples/DBtui` is 20,000 lines that way), and code for others to share is a Go package, which DBasic imports. |
 
 ### Expressions
 
@@ -305,8 +307,9 @@ the Go spelling is used unchanged.
 | Implementing `io.Reader`, `io.Writer` | `Read(p AS []BYTE) AS (INTEGER, ERROR)`, `Write(…)` | **Yes** | Used by `io.ReadAll`, `io.Copy`, `fmt.Fprintf`. `go_methods_interfaces` |
 | Implementing `error` | an `Error() AS STRING` method | **Yes** | A value of the type (or a pointer to one, whichever has the method) can then be returned as, assigned to and passed as an ERROR, and works with `errors.As`/`Is`/`Unwrap`. `go_methods_interfaces` |
 | Package `unsafe` | `unsafe.Sizeof(x)`, `unsafe.Pointer(@x)`, `(POINTER TO T)(p)` | **Yes** | `go_packages`, `go_structs_pointers` |
-| cgo | — | **No** | `IMPORT "C"` is passed through and `C.int(5)` builds (measured by hand), but there is nowhere to write the C preamble: it is a comment directly above the import, and comments are not carried into the generated Go. The builds are also made with a fresh `go.mod` in a temporary directory, with CGO switched off when cross-compiling. |
-| Compiler directives (`//go:embed`, `//go:build`, `//go:generate`) | — | **No** | Comments are not carried into the generated Go, and the generated file is built in a temporary directory, away from the files an embed would name. `//go:build` has `dbasic build --target os/arch` in its place. |
+| cgo | `CGO` … `END CGO`, then `IMPORT "C"` | **Yes** | The lines between `CGO` and `END CGO` are C, taken as they stand (an apostrophe there is a character constant, not a comment), and become the comment above `import "C"`; `C.name` then reaches C functions, types, structs and `#define`s. `CGO` is not a reserved word: it begins a block only alone on its line with an `END CGO` below. Building needs a C compiler and `CGO_ENABLED=1`, and says so plainly when either is missing (`this program uses cgo … and no C compiler was found`); `--target` cross-builds are refused (`cannot be cross-compiled with --target`), since they are made with cgo off. `check`, `emit`, `fmt` and `doc` never compile the C. `go_cgo` (skipped where there is no C compiler) |
+| `//go:embed` | `EMBEDDED name AS type FROM "path"` | **Yes** | A program-wide variable holding the contents of files, put in when the program is built: `EMBEDDED banner$ FROM "banner.txt"` (a STRING; also the type with no AS), `AS BYTES`, or `AS embed.FS FROM "static", "templates/*.html"` for several files and directories. The word is EMBEDDED because `EMBED` already places a type inside a TYPE. Paths are relative to the program and confined to its directory as INCLUDE is: `"../x"` → `is not a file the program can embed`; a link that leads outside → `escapes the project directory` (unless `--allow-external-includes`). `go_embed` |
+| Other compiler directives (`//go:build`, `//go:generate`, `//go:noinline` …) | `dbasic build --target os/arch` for `//go:build` | **No** | A program is one generated file, so there is nothing for a build constraint to choose between: `--target` picks the system instead, and `runtime.GOOS` can be tested when running. `//go:generate` is a development-time tool run by `go generate`, not part of a program, and has no meaning for a file that is itself generated. The function pragmas (`//go:noinline`, `//go:nosplit`, `//go:linkname`) steer the Go compiler and have not been given a spelling: comments are not carried into the generated Go. |
 
 ## Classic BASIC
 
@@ -334,7 +337,7 @@ functions.
 
 | QBasic | DBasic | Status | Proof, or what happens |
 |---|---|---|---|
-| Implicit variables (first use creates one) | `DIM` or `LET` first | **No** | `x = 5` → `undefined: x`. By design: "a misspelt name is an error, not a new variable holding zero." Declare with `DIM x AS INTEGER`, or let `LET x = 5` / `DIM x = 5` take the type from the value; `DEFINT A-Z` then lets `DIM x` do. |
+| Implicit variables (first use creates one) | the same, in a program that says `OPTION IMPLICIT` | **Different** | Off unless asked for: without the option `x = 5` is still `undefined: x`, because "a misspelt name is an error, not a new variable holding zero". With `OPTION IMPLICIT` a name first met without a declaration is a variable: of the type its suffix gives (`a$`, `n%`, `big&`, `x!`, `d#`), else what a `DEFINT`-family statement above says for its first letter, else DOUBLE. Module-level code has its own variables and each SUB and FUNCTION its own; a name in a `SHARED` (and any name a `DEF FN` uses) is the whole program's. An array used without DIM has subscripts 0 to 10 in each direction. `LET` and the counter of a `FOR` follow the same rule there. `OPTION EXPLICIT` with `OPTION IMPLICIT` → `OPTION EXPLICIT and OPTION IMPLICIT cannot both be given`. `basic_implicit` (reads `basic_implicit.in`) |
 | `DIM x AS type`, several on a line | the same; also `DIM x AS INTEGER = 5` | **Yes** | `basic_program_structure` |
 | `LET` | the same; `LET` also creates the variable | **Yes** | `basic_program_structure` |
 | Type suffixes `$ % ! #` | the same; the suffix is part of the name | **Yes** | `basic_program_structure` |
@@ -386,7 +389,7 @@ functions.
 | `ON n GOTO`, `ON n GOSUB` | the same | **Yes** | `basic_jumps` |
 | `ON ERROR GOTO label` traps run-time errors | the same | **Different** | Trapped: every error the classic statements raise (a missing file in `OPEN`, `READ` past the DATA, `ERROR n` …), a whole-number division by zero, a subscript out of range, an ERROR value handed back by a call, and any of these inside a SUB the statement calls. Not trapped: an error in the condition of an IF or a loop, the bounds of a FOR or the value of a SELECT CASE (only whole statements are guarded), or in a `LET` / `DIM x = value` that creates its variable; a fractional division by zero (the result is infinity, as in Go) and overflow (Go wraps round). The handler's label must be at the outer level of its routine, and the handler is entered only by an error or from its top. `basic_errors`, `basic_jumps` |
 | `RESUME`, `RESUME NEXT`, `RESUME label`, `ERR`, `ERL`, `ERROR n`, `ON ERROR GOTO 0` | the same | **Yes** | `RESUME NEXT` works inside loops and IF blocks. `ERL` is the last numbered line passed, as it was. `ON ERROR RESUME NEXT` is there too. `basic_errors` |
-| Event trapping (`ON TIMER`, `ON KEY`, `KEY ON`) | `SPAWN` and `time.Sleep` or a `time.Ticker` | **No** | `ON TIMER (event trapping) is not supported`. QBasic's interpreter looked for events between statements; compiled Go has no such moment, and polling after every statement of every routine would be the only way to make one. A goroutine does the job: `SPAWN Tick()` with a loop that sleeps. |
+| Event trapping (`ON TIMER`, `ON KEY`, `KEY ON`) | `ON TIMER(n) GOSUB label`, `TIMER ON/OFF/STOP`; `ON KEY(n) GOSUB label`, `KEY(n) ON/OFF/STOP` | **Different** | The program looks for events between its statements, as QuickBASIC did — one flag is read before each statement, and only in a program that traps events — and the subroutine runs there, on the main goroutine, never inside another handler; the clock and the keyboard are watched by goroutines that only set the flag. `STOP` holds one event back until `ON`; `OFF` forgets it. `SLEEP n` ends early when an event arrives. Different: `n` in `ON TIMER(n)` may be a fraction of a second; the keys are F1–F10 (1–10), the arrows (11–14) and F11/F12 (30, 31), not the user-defined 15–25; an event waits while the program is inside `INPUT` or a call into Go; a handler's label sits at the outer level of its routine, like any GOSUB target; `KEY ON` / `KEY OFF` (the function-key line) are accepted and do nothing. `ON PEN`, `ON STRIG`, `ON COM`, `ON PLAY` → `ON PEN (event trapping) is not supported`. `basic_events` (reads `basic_events.in`) |
 
 ### Procedures
 
@@ -424,7 +427,7 @@ functions.
 | `WRITE` to the screen | the same | **Yes** | `basic_devices` |
 | `LPRINT`, `LPRINT USING` | the same words, to standard error | **Different** | There is no printer to send to. LPRINT writes to standard error, which keeps it apart from what PRINT shows and lets `program 2> listing.txt` (or `2> /dev/lp0`) collect it. `basic_devices` |
 | `CLS`, `LOCATE`, `COLOR`, `BEEP` | the same, as ANSI escape codes | **Yes** | `basic_screen_system` |
-| `CSRLIN`, `POS(0)`, `WIDTH`, `VIEW PRINT` | the same words | **Different** | `CSRLIN` and `POS(0)` report where the program's own PRINT, LOCATE and CLS have left the cursor (the terminal is not asked, and rows are counted up to the height WIDTH gave, 25 to start with). `WIDTH columns, rows` sends the xterm request to resize, which a terminal may ignore; `WIDTH LPRINT n` and `WIDTH #n, w` are read and do nothing. `VIEW PRINT top TO bottom` sets the ANSI scroll region. `basic_devices` |
+| `CSRLIN`, `POS(0)`, `WIDTH`, `VIEW PRINT` | the same words | **Different** | `CSRLIN` and `POS(0)` report where the program's own PRINT, LOCATE and CLS have left the cursor (the terminal is not asked, and rows are counted up to the height WIDTH gave, 25 to start with). `WIDTH columns, rows` sends the xterm request to resize, which a terminal may ignore; `WIDTH LPRINT n` and `WIDTH #n, w` are read and do nothing. `VIEW PRINT top TO bottom` sets the ANSI scroll region. In a PRINT they see what that same PRINT has already put on the line — `PRINT "abc"; POS(0)` shows 4 — as each item is worked out after the one before it is printed (a FUNCTION of the program's own that itself prints is still called before its line appears). `basic_devices`, `basic_print_order` |
 | `SCREEN`, `PSET`, `LINE`, `CIRCLE`, `PAINT`, `DRAW` | Ebitengine | **No** | `undefined function: SCREEN`; `PSET (1, 1), 2` → `expected = after the list of variables`. By design: a terminal has no pixels, and a graphics window is a library's business, not the language's. Use Ebitengine (`github.com/hajimehoshi/ebiten/v2`), as `examples/games/` do; for full-screen text, the Charm packages. |
 | `SOUND`, `PLAY` | Ebitengine audio | **No** | `undefined function: SOUND`, `undefined function: PLAY`. By design, with graphics: there is no PC speaker to drive. `BEEP` rings the terminal bell; for tones and music use Ebitengine's `audio` package (`examples/games/pacman`). |
 
@@ -435,7 +438,7 @@ functions.
 | `INPUT var`, several variables, typed variables, `?Redo from start` | the same | **Yes** | `basic_input` |
 | `INPUT "prompt"; var` adds `? `; plain `INPUT` prints `? ` | the prompt is printed as written, and nothing is added | **Different** | Put the `? ` in the prompt. `basic_input` |
 | `LINE INPUT` | the same | **Yes** | `basic_input` |
-| `INKEY$` | the Charm packages | **No** | `undefined: INKEY$`. By design: a key cannot be read without Enter unless the terminal is put into raw mode, which is a full-screen program's business. Use `github.com/charmbracelet/bubbletea` (every key arrives as a message; see `examples/edit`), or `INPUT$(1)` / `LINE INPUT` where waiting for Enter will do. |
+| `INKEY$` | the same | **Yes** | `""` when no key is waiting, else the key; an arrow or function key is `CHR$(0)` and its scan code (up is `CHR$(0) + "H"`), Enter is `CHR$(13)`, Backspace `CHR$(8)`. A program that uses it runs with the terminal reading single keys without echo (output and Ctrl+C are untouched), goes back to lines around `INPUT` and `LINE INPUT`, and restores the terminal however it ends — `END`, `SYSTEM`, `STOP`, running off the end, a panic, Ctrl+C. It needs no package: termios on Linux, macOS and the BSDs and the console mode on Windows, through the standard library. When input is not a terminal the keys are its bytes. A key sent as an escape sequence the PC keyboard had no code for arrives as `CHR$(27)`. `basic_inkey` (reads `basic_inkey.in`); the terminal modes were checked by hand under a pty |
 | `INPUT$(n)` | the same | **Different** | A terminal hands over a line at a time, so the n characters come once Enter is pressed (Enter itself is `CHR$(13)`); what is left of the line waits for the next `INPUT$`. `basic_devices` |
 
 ### Strings
@@ -519,6 +522,8 @@ functions.
 | `go_statements` | if, for, range over each kind (iterators included), switch, fallthrough, type switch, break and continue (plain and labelled), goto, scope |
 | `go_concurrency` | SPAWN, channels, directions, close, select, sync, atomic |
 | `go_packages` | imports (also blank and dot), the standard library, Go types, Go's named map types, callbacks, errors, unsafe |
+| `go_embed` | EMBEDDED into a STRING, BYTES and an embed.FS, by file, pattern and directory (embeds `embed_data/`) |
+| `go_cgo` | CGO … END CGO and IMPORT "C": C functions, types, strings, structs, #define (needs a C compiler; skipped without one) |
 | `basic_program_structure` | top-level start, line numbers (also on the lines that close blocks), labels, comments, colons, continuation, LET, CONST, DIM forms, suffixes |
 | `basic_arrays` | DIM, grids, LBOUND/UBOUND, REDIM, ERASE, arrays of records |
 | `basic_option_base` | OPTION BASE 1 |
@@ -539,6 +544,10 @@ functions.
 | `basic_errors` | ON ERROR GOTO, RESUME, RESUME NEXT, RESUME label, ERR, ERL, ERROR n, ON ERROR RESUME NEXT, ON ERROR GOTO 0 |
 | `basic_devices` | WRITE, LPRINT, POS, CSRLIN, WIDTH, VIEW PRINT, INPUT$(n), SLEEP, SHELL, ENVIRON, COMMAND$, FRE, CLEAR, TRON, old-style OPEN, NAME, KILL, CHDIR, FILES, metacommands (reads `basic_devices.in`) |
 | `basic_chain` | CHAIN |
+| `basic_implicit` | OPTION IMPLICIT: undeclared variables and arrays in a line-numbered listing, their types, DEFINT, scope, SHARED (reads `basic_implicit.in`) |
+| `basic_print_order` | POS(0) and CSRLIN inside the PRINT that moves them |
+| `basic_inkey` | INKEY$: keys, extended keys, alongside INPUT and LINE INPUT (reads `basic_inkey.in`) |
+| `basic_events` | ON TIMER, TIMER ON/OFF/STOP, ON KEY, KEY(n) ON/OFF, SLEEP cut short (reads `basic_events.in`) |
 
 To add a row: put the construct in the program for its area (or add a
 `go_*.dbas` / `basic_*.dbas`), run the test with `-update`, read the new

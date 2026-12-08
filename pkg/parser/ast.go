@@ -28,6 +28,17 @@ type Expression interface {
 // Program is the root node of the AST
 type Program struct {
 	Statements []Statement
+	// DefTypes records each DEFINT / DEFSTR ... statement in the order
+	// they were met, for the variables an OPTION IMPLICIT program never
+	// declares (see ImplicitTypeName).
+	DefTypes []DefTypeStep
+}
+
+// DefTypeStep is what the DEFtype statements had said, letter by letter, once
+// the one on Line had been read.
+type DefTypeStep struct {
+	Line  int
+	Types map[byte]string
 }
 
 func (p *Program) TokenLiteral() string {
@@ -243,6 +254,10 @@ type DimStatement struct {
 	// with Dims (which then holds the upper ones). It is nil when no bound
 	// was written with TO; an entry is nil for a bound written without it.
 	Lowers []Expression
+	// Embed holds the file patterns of `EMBEDDED name AS type FROM "path"`:
+	// a program-wide variable whose value is the contents of files, put
+	// into the program when it is built (Go's //go:embed).
+	Embed []string
 }
 
 // WithStatement represents `WITH expr ... END WITH`. Inside the body,

@@ -28,6 +28,10 @@ type OnGotoStatement struct {
 	Selector Expression
 	Labels   []string
 	IsGosub  bool
+	// Event is "TIMER" or "KEY" for an event trap -- ON TIMER(n) GOSUB
+	// label, ON KEY(n) GOSUB label -- and "" otherwise. Selector is then
+	// the n, and there is the one label.
+	Event string
 }
 
 func (s *OnGotoStatement) statementNode()       {}
@@ -37,7 +41,28 @@ func (s *OnGotoStatement) String() string {
 	if s.IsGosub {
 		verb = " GOSUB "
 	}
+	if s.Event != "" {
+		return "ON " + s.Event + "(" + s.Selector.String() + ")" + verb + strings.Join(s.Labels, ", ")
+	}
 	return "ON " + s.Selector.String() + verb + strings.Join(s.Labels, ", ")
+}
+
+// EventSwitchStatement is TIMER ON, TIMER OFF, TIMER STOP and the same for
+// KEY(n): it turns an event trap on, off, or holds its events back.
+type EventSwitchStatement struct {
+	Token lexer.Token
+	Event string     // "TIMER" or "KEY"
+	Key   Expression // the n of KEY(n); nil for TIMER
+	Mode  string     // "ON", "OFF" or "STOP"
+}
+
+func (s *EventSwitchStatement) statementNode()       {}
+func (s *EventSwitchStatement) TokenLiteral() string { return s.Token.Literal }
+func (s *EventSwitchStatement) String() string {
+	if s.Key != nil {
+		return s.Event + "(" + s.Key.String() + ") " + s.Mode
+	}
+	return s.Event + " " + s.Mode
 }
 
 // DataStatement is `DATA 1, 2, "three"`: values a later READ picks up.

@@ -243,12 +243,35 @@ func (p *Parser) parseOnStatement() Statement {
 		stmt.Classic = true
 		return stmt
 	}
-	// ON TIMER(n) GOSUB, ON KEY(n) GOSUB ...: event trapping.
-	for _, event := range []string{"TIMER", "KEY", "PEN", "PLAY", "STRIG", "COM", "UEVENT"} {
+	// ON TIMER(n) GOSUB label, ON KEY(n) GOSUB label: event trapping.
+	for _, event := range []string{"TIMER", "KEY"} {
+		if p.peekIsWord(event) && !p.userRoutines[event] {
+			p.nextToken()
+			if !p.expectPeek(lexer.TOKEN_LPAREN) {
+				return nil
+			}
+			stmt := &OnGotoStatement{Token: tok, IsGosub: true, Event: event}
+			p.nextToken()
+			if stmt.Selector = p.parseExpression(LOWEST); stmt.Selector == nil {
+				return nil
+			}
+			if !p.expectPeek(lexer.TOKEN_RPAREN) || !p.expectPeek(lexer.TOKEN_GOSUB) {
+				return nil
+			}
+			p.nextToken()
+			name, ok := p.parseLabelName()
+			if !ok {
+				return nil
+			}
+			stmt.Labels = []string{name}
+			return stmt
+		}
+	}
+	// The events of hardware a terminal does not have.
+	for _, event := range []string{"PEN", "PLAY", "STRIG", "COM", "UEVENT"} {
 		if p.peekIsWord(event) {
 			p.errorAt(p.peekToken, "ON "+event+" (event trapping) is not supported",
-				"a compiled program has no interpreter looking for events between statements; "+
-					"start a goroutine with SPAWN and wait in it with time.Sleep or a time.Ticker")
+				"the events that can be trapped are the clock and the keyboard: ON TIMER(n) GOSUB label, ON KEY(n) GOSUB label")
 			for !isStmtEnd(p.peekToken.Type) {
 				p.nextToken()
 			}
@@ -431,6 +454,10 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 		if name {
 			return p.parseSwapStatement(), true
 		}
+	case "EMBEDDED":
+		if name {
+			return p.parseEmbeddedStatement(), true
+		}
 	case "DATA":
 		if operand {
 			return p.parseDataStatement(), true
@@ -452,12 +479,13 @@ func (p *Parser) parseClassicStatement() (Statement, bool) {
 		// ON (expr) GOTO ...: a bracket could equally begin the arguments
 		// of a call to something named On, so try it as the statement and
 		// go back if it does not turn out to be one.
-		if p.peekTokenIs(lexer.TOKEN_LPAREN) {
+		if key := (tryKey{"on", p.curToken.Line, p.curToken.Column}); p.peekTokenIs(lexer.TOKEN_LPAREN) && !p.gaveUpTries[key] {
 			saved := p.snapshot()
 			if stmt := p.parseOnStatement(); stmt != nil && len(p.errors) == saved.errorCount {
 				return stmt, true
 			}
 			p.restore(saved)
+			p.triedAndFailed(key)
 		}
 	case "OPEN":
 		if operand {
@@ -632,6 +660,54 @@ type parserState struct {
 
 func (p *Parser) snapshot() parserState {
 	return parserState{lex: *p.l, cur: p.curToken, peek: p.peekToken, errorCount: len(p.errors), withDepth: len(p.withStack)}
+}
+
+// maxNesting is how deeply the parts of a program may be nested: blocks
+// inside blocks, brackets inside brackets, and the operators of one
+// expression, each of which nests what stands on its left. Nothing a person
+// writes comes near it. Without a limit a short file of nothing but opening
+// brackets, or one very long sum, overflows the stack of every tool that
+// walks the tree -- and a stack overflow cannot be recovered from: it would
+// take the editor's language server down with it.
+const maxNesting = 500
+
+// enter steps one level deeper. It reports false, having recorded an error
+// and skipped the rest of the file, when that is deeper than maxNesting;
+// the caller gives up what it was parsing. Every enter is paired with a
+// leave, whatever it reported.
+func (p *Parser) enter() bool {
+	p.depth++
+	if p.depth <= maxNesting {
+		return true
+	}
+	if !p.curTokenIs(lexer.TOKEN_EOF) {
+		p.errorAt(p.curToken, fmt.Sprintf("this is nested more than %d levels deep", maxNesting),
+			"split the expression over several statements, or move the inner blocks into a SUB of their own")
+		for !p.curTokenIs(lexer.TOKEN_EOF) {
+			p.nextToken()
+		}
+	}
+	return false
+}
+
+func (p *Parser) leave(levels int) { p.depth -= levels }
+
+// tryKey names one place in the source where one kind of statement or
+// literal was tried.
+type tryKey struct {
+	what         string
+	line, column int
+}
+
+// triedAndFailed records that what was tried at key is not there, so that
+// it is not tried again when the same text is parsed a second time. Without
+// it, tries nested inside each other each double the work of the one
+// around them.
+func (p *Parser) triedAndFailed(key tryKey) {
+	if p.gaveUpTries == nil {
+		p.gaveUpTries = map[tryKey]bool{}
+	}
+	p.gaveUpTries[key] = true
 }
 
 func (p *Parser) restore(s parserState) {
@@ -1224,7 +1300,7 @@ func (p *Parser) WrapTopLevel(program *Program) {
 				hasMain = true
 			}
 		case *ImportStatement, *ConstStatement, *TypeStatement, *InterfaceStatement,
-			*EnumStatement, *FunctionStatement, *MethodStatement, *OptionStatement,
+			*EnumStatement, *FunctionStatement, *MethodStatement, *OptionStatement, *CgoStatement,
 			*SharedStatement, *DimStatement, *DataStatement:
 		case *BlockStatement:
 			if len(s.Statements) > 0 {
@@ -1255,9 +1331,13 @@ func (p *Parser) WrapTopLevel(program *Program) {
 		switch s := st.(type) {
 		case *ImportStatement, *ConstStatement, *TypeStatement, *InterfaceStatement,
 			*EnumStatement, *SubStatement, *FunctionStatement, *MethodStatement,
-			*OptionStatement, *SharedStatement:
+			*OptionStatement, *SharedStatement, *CgoStatement:
 			decls = append(decls, st)
 		case *DimStatement:
+			if len(s.Embed) > 0 {
+				decls = append(decls, st) // filled in when the program is built
+				continue
+			}
 			s.Global = true
 			main.Body.Statements = append(main.Body.Statements, st)
 		default:
@@ -1407,38 +1487,68 @@ func (p *Parser) parseCompositeElements(lit *CompositeLiteral, first Expression)
 // tryArrayLiteral parses [3]INTEGER{...} or [...]INTEGER{...}. The current
 // token is the opening bracket. If what follows is not such a literal --
 // [a, b] is a list of values -- nothing is consumed and nil is returned.
-func (p *Parser) tryArrayLiteral(start lexer.Token) Expression {
-	saved := p.snapshot()
+func (p *Parser) tryArrayLiteral(start lexer.Token) (lit Expression, first Expression, haveFirst bool) {
 	spec := &TypeSpec{Token: start, IsArray: true}
 	if p.peekTokenIs(lexer.TOKEN_ELLIPSIS) {
+		saved := p.snapshot()
 		p.nextToken()
 		spec.AutoLen = true
-	} else {
-		p.nextToken()
-		spec.ArraySize = p.parseExpression(LOWEST)
-	}
-	if spec.ArraySize == nil && !spec.AutoLen || !p.peekTokenIs(lexer.TOKEN_RBRACKET) {
+		if !p.peekTokenIs(lexer.TOKEN_RBRACKET) {
+			p.restore(saved)
+			return nil, nil, false
+		}
+		if lit, is := p.arrayLiteralRest(start, spec); is {
+			return lit, nil, false
+		}
 		p.restore(saved)
-		return nil
+		return nil, nil, false
 	}
+	// Either way the bracket is followed by an expression: the length of
+	// the array, or the first value of a list. It is parsed once and kept.
+	// (Parsing it, going back and parsing it again doubled the work at
+	// every level of [[[[ ... ]]]], which no file is too short to hang on.)
+	p.nextToken()
+	first = p.parseExpression(LOWEST)
+	if first == nil || !p.peekTokenIs(lexer.TOKEN_RBRACKET) {
+		return nil, first, true
+	}
+	key := tryKey{"array", p.peekToken.Line, p.peekToken.Column}
+	if p.gaveUpTries[key] {
+		return nil, first, true
+	}
+	saved := p.snapshot()
+	spec.ArraySize = first
+	if lit, is := p.arrayLiteralRest(start, spec); is {
+		return lit, nil, false
+	}
+	p.restore(saved)
+	p.triedAndFailed(key)
+	return nil, first, true
+}
+
+// arrayLiteralRest parses what follows the length in [3]INTEGER{1, 2, 3}:
+// the next token is the closing bracket. It reports false if what follows
+// is not the type and the brace of an array literal; the caller then goes
+// back. Once the brace is there it is an array literal, well formed or not
+// (nil if not).
+func (p *Parser) arrayLiteralRest(start lexer.Token, spec *TypeSpec) (Expression, bool) {
+	errorCount := len(p.errors)
 	p.nextToken() // ]
 	if !p.peekStartsType() {
-		p.restore(saved)
-		return nil
+		return nil, false
 	}
 	p.nextToken()
 	spec.ElementType = p.parseTypeSpec()
-	if spec.ElementType == nil || len(p.errors) != saved.errorCount || !p.peekTokenIs(lexer.TOKEN_LBRACE) {
-		p.restore(saved)
-		return nil
+	if spec.ElementType == nil || len(p.errors) != errorCount || !p.peekTokenIs(lexer.TOKEN_LBRACE) {
+		return nil, false
 	}
 	spec.Name = "[]" + spec.ElementType.Name
 	p.nextToken()
 	lit := &CompositeLiteral{Token: start, Type: spec}
 	if !p.parseCompositeElements(lit, nil) {
-		return nil
+		return nil, true
 	}
-	return lit
+	return lit, true
 }
 
 // structTypeAhead reports whether the TYPE{ at the current token begins a

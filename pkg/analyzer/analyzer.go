@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/zditech/dbasic/pkg/lexer"
 	"github.com/zditech/dbasic/pkg/parser"
 )
 
@@ -51,6 +52,11 @@ type Analyzer struct {
 	// said holds the messages already reported, for the checks that are
 	// reached more than once for the same piece of source.
 	said map[string]bool
+
+	// implicit is set by OPTION IMPLICIT, and home is then the routine
+	// whose undeclared names become its variables (analyzer_implicit.go).
+	implicit bool
+	home     *implicitHome
 }
 
 // New creates a new Analyzer
@@ -466,6 +472,13 @@ func (a *Analyzer) Analyze(program *parser.Program) (*SymbolTable, []string) {
 		}
 	})
 
+	// OPTION IMPLICIT: the first use of a name declares it.
+	a.guarded(func() {
+		if a.implicit = a.optionImplicit(program); a.implicit {
+			a.declareSharedImplicits(program)
+		}
+	})
+
 	// Fifth pass: analyze all statements
 	each(a.analyzeStatement)
 
@@ -515,7 +528,7 @@ func (a *Analyzer) errorWithHint(line int, format string, hint string, args ...i
 		sb.WriteString(fmt.Sprintf("semantic error at line %d: %s\n", line, msg))
 
 		// Show source line with context
-		sourceLine := a.getSourceLine(line)
+		sourceLine, _ := lexer.Excerpt(a.getSourceLine(line), 0)
 		if sourceLine != "" {
 			sb.WriteString(fmt.Sprintf("  %d | %s\n", line, sourceLine))
 		}
@@ -958,7 +971,23 @@ func (a *Analyzer) analyzeStatement(stmt parser.Statement) {
 		// Labels are checked for the routine as a whole (checkLabels).
 	case *parser.OnGotoStatement:
 		if t := a.analyzeExpression(s.Selector); !t.IsNumeric() && t.Kind != TypeAny {
-			a.error(s.Token.Line, "ON ... GOTO/GOSUB needs a number to choose by, got %s", t.String())
+			if s.Event != "" {
+				a.error(s.Token.Line, "ON %s(n) needs a number, got %s", s.Event, t.String())
+			} else {
+				a.error(s.Token.Line, "ON ... GOTO/GOSUB needs a number to choose by, got %s", t.String())
+			}
+		}
+		if s.Event != "" {
+			a.checkEvent(s.Token.Line, s.Event, s.Selector)
+		}
+	case *parser.CgoStatement:
+		a.analyzeCgo(s)
+	case *parser.EventSwitchStatement:
+		if s.Key != nil {
+			if t := a.analyzeExpression(s.Key); !t.IsNumeric() && t.Kind != TypeAny {
+				a.error(s.Token.Line, "KEY(n) needs a number, got %s", t.String())
+			}
+			a.checkEvent(s.Token.Line, s.Event, s.Key)
 		}
 	case *parser.DataStatement:
 		for _, v := range s.Values {
@@ -1029,6 +1058,9 @@ func (a *Analyzer) withTypeParams(params []*parser.TypeParam, body func()) {
 }
 
 func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
+	if len(stmt.Embed) > 0 && stmt.Type != nil {
+		a.analyzeEmbedded(stmt)
+	}
 	for _, d := range stmt.Dims {
 		if t := a.analyzeExpression(d); !t.IsNumeric() && t.Kind != TypeAny {
 			a.error(stmt.Token.Line, "the size of %s must be a number, got %s", stmt.Name.Value, t.String())
@@ -1102,6 +1134,12 @@ func (a *Analyzer) analyzeDimStatement(stmt *parser.DimStatement) {
 func (a *Analyzer) analyzeLetStatement(stmt *parser.LetStatement) {
 	// Infer type from the value expression
 	valueType := a.analyzeExpression(stmt.Value)
+
+	// OPTION IMPLICIT: LET is an assignment and nothing more, so a name it
+	// is the first to mention is typed as any undeclared name is.
+	if a.resolveName(stmt.Name.Value) == nil {
+		a.implicitVariable(stmt.Name, 0)
+	}
 
 	// LET on a variable that already exists simply gives it a new value,
 	// which is all LET ever did in classic BASIC.
@@ -1350,7 +1388,7 @@ func (a *Analyzer) analyzeInputStatement(stmt *parser.InputStatement) {
 	}
 	for _, target := range targets {
 		// Check that the variable exists, and is something typing can fill.
-		if id, ok := target.(*parser.Identifier); ok && a.resolveName(id.Value) == nil {
+		if id, ok := target.(*parser.Identifier); ok && a.resolveName(id.Value) == nil && a.implicitVariable(id, 0) == nil {
 			a.errorWithHint(stmt.Token.Line, "undefined variable: %s",
 				"declare it first, for example: DIM "+id.Value+" AS STRING", id.Value)
 			continue
@@ -1408,6 +1446,9 @@ func (a *Analyzer) analyzeForStatement(stmt *parser.ForStatement) {
 	// to the block the FOR is written in, not to the loop: it is still there,
 	// holding its last value, after NEXT.
 	varType := IntegerType
+	if a.resolveName(stmt.Variable.Value) == nil {
+		a.implicitVariable(stmt.Variable, 0) // OPTION IMPLICIT: an ordinary undeclared variable
+	}
 	if existing := a.resolveName(stmt.Variable.Value); existing != nil &&
 		(existing.Kind == SymVariable || existing.Kind == SymParameter) && existing.Type != nil {
 		stmt.Variable.Value = existing.Name
@@ -1551,6 +1592,8 @@ func (a *Analyzer) analyzeSubStatement(stmt *parser.SubStatement) {
 		a.symbols.Define(sym)
 	}
 
+	defer a.inRoutine(stmt.Body, false)()
+
 	// A SUB has no return values: empty signature (so `RETURN x` errors).
 	a.withReturnTypes(nil, func() {
 		a.analyzeBlockStatement(stmt.Body)
@@ -1629,6 +1672,7 @@ func (a *Analyzer) analyzeFunctionStatement(stmt *parser.FunctionStatement) {
 		a.symbols.Define(&Symbol{Name: stmt.Name.Value, Kind: SymVariable, Type: rets[0], Node: stmt})
 	}
 
+	defer a.inRoutine(stmt.Body, strings.EqualFold(stmt.Token.Literal, "DEF"))()
 	a.withReturnTypes(rets, func() {
 		a.analyzeBlockStatement(stmt.Body)
 	})
@@ -1701,6 +1745,7 @@ func (a *Analyzer) analyzeMethodStatement(stmt *parser.MethodStatement) {
 	for _, rt := range stmt.ReturnTypes {
 		rets = append(rets, a.resolveTypeSpec(rt))
 	}
+	defer a.inRoutine(stmt.Body, false)()
 	a.withReturnTypes(rets, func() {
 		a.analyzeBlockStatement(stmt.Body)
 	})
@@ -2013,6 +2058,9 @@ func (a *Analyzer) analyzeIdentifier(ident *parser.Identifier) *Type {
 		// A classic name for a built-in: DATE$, TIME$ ...
 		sym = a.builtinBySuffix(ident.Value)
 		if sym == nil {
+			sym = a.implicitVariable(ident, 0)
+		}
+		if sym == nil {
 			if a.dotImport {
 				return AnyType // a name from the dot-imported package, perhaps
 			}
@@ -2313,6 +2361,15 @@ func (a *Analyzer) analyzeCallExpression(call *parser.CallExpression) *Type {
 			sym = a.builtinBySuffix(ident.Value)
 			if sym != nil {
 				ident.Value = sym.Name
+			}
+		}
+		// OPTION IMPLICIT: brackets after a name nothing declares make it
+		// an array with the classic bounds.
+		if sym == nil && len(call.Arguments) > 0 {
+			if sym = a.implicitVariable(ident, len(call.Arguments)); sym != nil {
+				call.IsIndex = true
+				a.info.ExprTypes[ident] = sym.Type
+				return a.subscriptType(call, sym.Type, sym.Name)
 			}
 		}
 		if sym != nil && sym.Builtin {

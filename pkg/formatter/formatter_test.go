@@ -395,3 +395,91 @@ func TestFormatClassicFormsNormalise(t *testing.T) {
 		}
 	}
 }
+
+// OPTION IMPLICIT, INKEY$, the event traps, EMBEDDED and a CGO block all
+// come through the formatter as they were written, and a second pass
+// changes nothing. The C inside a CGO block is not BASIC and is not touched.
+const lastRowForms = `OPTION IMPLICIT
+IMPORT "C"
+IMPORT "embed"
+
+CGO
+#include <stdio.h>
+/* it's C: an apostrophe, a "quote", if for while */
+static int   twice(int n){return 2*n;}   // spacing kept
+
+  #define DEEP 1
+END CGO
+
+EMBEDDED banner$ FROM "banner.txt"
+EMBEDDED logo AS BYTES FROM "img/logo.png"
+EMBEDDED site AS embed.FS FROM "static", "templates/*.html"
+
+ON TIMER(5) GOSUB Tick
+ON KEY(1) GOSUB Help
+TIMER ON
+KEY(1) ON
+KEY(11) STOP
+DO
+    k$ = INKEY$
+    IF k$ = CHR$(0) + "H" THEN PRINT "up"; POS(0)
+LOOP UNTIL k$ = "q"
+TIMER STOP
+TIMER OFF
+KEY(1) OFF
+END
+Tick:
+RETURN
+Help:
+RETURN
+`
+
+func TestFormatLastRowFormsSurvive(t *testing.T) {
+	got, err := Format(lastRowForms)
+	if err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	if got != lastRowForms {
+		gl, wl := strings.Split(got, "\n"), strings.Split(lastRowForms, "\n")
+		for i := 0; i < len(gl) && i < len(wl); i++ {
+			if gl[i] != wl[i] {
+				t.Errorf("line %d:\n got: %q\nwant: %q", i+1, gl[i], wl[i])
+			}
+		}
+		if len(gl) != len(wl) {
+			t.Errorf("got %d lines, want %d", len(gl), len(wl))
+		}
+	}
+	again, _ := Format(got)
+	if again != got {
+		t.Errorf("not idempotent:\nonce:\n%s\ntwice:\n%s", got, again)
+	}
+}
+
+func TestFormatLastRowFormsNormalise(t *testing.T) {
+	for in, want := range map[string]string{
+		"option   implicit":                  "OPTION implicit",
+		"on timer ( 2 ) gosub Tick":          "on timer(2) GOSUB Tick",
+		"embedded  x$  from  \"a.txt\"":      "embedded x$ FROM \"a.txt\"",
+		"key ( 1 )  on":                      "key(1) on",
+		"cgo = 5":                            "cgo = 5",
+		"  CGO  \nint  x ;\n  end   cgo  ":   "CGO\nint  x ;\nEND CGO",
+		"SUB Main()\ncgo\nEND SUB":           "SUB Main()\n    cgo\nEND SUB",
+		"cgo\nPRINT 1\n' no END CGO follows": "cgo\nPRINT 1\n' no END CGO follows",
+	} {
+		got, _ := Format(in + "\n")
+		if strings.TrimRight(got, "\n") != want {
+			t.Errorf("Format(%q) = %q, want %q", in, strings.TrimRight(got, "\n"), want)
+		}
+	}
+}
+
+// Blocks opened and never closed indent every later line one step more, so
+// the output used to grow as the square of the input.
+func TestUnclosedBlocksDoNotBlowUpTheOutput(t *testing.T) {
+	src := strings.Repeat("IF a THEN\n", 20000)
+	out, _ := Format(src)
+	if len(out) > 100*len(src) {
+		t.Errorf("%d bytes in, %d bytes out", len(src), len(out))
+	}
+}

@@ -23,23 +23,31 @@ var updateOutputs = flag.Bool("update", false, "rewrite testdata/run/*.out from 
 // including turning loose top-level statements into Main -- and returns the
 // generated Go along with every error reported on the way.
 func compileFull(src, name string) (string, []string) {
+	goCode, _, errs := compileProgram(src, name)
+	return goCode, errs
+}
+
+// compileProgram is compileFull that also returns the generator, which
+// knows what else the program needs in order to build: the files that go
+// beside its main.go, and the files it embeds.
+func compileProgram(src, name string) (string, *Generator, []string) {
 	p := parser.New(lexer.New(src))
 	program := p.ParseProgram()
 	p.WrapTopLevel(program)
 	if errs := p.Errors(); len(errs) > 0 {
-		return "", errs
+		return "", nil, errs
 	}
 	a := analyzer.New()
 	a.SetSource(src)
 	symbols, errs := a.Analyze(program)
 	if len(errs) > 0 {
-		return "", errs
+		return "", nil, errs
 	}
 	g := New(program, symbols)
 	g.SetTypeRegistry(a.TypeRegistry())
 	g.SetInfo(a.Info())
 	g.SetSourceFile(name)
-	return g.Generate(), nil
+	return g.Generate(), g, nil
 }
 
 // TestProgramsRun compiles each program in testdata/run all the way to a

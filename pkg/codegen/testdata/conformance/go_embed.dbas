@@ -1,0 +1,37 @@
+' Go conformance: //go:embed.
+'
+' EMBEDDED declares a program-wide variable whose value is the contents of
+' files, put into the program when it is built: the files are not needed
+' when it runs. A STRING or BYTES holds one file; an embed.FS holds any
+' number, and whole directories. Paths are relative to the program and stay
+' inside its directory.
+IMPORT "embed"
+IMPORT "io/fs"
+IMPORT "strings"
+
+EMBEDDED banner$ FROM "embed_data/banner.txt"
+EMBEDDED four AS BYTES FROM "embed_data/four.bin"
+EMBEDDED plain FROM "embed_data/pages/notes.txt"
+EMBEDDED pages AS embed.FS FROM "embed_data/pages/*.html"
+EMBEDDED tree AS embed.FS FROM "embed_data"
+
+SUB Main()
+    PRINT "string: "; strings.TrimSpace(banner$)
+    PRINT "bytes: "; LEN(four); " of them, the last "; four[3]
+    PRINT "no AS means STRING: "; strings.TrimSpace(plain)
+
+    DIM data AS BYTES, err AS ERROR
+    data, err = pages.ReadFile("embed_data/pages/index.html")
+    PRINT "embed.FS by pattern: "; strings.TrimSpace(STRING(data)); " "; err = NIL
+    data, err = pages.ReadFile("embed_data/pages/notes.txt")
+    PRINT "a file the pattern did not match is not there: "; err <> NIL
+
+    ' A directory is embedded with everything under it.
+    DIM entries AS []fs.DirEntry
+    entries, err = tree.ReadDir("embed_data/pages")
+    PRINT "embed.FS of a directory: "; LEN(entries); " entries in pages:";
+    FOR EACH e IN entries
+        PRINT " "; e.Name();
+    NEXT
+    PRINT
+END SUB

@@ -124,6 +124,10 @@ func (s *server) run(r *bufio.Reader) {
 	}
 }
 
+// maxMessageBytes is the largest message the server reads. A message holds
+// at most one whole document, and no source file is anywhere near it.
+const maxMessageBytes = 64 << 20
+
 // readMessage reads one LSP-framed JSON-RPC payload:
 //
 //	Content-Length: N\r\n
@@ -150,6 +154,11 @@ func readMessage(r *bufio.Reader) ([]byte, error) {
 	}
 	if contentLength < 0 {
 		return nil, fmt.Errorf("missing Content-Length header")
+	}
+	// The length is whatever the header says, and the buffer is made
+	// before a byte of the message has been read.
+	if contentLength > maxMessageBytes {
+		return nil, fmt.Errorf("Content-Length %d is more than the %d bytes a message may have", contentLength, maxMessageBytes)
 	}
 	buf := make([]byte, contentLength)
 	if _, err := io.ReadFull(r, buf); err != nil {

@@ -229,7 +229,40 @@ func (p *Parser) parseDefType(typeName string) Statement {
 		}
 		p.nextToken()
 	}
+	snapshot := make(map[byte]string, len(p.defTypes))
+	for c, name := range p.defTypes {
+		snapshot[c] = name
+	}
+	p.defSteps = append(p.defSteps, DefTypeStep{Line: tok.Line, Types: snapshot})
 	return &BlockStatement{Token: tok, Inline: true}
+}
+
+// ImplicitTypeName is the type of a variable that an OPTION IMPLICIT program
+// uses without declaring it: what its suffix says (name$ is a STRING), or
+// failing that what the last DEFINT / DEFSTR ... above its first use says
+// for its first letter, or failing both DOUBLE -- the type DBasic gives every
+// classic number that has no suffix.
+func ImplicitTypeName(program *Program, tok lexer.Token) string {
+	if t := suffixType(tok); t != nil {
+		return t.Name
+	}
+	if program == nil || tok.Literal == "" {
+		return "DOUBLE"
+	}
+	c := tok.Literal[0]
+	if c >= 'a' && c <= 'z' {
+		c -= 'a' - 'A'
+	}
+	name := "DOUBLE"
+	for _, step := range program.DefTypes {
+		if step.Line > tok.Line {
+			break
+		}
+		if t, ok := step.Types[c]; ok {
+			name = t
+		}
+	}
+	return name
 }
 
 // parseBounds parses the bounds of an array up to and including the closing
@@ -680,10 +713,77 @@ func (p *Parser) parseClassicStatement2(end, operand, name bool) (Statement, boo
 		}
 	case "TIMER":
 		if p.peekIsWord("ON") || p.peekIsWord("OFF") || p.peekIsWord("STOP") {
-			p.errorAt(tok, "TIMER "+strings.ToUpper(p.peekToken.Literal)+" (event trapping) is not supported",
-				"start a goroutine with SPAWN and wait in it with time.Sleep or a time.Ticker")
-			return p.skipStatement(tok), true
+			p.nextToken()
+			return &EventSwitchStatement{Token: tok, Event: "TIMER", Mode: strings.ToUpper(p.curToken.Literal)}, true
+		}
+	case "KEY":
+		// KEY(n) ON / OFF / STOP switches a key trap. KEY ON and KEY OFF,
+		// which showed and hid the function-key line at the bottom of the
+		// screen, are accepted: there is no such line.
+		if p.peekIsWord("ON") || p.peekIsWord("OFF") {
+			saved := p.snapshot()
+			p.nextToken()
+			if isStmtEnd(p.peekToken.Type) {
+				return &BlockStatement{Token: tok, Inline: true}, true
+			}
+			p.restore(saved)
+		}
+		if tried := (tryKey{"key", p.curToken.Line, p.curToken.Column}); p.peekTokenIs(lexer.TOKEN_LPAREN) && !p.gaveUpTries[tried] {
+			saved := p.snapshot()
+			p.nextToken()
+			p.nextToken()
+			key := p.parseExpression(LOWEST)
+			if key != nil && p.peekTokenIs(lexer.TOKEN_RPAREN) {
+				p.nextToken()
+				if p.peekIsWord("ON") || p.peekIsWord("OFF") || p.peekIsWord("STOP") {
+					p.nextToken()
+					return &EventSwitchStatement{Token: tok, Event: "KEY", Key: key,
+						Mode: strings.ToUpper(p.curToken.Literal)}, true
+				}
+			}
+			p.restore(saved)
+			p.triedAndFailed(tried)
 		}
 	}
 	return nil, false
+}
+
+// parseEmbeddedStatement parses the declaration of a variable that holds
+// the contents of files, put into the program when it is built:
+//
+//	EMBEDDED banner$ FROM "banner.txt"
+//	EMBEDDED logo AS BYTES FROM "logo.png"
+//	EMBEDDED site AS embed.FS FROM "static", "templates/*.html"
+//
+// It is Go's //go:embed. The word is EMBEDDED because EMBED already means
+// something else: a type placed inside another TYPE. With no AS the
+// variable is a STRING. The current token is the word EMBEDDED.
+func (p *Parser) parseEmbeddedStatement() Statement {
+	tok := p.curToken
+	tok.Type, tok.Literal = lexer.TOKEN_DIM, "DIM"
+	p.nextToken()
+	stmt := &DimStatement{Token: tok, Name: &Identifier{Token: p.curToken, Value: p.curToken.Literal}}
+	if p.peekTokenIs(lexer.TOKEN_AS) {
+		p.nextToken()
+		p.nextToken()
+		if stmt.Type = p.parseTypeSpec(); stmt.Type == nil {
+			return nil
+		}
+	} else if stmt.Type = suffixType(stmt.Name.Token); stmt.Type == nil {
+		stmt.Type = &TypeSpec{Token: stmt.Name.Token, Name: "STRING"}
+	}
+	if !p.expectPeek(lexer.TOKEN_FROM) {
+		return nil
+	}
+	for {
+		if !p.expectPeek(lexer.TOKEN_STRING) {
+			return nil
+		}
+		stmt.Embed = append(stmt.Embed, p.curToken.Literal)
+		if !p.peekTokenIs(lexer.TOKEN_COMMA) {
+			break
+		}
+		p.nextToken()
+	}
+	return stmt
 }

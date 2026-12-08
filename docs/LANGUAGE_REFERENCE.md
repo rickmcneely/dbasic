@@ -385,7 +385,8 @@ REDIM PRESERVE xs(8) AS INTEGER ' grow to 8, keep first 5 values
 
 | Pragma | Effect |
 |--------|--------|
-| `OPTION EXPLICIT` | Require DIM before use. DBasic always enforces this; the pragma is accepted as a no-op for QB compatibility. |
+| `OPTION EXPLICIT` | Require DIM before use. This is the default; the pragma is accepted for QB compatibility. |
+| `OPTION IMPLICIT` | A name first met without a declaration is a new variable. See [Undeclared variables](#undeclared-variables-option-implicit). Cannot be combined with `OPTION EXPLICIT`. |
 | `OPTION BASE 0` | Default; arrays/slices are 0-indexed. |
 | `OPTION BASE 1` | Rewrites every `xs[i]` access to `xs[i-1]` so user code can be 1-indexed. Don't combine with map-style indexing under OPTION BASE 1. |
 
@@ -3150,7 +3151,7 @@ pid, err = ShellStart("python -m http.server 8080")
 ## Keywords Reference
 
 ### Declaration Keywords
-`DIM`, `LET`, `CONST`, `TYPE`, `AS`, `EMBED`, `IMPLEMENTS`, `REDIM`, `PRESERVE`, `STATIC`, `SHARED`, `OPTION`, `EXPLICIT`, `BASE`, `INTERFACE`\*, `ENUM`\*, `DEF`\*
+`DIM`, `LET`, `CONST`, `TYPE`, `AS`, `EMBED`, `IMPLEMENTS`, `REDIM`, `PRESERVE`, `STATIC`, `SHARED`, `OPTION`, `EXPLICIT`, `BASE`; and, not reserved, `IMPLICIT` (after `OPTION`), `EMBEDDED`, `CGO`, `INTERFACE`\*, `ENUM`\*, `DEF`\*
 
 ### Data Type Keywords
 `INTEGER`, `LONG`, `SINGLE`, `DOUBLE`, `STRING`, `BOOLEAN`, `BYTES`, `BSTRING`, `JSON`, `POINTER`, `CHAN`, `MAP`, `ANY`, `ERROR`, and Go's `BYTE`, `RUNE`, `INT8`…`INT64`, `UINT`…`UINT64`, `FLOAT32`, `FLOAT64`, `COMPLEX64`, `COMPLEX128`
@@ -3179,6 +3180,130 @@ pid, err = ShellStart("python -m http.server 8080")
 \* Recognised only where it begins a statement (or in its one fixed place),
 and otherwise free to use as a name. See
 [Reserved Words as Names](#reserved-words-as-names).
+
+---
+
+## Undeclared Variables (OPTION IMPLICIT)
+
+By default every variable is declared, and a misspelt name is an error. A
+listing from the days when nobody declared anything says so at the top:
+
+```basic
+OPTION IMPLICIT
+10 INPUT "HOW MANY"; N
+20 FOR I = 1 TO N
+30 INPUT "NAME, MARK"; N$(I), M(I)
+40 T = T + M(I)
+50 NEXT I
+60 PRINT "AVERAGE: "; T / N
+```
+
+From then on a name first met without a declaration is a variable:
+
+- **Its type** is what its suffix says — `A$` a STRING, `N%` an INTEGER,
+  `B&` a LONG, `X!` a SINGLE, `D#` a DOUBLE; failing that, what a `DEFINT` /
+  `DEFSTR` … statement above its first use says for its first letter;
+  failing both, DOUBLE, the type DBasic gives every classic number without a
+  suffix (so `F = 7 : PRINT F / 2` shows 3.5). It starts at zero, or empty.
+- **An array** used without `DIM` — `M(I) = 5` — has subscripts 0 to 10 in
+  each direction (1 to 10 under `OPTION BASE 1`), as in QBasic.
+- **Scope** is QBasic's: the main program has its variables and each SUB and
+  FUNCTION its own, new on every call. A name listed in a `SHARED`
+  statement is the whole program's, and so is any name a `DEF FN` uses that
+  is not one of its parameters.
+- `LET X = 5` and the counter of `FOR I = …` create their variables by the
+  same rule (without the option, `LET` and `FOR` take the type from the
+  value).
+- A subscript held in a fractional variable is rounded to a whole number.
+
+What is given up is the check that makes the default worth having: under
+`OPTION IMPLICIT`, `TOTAL = TOTL + 1` compiles, and adds one to a new
+variable. Brackets after an unknown name make it an array, so a call to a
+function that does not exist is reported only when it has no arguments.
+Parameters of a SUB or FUNCTION still need their types.
+
+---
+
+## Keys and Events
+
+### INKEY$
+
+`INKEY$` gives the key that has been pressed, or `""` when none has. It
+never waits.
+
+```basic
+DO
+    k$ = INKEY$
+LOOP WHILE k$ = ""
+IF k$ = CHR$(0) + "H" THEN PRINT "up"
+```
+
+- An ordinary key is its character; Enter is `CHR$(13)`, Backspace
+  `CHR$(8)`, Esc `CHR$(27)`.
+- An arrow or function key is two characters, `CHR$(0)` and then the scan
+  code it had on the PC: up `"H"` (72), down `"P"` (80), left `"K"` (75),
+  right `"M"` (77), Home 71, End 79, PgUp 73, PgDn 81, Ins 82, Del 83, F1 to
+  F10 59 to 68, F11 133, F12 134.
+- A program that uses `INKEY$` runs with the terminal handing over single
+  keys, unechoed. Output is not affected, and Ctrl+C still stops the
+  program. Around `INPUT` and `LINE INPUT` the terminal goes back to lines,
+  with echo and editing. However the program ends — `END`, `SYSTEM`,
+  `STOP`, `Exit(n)`, running off the end, a panic, Ctrl+C — the terminal is
+  put back as it was found. (A program that calls Go's `os.Exit` itself
+  skips that; use `END` or `Exit(n)`.)
+- Nothing is downloaded for it: the terminal is set through the standard
+  library (termios on Linux, macOS and the BSDs; the console mode on
+  Windows). The generated program has a small extra Go file per system for
+  this, which `dbasic build` and `dbasic run` write for you;
+  `dbasic emit -o DIR` writes them beside `main.go`.
+- When input is not a terminal — a pipe, a file — the keys are its bytes.
+
+### ON TIMER and ON KEY
+
+```basic
+ON TIMER(1) GOSUB Tick        ' every second
+ON KEY(1) GOSUB Help          ' F1
+TIMER ON
+KEY(1) ON
+DO
+    ' ... the program gets on with its work ...
+LOOP UNTIL INKEY$ = "q"
+END
+
+Tick:
+    LOCATE 1, 70 : PRINT TIME$
+    RETURN
+Help:
+    PRINT "Press q to quit"
+    RETURN
+```
+
+`ON TIMER(n) GOSUB label` names the subroutine to run every `n` seconds and
+`ON KEY(n) GOSUB label` the one for a key: 1 to 10 are F1 to F10; 11, 12, 13
+and 14 the up, left, right and down arrows; 30 and 31 F11 and F12. Nothing
+happens until the trap is switched on:
+
+| Statement | Effect |
+|-----------|--------|
+| `TIMER ON`, `KEY(n) ON` | Events run their subroutine. |
+| `TIMER STOP`, `KEY(n) STOP` | Events are held back — one is remembered — and delivered at the next `ON`. |
+| `TIMER OFF`, `KEY(n) OFF` | Events are forgotten. A key goes to `INKEY$` again. |
+
+As in QuickBASIC the program looks for events **between its statements**:
+the subroutine runs there, in the middle of whatever was going on, and
+`RETURN` goes back to it. It runs on the program's main goroutine, and
+never while another handler is running. The cost is one flag read before
+each statement, and only programs that trap events pay it.
+
+- `n` in `ON TIMER(n)` may be a fraction (`ON TIMER(0.1)`).
+- `SLEEP n` ends early when an event arrives.
+- An event waits while the program is inside `INPUT`, or inside one long
+  call into a Go package: there are no statements to look between.
+- The label is at the outer level of its routine, as for any `GOSUB`.
+- A trapped key does not reach `INKEY$`.
+- `KEY ON` and `KEY OFF`, which showed the function-key line, do nothing.
+- The events of hardware a terminal lacks — `ON PEN`, `ON STRIG`, `ON COM`,
+  `ON PLAY` — are refused.
 
 ---
 
@@ -3289,6 +3414,8 @@ DBasic already. What carries over:
 - `DEF FN` on one line or up to `END DEF`, `SWAP`, `RANDOMIZE TIMER`, `RND`, `TIMER`, `CLS`, `LOCATE`, `COLOR`, `BEEP`, `SLEEP`
 - `WRITE`, `LPRINT`, `POS(0)`, `CSRLIN`, `WIDTH`, `VIEW PRINT`, `INPUT$(n)`
 - `ON ERROR GOTO`, `RESUME`, `RESUME NEXT`, `RESUME label`, `ERR`, `ERL`, `ERROR n`
+- `INKEY$`; `ON TIMER(n) GOSUB`, `TIMER ON/OFF/STOP`; `ON KEY(n) GOSUB`, `KEY(n) ON/OFF/STOP`
+- Variables that are never declared, in a program that begins `OPTION IMPLICIT`
 - `MOD` on fractions, `EQV`, `IMP`, the `MID$(...) =` statement, `NEXT j, i`
 - `SHELL`, `ENVIRON`, `COMMAND$`, `CHAIN`; `CLEAR`, `TRON`, `TROFF` and `FRE` (accepted)
 - `'$INCLUDE: 'file'`, `'$DYNAMIC`, `'$STATIC`
@@ -3302,15 +3429,16 @@ What is different, and why:
 
 | Classic BASIC | DBasic |
 |---------------|--------|
-| A variable springs into being when first mentioned | Every variable is declared with `DIM` (or `LET`). A misspelt name is an error, not a new variable holding zero. |
+| A variable springs into being when first mentioned | Only in a program that says `OPTION IMPLICIT` (see [Undeclared Variables](#undeclared-variables-option-implicit)). Otherwise every variable is declared with `DIM` (or `LET`): a misspelt name is an error, not a new variable holding zero. |
 | `/` always gives a fraction | `/` between two whole numbers gives a whole number (`7 / 2` is 3). Write a fraction on either side — `7 / 2.0`, `n / 2.0` — or `DOUBLE(a) / b`. |
 | `AND`, `OR`, `NOT`, `EQV`, `IMP` work bit by bit on numbers | They are logical: a number counts as true if it is not zero. For bits use `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitAndNot`. |
 | `PRINT 5` shows ` 5 ` with spaces around it | Numbers print with no padding; put the spaces in your strings. |
 | `GOSUB` routines can sit anywhere | A subroutine's label must be at the outer level of its routine (see [GOTO, GOSUB and line numbers](#goto-gosub-and-line-numbers)). |
 | `GOTO` can jump into a loop | `GOTO` can leave a block but not enter one. |
 | `ON ERROR GOTO` traps any run-time error | It traps the errors of whole statements — a missing file, a division by zero, a subscript out of range, `ERROR n` — but not one in the condition of an IF or a loop; and the handler's label sits at the outer level of its routine. See [Run-time Errors](#run-time-errors-on-error-goto-and-resume). New code checks the `ERROR` a call hands back instead. |
-| `INKEY$`, `SCREEN`, `PSET`, `LINE`, `PLAY` | Not built in. For single keypresses and full-screen text use the Charm packages (`examples/DBtui`); for graphics and sound, Ebitengine (`examples/games`). |
-| `ON TIMER`, `ON KEY` and the other event traps | Not supported: there is no interpreter looking for events between statements. Start a goroutine with `SPAWN` and wait in it with `time.Sleep` or a `time.Ticker`. |
+| `SCREEN`, `PSET`, `LINE`, `CIRCLE`, `SOUND`, `PLAY` | Not built in: a terminal has no pixels and no speaker. For graphics and sound use Ebitengine (`examples/games`); for full-screen text, the Charm packages (`examples/DBtui`). |
+| `ON PEN`, `ON STRIG`, `ON COM`, `ON PLAY` | Not supported. The clock and the keyboard can be trapped: see [ON TIMER and ON KEY](#on-timer-and-on-key). |
+| `PRINT` shows each item before working out the next | So it does for `POS(0)`, `CSRLIN` and `INKEY$`: `PRINT "abc"; POS(0)` shows 4. A FUNCTION of your own that prints is still called before the line it is in appears. |
 | `PEEK`, `POKE`, `DEF SEG`, `VARPTR`, `CALL ABSOLUTE` | Not supported: a Go program has no flat memory to address. Use `BYTES` for bytes and `@x` / `POINTER TO` for pointers. |
 | `LPRINT` prints on the printer | It writes to standard error. |
 | `SLEEP` and `INPUT$(1)` take a single keypress | They wait for Enter, since a terminal sends a line at a time. |
@@ -3361,6 +3489,7 @@ dbasic run program.dbas -- notes.txt --verbose   # arguments for the program go 
 
 # Output generated Go code
 dbasic emit program.dbas
+dbasic emit -o outdir program.dbas   # main.go and any files it needs beside it, into outdir
 
 # Check for errors only
 dbasic check program.dbas
@@ -3393,6 +3522,95 @@ dbasic version
 # Show help
 dbasic help
 ```
+
+Limits the compiler sets so that a damaged or hostile file cannot hang or
+crash it: an expression, type or block nested more than 500 levels deep is
+an error; an error message shows at most 240 characters of its source line;
+`dbasic fmt` indents at most 100 levels; an `EMBEDDED` pattern may name at
+most 100,000 files and directories. No real program comes near any of them.
+
+### Embedding Files (`EMBEDDED`)
+
+`EMBEDDED` declares a program-wide variable whose value is the contents of
+files, put into the program when it is built. It is Go's `//go:embed`; the
+files are not needed when the program runs.
+
+```basic
+IMPORT "embed"
+
+EMBEDDED banner$ FROM "banner.txt"                           ' a STRING
+EMBEDDED logo AS BYTES FROM "img/logo.png"                   ' the bytes
+EMBEDDED site AS embed.FS FROM "static", "templates/*.html"  ' files and directories
+
+SUB Main()
+    PRINT banner$
+    DIM page AS BYTES, err AS ERROR
+    page, err = site.ReadFile("static/index.html")
+END SUB
+```
+
+- With no `AS` the variable is a STRING. A STRING or BYTES holds exactly one
+  file. An `embed.FS` (which needs `IMPORT "embed"`) holds any number: each
+  path names a file, a directory with everything under it, or a pattern
+  with `*`, `?` and `[ ]`. Inside the `embed.FS` a file keeps its path.
+- It is written at the top level, outside any SUB or FUNCTION.
+- **Paths are relative to the program** — the `.dbas` file given to
+  `dbasic` — with `/` between the parts, and are **confined to its
+  directory**, as `INCLUDE` is: no absolute path, no `..`, and a symbolic
+  link that leads outside is refused (`escapes the project directory`)
+  unless `--allow-external-includes` is given. A `.go` file or a `go.mod`
+  in the project's top directory cannot be embedded, since copied beside the
+  generated Go it would be built into the program; keep such files in a
+  subdirectory.
+- The word is `EMBEDDED` because `EMBED` already means something else:
+  placing a type inside a `TYPE`. It is not reserved.
+
+The other `//go:` directives have no spelling. `//go:build` is not needed —
+a program is one file, and `dbasic build --target os/arch` picks the system;
+`//go:generate` belongs to `go generate`, not to a program.
+
+### Calling C (`CGO`)
+
+C source goes between `CGO` and `END CGO`, and `IMPORT "C"` makes it visible
+as `C.name`, exactly as in Go:
+
+```basic
+CGO
+#include <stdlib.h>
+#include <string.h>
+static int add(int a, int b) { return a + b; }
+END CGO
+IMPORT "C"
+IMPORT "unsafe"
+
+SUB Main()
+    PRINT INTEGER(C.add(2, 3))
+    DIM cs = C.CString("hello")
+    DEFER C.free(unsafe.Pointer(cs))
+    PRINT INTEGER(C.strlen(cs)); " "; C.GoString(cs)
+END SUB
+```
+
+- The lines of the block are C, not BASIC, and are taken exactly as they
+  stand: an apostrophe there is a character constant, not a comment, and
+  `dbasic fmt` leaves them alone. `#cgo` lines (`#cgo LDFLAGS: -lm`) work as
+  they do in Go.
+- `CGO` is not a reserved word. It begins a block only when it stands alone
+  on its line and a line reading `END CGO` follows; the block is written at
+  the top level. Several blocks are joined in order.
+- C's types are Go's `C.int`, `C.double`, `C.point` …; convert at the
+  boundary (`INTEGER(C.add(2, 3))`, `C.int(n)`). DBasic does not look into
+  C, so nothing is converted for you.
+- **Building needs a C compiler** (gcc or clang) and cgo switched on. Where
+  either is missing `dbasic build` says so: `this program uses cgo … and no
+  C compiler was found`. A cross-build with `--target` is refused, since
+  those are made with cgo off.
+- **Trust.** The C is compiled when the program is built, and `#cgo` lines
+  pass flags to the C compiler: building a program with a CGO block runs
+  what the block says at build time, not only at run time. `dbasic check`,
+  `emit`, `fmt` and `doc` never compile it. In the generated Go the block is
+  a comment and cannot be anything else (see the README's Security / Trust
+  Model).
 
 ### Explicit Generic Instantiation
 

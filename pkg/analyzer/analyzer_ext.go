@@ -75,7 +75,8 @@ func ValidImportPath(path string) bool {
 			return false
 		}
 	}
-	return !strings.Contains(path, "..") && path[0] != '/' && path[len(path)-1] != '/'
+	// A leading - would make it an option of the go command it is handed to.
+	return !strings.Contains(path, "..") && path[0] != '/' && path[0] != '-' && path[len(path)-1] != '/'
 }
 
 // ValidModuleVersion reports whether a string is fit to be the version in
