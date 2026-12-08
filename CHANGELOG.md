@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 The *No* rows of `docs/CONFORMANCE.md` are worked through. The Go table goes
 from three to two (writing your own package, and the `//go:` directives

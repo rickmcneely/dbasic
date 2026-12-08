@@ -23,7 +23,7 @@ import (
 	"github.com/zditech/dbasic/pkg/preprocessor"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 var (
 	programArgs           []string // arguments for the program `dbasic run` starts

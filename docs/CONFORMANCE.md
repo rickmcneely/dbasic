@@ -26,7 +26,7 @@ GOWORK=off go test ./pkg/codegen -run TestConformance
 A handful of rows rest on a measurement outside the suite — because it needs
 the network, or is itself a failure — and each one says so.
 
-Measured against the compiler for version 0.4.0, with Go 1.24.
+Measured against the compiler for version 0.5.0, with Go 1.24.
 Two Go rows depend on the Go toolchain that does the build rather than on
 DBasic: ranging over an integer needs Go 1.22 and ranging over a function
 needs Go 1.23 (an older toolchain reports `cannot iterate over seq`). The
