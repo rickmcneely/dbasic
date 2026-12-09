@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0
+
+The language and compiler are unchanged from 0.5.0; this release is DBtui's.
+
+### DBtui
+
+- **Tools tab.** Components with no face, as VB6 had the Timer and Winsock
+  controls: Dialog, FileWatcher, HttpClient, NetCfg, Process, Settings,
+  TcpClient, TcpServer, Timer and UdpSocket. A tool goes on a form like a
+  widget, shows on the design canvas as a stamp (`◆ Timer timer1`) to select,
+  rename and set properties on, has events and helpers, and draws nothing at
+  run time. Demos: `examples/tools_demo`, `examples/netcfg_demo`.
+- **Extensions.** Users can add their own widgets and tools: a `.dbext`
+  manifest plus a `.dbas` template, managed with
+  `dbtui ext new|check|install|remove|list`. See `examples/DBtui/EXTENSIONS.md`
+  and `examples/ext_demo` (a Stepper widget and a Countdown tool).
+- The Widgets and Tools lists in the right pane show a vertical scrollbar
+  when they hold more than fits; both scroll with the mouse wheel (the Tools
+  list did not scroll at all) and with a click on the scrollbar.
+
 ## 0.5.0
 
 The *No* rows of `docs/CONFORMANCE.md` are worked through. The Go table goes

@@ -463,7 +463,7 @@ To build and install:
 cd vscode-dbasic
 npm install
 npx vsce package
-code --install-extension dbasic-0.5.0.vsix
+code --install-extension dbasic-0.6.0.vsix
 ```
 
 Make sure `dbasic-lsp` is on your PATH (`go install ./cmd/dbasic-lsp`), or set `dbasic.lspPath` in VS Code settings. Set `dbasic.lspEnabled` to `false` for grammar-only mode.

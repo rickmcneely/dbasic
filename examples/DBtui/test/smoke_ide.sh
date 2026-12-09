@@ -116,6 +116,21 @@ case_run "Tools tab lists the components with no face" "lclick:95.2,hold:0.5" \
 # the 9th row).
 case_run "a Tool clicked in the code editor asks for a form" "lclick:95.2,lclick:90.12,hold:0.5" \
     --want "Tools go on a form: open one with F7, then pick Timer"
+# On a short terminal (30 rows: 11 list rows) the Tools list overflows — 10
+# tools, a blank and the "open a form" hint — so it gets a scrollbar down its
+# right edge (column 99), and the wheel or a click on ▼ scrolls it.
+case_run "an overflowing Tools list has a scrollbar" "lclick:95.2,hold:0.5" --size 100x30 \
+    --want "▲│" --want "▼│" --want "◆ Dialog" --not "open a form with F7"
+case_run "the wheel scrolls the Tools list" "lclick:95.2,hold:0.3,wheeldown:80.8,wheeldown:80.8,hold:0.5" --size 100x30 \
+    --want "open a form with F7" --want "◆ UdpSocket" --not "◆ Dialog"
+case_run "▼ on the Tools scrollbar scrolls the list" "lclick:95.2,hold:0.3,lclick:99.14,hold:0.5" --size 100x30 \
+    --want "open a form with F7" --not "◆ Dialog"
+case_run "the wheel scrolls the Tools list back up" "lclick:95.2,hold:0.3,wheeldown:80.8,wheelup:80.8,hold:0.5" --size 100x30 \
+    --want "◆ Dialog" --not "open a form with F7"
+# The Widgets palette (form designer) has the same scrollbar.
+case_run "an overflowing Widgets palette has a scrollbar and scrolls" \
+    "ctrl+p,q,u,i,t,.,d,b,p,enter,hold:1.5,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,wheeldown:80.8,hold:0.5" --size 100x30 \
+    --want "+ Tree" --want "▲│" --want "▼│" --not "+ Button" --not "+ Label"
 # The shortcuts the tab used to hold are in the menus.
 case_run "View > Command Palette opens it" "alt+v,p,hold:0.5" \
     --want "File: New"

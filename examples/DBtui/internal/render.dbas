@@ -49,6 +49,30 @@ DIM apkLastW     AS INTEGER
 ' the render shows (no geometry guessing).
 DIM palLastVisible AS INTEGER
 
+' paneScrollbarCell — one cell of the vertical scrollbar drawn down the right
+' edge of the Widgets and Tools lists when they hold more rows than show:
+' ▲ on the first row, ▼ on the last, and between them a track (░) with a
+' thumb (█) whose size and place show which part of the list is in view.
+' row is 0-based, visible is the rows shown, total the rows there are,
+' offset the first row shown.
+FUNCTION paneScrollbarCell(row AS INTEGER, visible AS INTEGER, total AS INTEGER, offset AS INTEGER) AS STRING
+    DIM barStyle AS lipgloss.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(cBorder))
+    IF row = 0 THEN RETURN barStyle.Render("▲")
+    IF row = visible - 1 THEN RETURN barStyle.Render("▼")
+    DIM track AS INTEGER = visible - 2
+    IF track < 1 OR total <= visible THEN RETURN barStyle.Render("░")
+    ' Thumb length in proportion to the share of the list shown, at least 1.
+    DIM thumb AS INTEGER = track * visible / total
+    IF thumb < 1 THEN thumb = 1
+    IF thumb > track THEN thumb = track
+    ' Thumb start in proportion to how far down the list has scrolled.
+    DIM maxOff AS INTEGER = total - visible
+    DIM thumbTop AS INTEGER = 0
+    IF maxOff > 0 THEN thumbTop = (track - thumb) * offset / maxOff
+    IF row - 1 >= thumbTop AND row - 1 < thumbTop + thumb THEN RETURN barStyle.Render("█")
+    RETURN barStyle.Render("░")
+END FUNCTION
+
 ' Menu Editor hit zones — a table of clickable regions written by
 ' renderMenuEditor each frame (content-relative: one cell in from the
 ' rounded border at the stashed origin). Every interactive element (fields,
@@ -1153,38 +1177,52 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
         ' where tools go.
         DIM toolN AS INTEGER = toolKindCount()
         DIM onForm AS BOOLEAN = (m.ViewMode = "form")
+        ' The hint row counts as content, so it can be scrolled to as well.
+        DIM toolRows AS INTEGER = toolN
+        IF NOT onForm THEN toolRows = toolN + 2
+        palLastVisible = listVisible
+        DIM toolBar AS BOOLEAN = (toolRows > listVisible)
+        DIM toolTxtW AS INTEGER = listInnerW
+        IF toolBar THEN toolTxtW = listInnerW - 1
         FOR li = 0 TO listVisible - 1
+            DIM tki AS INTEGER = m.ToolScroll + li
             DIM toolTxt AS STRING = ""
-            IF li < toolN THEN toolTxt = toolRowText(li, listInnerW)
-            IF li = toolN + 1 AND NOT onForm THEN toolTxt = clipPropLine(" (open a form with F7 to add one)", listInnerW)
-            IF m.HoverY = listFirstY + li AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND li < toolN THEN
-                listLines = APPEND(listLines, listHoverStyle.Render(toolTxt))
+            IF tki < toolN THEN toolTxt = toolRowText(tki, toolTxtW)
+            IF tki = toolN + 1 AND NOT onForm THEN toolTxt = clipPropLine(" (open a form with F7 to add one)", toolTxtW)
+            DIM toolLine AS STRING
+            IF m.HoverY = listFirstY + li AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND tki < toolN THEN
+                toolLine = listHoverStyle.Width(toolTxtW).Render(toolTxt)
             ELSE
-                listLines = APPEND(listLines, listRowStyle.Render(toolTxt))
+                toolLine = listRowStyle.Width(toolTxtW).Render(toolTxt)
             END IF
+            IF toolBar THEN toolLine = toolLine + paneScrollbarCell(li, listVisible, toolRows, m.ToolScroll)
+            listLines = APPEND(listLines, toolLine)
         NEXT li
     ELSEIF m.ViewMode = "form" THEN
         ' Widgets palette: the alphabetical kind list, scrolled by
         ' m.PaletteScroll. listVisible rows shown starting at that offset; a
         ' leading ↑ / trailing ↓ marks more entries above / below.
         palLastVisible = listVisible
+        DIM palBar AS BOOLEAN = (formPaletteCount() > listVisible)
+        DIM palTxtW AS INTEGER = listInnerW
+        IF palBar THEN palTxtW = listInnerW - 1
         FOR li = 0 TO listVisible - 1
             DIM pki AS INTEGER = m.PaletteScroll + li
             DIM palTxt AS STRING = ""
             IF pki >= 0 AND pki < formPaletteCount() THEN
-                DIM palMark AS STRING = " + "
-                IF li = 0 AND m.PaletteScroll > 0 THEN palMark = " ↑ "
-                IF li = listVisible - 1 AND pki < formPaletteCount() - 1 THEN palMark = " ↓ "
-                palTxt = palMark + formKindByIdx(pki)
+                palTxt = " + " + formKindByIdx(pki)
                 ' An installed extension (extensions.dbas) is marked as one.
                 IF pki >= formBuiltinCount() THEN palTxt = palTxt + " ◇"
             END IF
             DIM prowY AS INTEGER = listFirstY + li
+            DIM palLine AS STRING
             IF m.HoverY = prowY AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND pki < formPaletteCount() THEN
-                listLines = APPEND(listLines, listHoverStyle.Render(palTxt))
+                palLine = listHoverStyle.Width(palTxtW).Render(palTxt)
             ELSE
-                listLines = APPEND(listLines, listRowStyle.Render(palTxt))
+                palLine = listRowStyle.Width(palTxtW).Render(palTxt)
             END IF
+            IF palBar THEN palLine = palLine + paneScrollbarCell(li, listVisible, formPaletteCount(), m.PaletteScroll)
+            listLines = APPEND(listLines, palLine)
         NEXT li
     ELSE
         ' Outline: the buffer's top-level declarations, and the names of

@@ -399,6 +399,7 @@ TYPE Model
     ' reachable when the list area is shorter than the kind count. Mouse wheel
     ' over the palette adjusts it; clamped to [0, count - visibleRows].
     DIM PaletteScroll AS INTEGER
+    DIM ToolScroll    AS INTEGER   ' first row shown in the Tools list
 
     ' --- File browser state (Open/Save/SaveAs/SaveForm) -------------
     ' When BrowseActive is TRUE every input event routes through the
@@ -665,6 +666,51 @@ END TYPE
 ' Adds the path if it isn't there yet; removes it if it is. The set
 ' is just a list because the typical number of expanded folders is
 ' tiny so a linear scan is fine.
+' rightListRows — how many rows the right pane's list holds: the Widgets
+' palette's kinds, or the Tools (plus the "open a form" hint and the blank
+' row above it when no form is open — the render shows both).
+FUNCTION rightListRows(m AS Model) AS INTEGER
+    IF m.RightTab = "tools" THEN
+        IF m.ViewMode = "form" THEN RETURN toolKindCount()
+        RETURN toolKindCount() + 2
+    END IF
+    RETURN formPaletteCount()
+END FUNCTION
+
+' scrollRightList — move the right pane's Widgets or Tools list so that row
+' `top` is the first shown, kept between the top and the last full page.
+SUB scrollRightList(m AS POINTER TO Model, top AS INTEGER)
+    DIM most AS INTEGER = rightListRows(^m) - palLastVisible
+    IF most < 0 THEN most = 0
+    IF top > most THEN top = most
+    IF top < 0 THEN top = 0
+    IF m.RightTab = "tools" THEN
+        m.ToolScroll = top
+    ELSE
+        m.PaletteScroll = top
+    END IF
+END SUB
+
+' rightListBarClick — a click at screen column x, list row `row` (0-based) of
+' `visible`: if the list has a scrollbar and the click is on it, scroll
+' (▲ / ▼ one row, the track a page toward the click) and say TRUE.
+FUNCTION rightListBarClick(m AS POINTER TO Model, x AS INTEGER, row AS INTEGER, visible AS INTEGER) AS BOOLEAN
+    IF rightListRows(^m) <= visible OR x <> m.Width - 2 THEN RETURN FALSE
+    DIM top AS INTEGER = m.PaletteScroll
+    IF m.RightTab = "tools" THEN top = m.ToolScroll
+    IF row = 0 THEN
+        top = top - 1
+    ELSEIF row = visible - 1 THEN
+        top = top + 1
+    ELSEIF row < visible / 2 THEN
+        top = top - (visible - 1)
+    ELSE
+        top = top + (visible - 1)
+    END IF
+    scrollRightList(m, top)
+    RETURN TRUE
+END FUNCTION
+
 SUB setExpanded(m AS POINTER TO Model, path AS STRING, on AS BOOLEAN)
     DIM newList AS []STRING
     DIM found   AS BOOLEAN = FALSE
@@ -2028,20 +2074,20 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
         invalidateEditorCache(@m)
         RETURN m, NIL
     END IF
-    ' Wheel over the right-pane Widgets palette scrolls the kind list, so
-    ' every alphabetical entry is reachable on a short pane. palLastVisible is
-    ' stashed by renderRightPane (exact rows shown) so the clamp matches.
-    IF mwOk AND mwMsg.X >= m.Width - m.RightW AND mwMsg.X < m.Width AND m.RightTab = "list" AND m.ViewMode = "form" THEN
-        DIM palMax AS INTEGER = formPaletteCount() - palLastVisible
-        IF palMax < 0 THEN palMax = 0
-        IF mwMsg.Button = tea.MouseWheelUp THEN
-            m.PaletteScroll = m.PaletteScroll - 1
-        ELSE
-            m.PaletteScroll = m.PaletteScroll + 1
+    ' Wheel over the right pane's Widgets or Tools list scrolls it, so every
+    ' entry is reachable on a short pane. palLastVisible is stashed by
+    ' renderRightPane (exact rows shown) so the clamp matches.
+    IF mwOk AND mwMsg.X >= m.Width - m.RightW AND mwMsg.X < m.Width AND mwMsg.Y >= 2 AND mwMsg.Y < 3 + palLastVisible + 1 THEN
+        DIM wheelBy AS INTEGER = 1
+        IF mwMsg.Button = tea.MouseWheelUp THEN wheelBy = -1
+        IF m.RightTab = "tools" THEN
+            scrollRightList(@m, m.ToolScroll + wheelBy)
+            RETURN m, NIL
         END IF
-        IF m.PaletteScroll < 0 THEN m.PaletteScroll = 0
-        IF m.PaletteScroll > palMax THEN m.PaletteScroll = palMax
-        RETURN m, NIL
+        IF m.RightTab = "list" AND m.ViewMode = "form" THEN
+            scrollRightList(@m, m.PaletteScroll + wheelBy)
+            RETURN m, NIL
+        END IF
     END IF
 
     ' --- Mouse release --------------------------------------------
@@ -2387,8 +2433,12 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             IF m.BottomVisible THEN tlBot = effBottomH(m)
             DIM tlBodyH AS INTEGER = m.Height - 2 - tlBot
             IF tlBodyH < 4 THEN tlBodyH = 4
-            DIM tlRow AS INTEGER = mcMsg.Y - 3
-            IF tlRow < (tlBodyH - 1) / 2 - 2 AND tlRow < toolKindCount() THEN
+            DIM tlVis AS INTEGER = (tlBodyH - 1) / 2 - 2
+            DIM tlRel AS INTEGER = mcMsg.Y - 3
+            ' A click on the scrollbar column scrolls the list.
+            IF tlRel < tlVis AND rightListBarClick(@m, mcMsg.X, tlRel, tlVis) THEN RETURN m, NIL
+            DIM tlRow AS INTEGER = m.ToolScroll + tlRel
+            IF tlRel < tlVis AND tlRow < toolKindCount() THEN
                 IF m.ViewMode <> "form" THEN
                     m.Status = "Tools go on a form: open one with F7, then pick " + toolKindByIdx(tlRow)
                     RETURN m, NIL
@@ -2497,6 +2547,8 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             ' (formPaletteCount, since INCLUDEd CONSTs aren't visible to this
             ' module). Was hard-capped at 9, which silently ignored clicks on
             ' every kind past ScrollBar (incl. Menubar) — now all kinds add.
+            ' A click on the scrollbar column scrolls the list.
+            IF pRelRow >= 0 AND pRelRow < pListH - 2 AND rightListBarClick(@m, mcMsg.X, pRelRow, pListH - 2) THEN RETURN m, NIL
             DIM pKind AS INTEGER = m.PaletteScroll + pRelRow
             IF pRelRow >= 0 AND pRelRow < pListH - 2 AND pKind < formPaletteCount() THEN
                 ' Safety net: ViewMode might be "form" while the

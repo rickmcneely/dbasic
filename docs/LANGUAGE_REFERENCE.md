@@ -1,6 +1,6 @@
 # DBasic Language Reference
 
-**Version 0.5.0**
+**Version 0.6.0**
 
 DBasic is a modern BASIC dialect that compiles to Go. It combines familiar BASIC syntax with Go's powerful type system, concurrency features, and package ecosystem.
 
