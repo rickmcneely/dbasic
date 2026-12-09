@@ -1,0 +1,946 @@
+' =========================================================================
+' extensions.dbas — widgets and tools written by users.
+'
+' DBtui's own widgets and tools are compiled into it. An EXTENSION is one
+' a user writes and installs without rebuilding DBtui: a folder holding
+'
+'   <Kind>.dbext   a JSON manifest: the kind's name, whether it is a
+'                  widget or a tool, its properties, its events, the Go
+'                  packages it imports, its design-time look
+'   <Kind>.dbas    a template: DBasic code with placeholders ($N for the
+'                  instance's name, $P_<Key> for a property, $TEXT for a
+'                  widget's Text), copied into every program that uses it
+'
+' Extensions are read when DBtui starts, from the user's extension folder
+' (extUserDir: ~/.config/dbtui/extensions on Linux, or $DBTUI_EXTENSIONS)
+' and from ./extensions; opening or generating a project also reads the
+' extensions/ folder beside its .dbproj. A project's own extension wins
+' over a user-wide one of the same Kind. The generated program carries the
+' template's code, so it builds and runs with no extension installed.
+'
+' Once loaded, an extension kind takes the same paths as a built-in one:
+'   a tool        joins toolKindByIdx (the Tools tab) and is a code Tool
+'                 (isCodeTool), so the Properties panel, the event popup,
+'                 the stubs and toolsEmitRuntime all handle it;
+'   a widget      joins formKindByIdx (the Widgets tab), is drawn on the
+'                 canvas from its Preview, sized and moved like any widget,
+'                 and generated through extEmitLayer / extEmitKey /
+'                 extEmitClick (form.dbas) plus its template code.
+'
+' The template's contract (the user-facing description is EXTENSIONS.md):
+'   FUNCTION $N_Render(w AS INTEGER, h AS INTEGER, focused AS BOOLEAN) AS STRING
+'                         a widget's contents, every frame (required)
+'   SUB $N_Key(key AS STRING)      a key while the widget has the focus
+'   SUB $N_Click(x AS INTEGER, y AS INTEGER)   a left click, widget-local
+'   SUB $N_Start()       when the program starts (tools: start working)
+'   SUB $N_Stop()        when it ends
+'   and an event is raised by calling $N_<Event>(args): the program's own
+'   SUB when it has one, else an empty SUB the generator supplies.
+' =========================================================================
+
+' ExtPropDef — a property as the manifest writes it.
+TYPE ExtPropDef
+    Key     AS STRING
+    Label   AS STRING
+    Prompt  AS STRING
+    Kind    AS STRING       ' text, int, bool or enum
+    Options AS []STRING     ' enum: the choices
+    Default AS STRING
+END TYPE
+
+' ExtEventDef — an event: its name, its parameters as DBasic writes them
+' ("value AS INTEGER, text AS STRING") and the comment for its stub.
+TYPE ExtEventDef
+    Name   AS STRING
+    Params AS STRING
+    Note   AS STRING
+END TYPE
+
+' ExtManifest — the .dbext file.
+TYPE ExtManifest
+    Kind        AS STRING
+    Type        AS STRING      ' widget or tool
+    Blurb       AS STRING      ' a few words for the palette
+    Description AS STRING
+    Version     AS STRING
+    Author      AS STRING
+    Template    AS STRING      ' the template's file name (default <Kind>.dbas)
+    Imports     AS []STRING    ' "strings", "math/rand AS rand"
+    Width       AS INTEGER     ' a new widget's size
+    Height      AS INTEGER
+    Text        AS STRING      ' a new widget's Text
+    Preview     AS []STRING    ' how the widget looks in the designer
+    Props       AS []ExtPropDef
+    Events      AS []ExtEventDef
+END TYPE
+
+' ExtKind — one loaded extension.
+TYPE ExtKind
+    M      AS ExtManifest
+    Dir    AS STRING
+    Code   AS STRING
+    Source AS STRING           ' "user" or "project"
+END TYPE
+
+DIM extReg AS []ExtKind
+DIM extLoadedDirs AS MAP OF STRING TO BOOLEAN
+DIM extProblems AS []STRING
+
+' --- Finding and loading ----------------------------------------------------
+
+' extUserDir — where a user's extensions are installed: $DBTUI_EXTENSIONS,
+' else <config dir>/dbtui/extensions (~/.config on Linux, ~/Library/
+' Application Support on macOS, %AppData% on Windows).
+FUNCTION extUserDir() AS STRING
+    DIM env AS STRING = os.Getenv("DBTUI_EXTENSIONS")
+    IF env <> "" THEN RETURN env
+    DIM cfg AS STRING
+    DIM err AS ERROR
+    cfg, err = os.UserConfigDir()
+    IF err <> NIL THEN RETURN ""
+    RETURN filepath.Join(cfg, "dbtui", "extensions")
+END FUNCTION
+
+' extLoadStartup — the user's extensions and those in ./extensions.
+SUB extLoadStartup()
+    DIM ud AS STRING = extUserDir()
+    IF ud <> "" THEN extLoadDir(ud, "user")
+    extLoadDir("extensions", "project")
+END SUB
+
+' extLoadForProject — the extensions/ folder beside a .dbproj.
+SUB extLoadForProject(projPath AS STRING)
+    extLoadDir(filepath.Join(filepath.Dir(projPath), "extensions"), "project")
+END SUB
+
+' extLoadDir — every extension in dir (one sub-folder each, or a .dbext
+' directly in dir). Each folder is read once per run.
+SUB extLoadDir(dir AS STRING, source AS STRING)
+    DIM abs AS STRING
+    DIM err AS ERROR
+    abs, err = filepath.Abs(dir)
+    IF err <> NIL THEN abs = dir
+    IF extLoadedDirs[abs] THEN RETURN
+    extLoadedDirs[abs] = TRUE
+    DIM ents AS []os.DirEntry
+    ents, err = os.ReadDir(abs)
+    IF err <> NIL THEN RETURN
+    FOR EACH e IN ents
+        IF e.IsDir() THEN
+            DIM subEnts AS []os.DirEntry
+            DIM serr AS ERROR
+            subEnts, serr = os.ReadDir(filepath.Join(abs, e.Name()))
+            IF serr = NIL THEN
+                FOR EACH se IN subEnts
+                    IF NOT se.IsDir() AND strings.HasSuffix(se.Name(), ".dbext") THEN extLoadOne(filepath.Join(abs, e.Name(), se.Name()), source)
+                NEXT
+            END IF
+        ELSEIF strings.HasSuffix(e.Name(), ".dbext") THEN
+            extLoadOne(filepath.Join(abs, e.Name()), source)
+        END IF
+    NEXT
+END SUB
+
+' extLoadOne — read, check and register one manifest. A problem is kept in
+' extProblems (dbtui ext list shows them) and the extension is skipped.
+SUB extLoadOne(path AS STRING, source AS STRING)
+    DIM k AS ExtKind
+    DIM why AS STRING
+    k, why = extRead(path)
+    IF why <> "" THEN
+        APPEND(extProblems, path + ": " + why)
+        RETURN
+    END IF
+    k.Source = source
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(extReg) - 1
+        IF extReg[i].M.Kind = k.M.Kind THEN
+            ' The same kind twice: a project's own copy wins.
+            IF source = "project" OR extReg[i].Source = "user" THEN extReg[i] = k
+            RETURN
+        END IF
+    NEXT i
+    APPEND(extReg, k)
+END SUB
+
+' extRead — a manifest and its template, checked: "" or why not.
+FUNCTION extRead(path AS STRING) AS (ExtKind, STRING)
+    DIM k AS ExtKind
+    DIM data AS []BYTE
+    DIM err AS ERROR
+    data, err = os.ReadFile(path)
+    IF err <> NIL THEN RETURN k, err.Error()
+    err = encjson.Unmarshal(data, @k.M)
+    IF err <> NIL THEN RETURN k, "not a valid manifest: " + err.Error()
+    k.Dir = filepath.Dir(path)
+    DIM why AS STRING = extCheck(k.M)
+    IF why <> "" THEN RETURN k, why
+    DIM tpl AS STRING = k.M.Template
+    IF tpl = "" THEN tpl = k.M.Kind + ".dbas"
+    IF strings.Contains(tpl, "..") OR filepath.IsAbs(tpl) THEN RETURN k, "Template must be a file in the extension's folder"
+    data, err = os.ReadFile(filepath.Join(k.Dir, tpl))
+    IF err <> NIL THEN RETURN k, "template: " + err.Error()
+    k.Code = strings.ReplaceAll(string(data), Chr(13), "")
+    IF k.M.Type = "widget" AND NOT extTplDefines(k.Code, "Render") THEN RETURN k, "a widget's template must define FUNCTION $N_Render(w AS INTEGER, h AS INTEGER, focused AS BOOLEAN) AS STRING"
+    RETURN k, ""
+END FUNCTION
+
+' extIsIdent — a DBasic / Go name: a letter, then letters, digits, _.
+FUNCTION extIsIdent(s AS STRING) AS BOOLEAN
+    IF s = "" THEN RETURN FALSE
+    DIM i AS INTEGER = 0
+    FOR EACH ch IN s
+        DIM ok AS BOOLEAN = (ch >= "a" AND ch <= "z") OR (ch >= "A" AND ch <= "Z")
+        IF i > 0 THEN ok = ok OR (ch >= "0" AND ch <= "9") OR ch = "_"
+        IF NOT ok THEN RETURN FALSE
+        i = i + 1
+    NEXT
+    RETURN TRUE
+END FUNCTION
+
+' extOnlyChars — every character of s is one of allowed.
+FUNCTION extOnlyChars(s AS STRING, allowed AS STRING) AS BOOLEAN
+    FOR EACH ch IN s
+        IF NOT strings.Contains(allowed, ch) THEN RETURN FALSE
+    NEXT
+    RETURN TRUE
+END FUNCTION
+
+' extCheck — what a manifest must be. Names reach the generated code as
+' names, so each must be one; nothing in a manifest may break out of the
+' place it is put (a quoted string is made by toolLit, never by hand).
+FUNCTION extCheck(m AS ExtManifest) AS STRING
+    IF NOT extIsIdent(m.Kind) THEN RETURN "Kind must be a name (letters, digits, _), got " + Chr(34) + m.Kind + Chr(34)
+    IF m.Type <> "widget" AND m.Type <> "tool" THEN RETURN "Type must be " + Chr(34) + "widget" + Chr(34) + " or " + Chr(34) + "tool" + Chr(34)
+    IF extBuiltinKind(m.Kind) THEN RETURN "Kind " + m.Kind + " is one of DBtui's own"
+    DIM seen AS MAP OF STRING TO BOOLEAN
+    FOR EACH p IN m.Props
+        IF NOT extIsIdent(p.Key) THEN RETURN "a property Key must be a name, got " + Chr(34) + p.Key + Chr(34)
+        IF seen["p" + p.Key] THEN RETURN "property " + p.Key + " is listed twice"
+        seen["p" + p.Key] = TRUE
+        IF p.Kind <> "" AND p.Kind <> "text" AND p.Kind <> "int" AND p.Kind <> "bool" AND p.Kind <> "enum" THEN RETURN "property " + p.Key + ": Kind is text, int, bool or enum"
+        IF p.Kind = "enum" AND LEN(p.Options) = 0 THEN RETURN "property " + p.Key + ": an enum needs Options"
+        FOR EACH o IN p.Options
+            IF o = "" OR strings.ContainsAny(o, ",") THEN RETURN "property " + p.Key + ": an option may not be empty or hold a comma"
+        NEXT
+    NEXT
+    IF m.Type = "tool" AND LEN(m.Events) = 0 THEN RETURN "a tool needs at least one event (the first is the one DBtui writes a stub for)"
+    FOR EACH ev IN m.Events
+        IF NOT extIsIdent(ev.Name) THEN RETURN "an event Name must be a name, got " + Chr(34) + ev.Name + Chr(34)
+        IF seen["e" + ev.Name] THEN RETURN "event " + ev.Name + " is listed twice"
+        seen["e" + ev.Name] = TRUE
+        IF NOT extOnlyChars(ev.Params, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ ,.[]") THEN RETURN "event " + ev.Name + ": Params may hold only names, AS, commas, dots and []"
+        IF strings.ContainsAny(ev.Note, Chr(10) + Chr(13)) THEN RETURN "event " + ev.Name + ": Note must be one line"
+    NEXT
+    FOR EACH im IN m.Imports
+        DIM path AS STRING = im
+        DIM alias AS STRING = ""
+        DIM cut AS INTEGER = strings.Index(im, " AS ")
+        IF cut >= 0 THEN
+            path = strings.TrimSpace(Mid(im, 1, cut))
+            alias = strings.TrimSpace(Mid(im, cut + 5, LEN(im)))
+            IF NOT extIsIdent(alias) THEN RETURN "import " + Chr(34) + im + Chr(34) + ": the alias must be a name"
+        END IF
+        IF path = "" OR NOT extOnlyChars(path, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./@~+") THEN RETURN "import " + Chr(34) + im + Chr(34) + " is not a package path"
+    NEXT
+    FOR EACH ln IN m.Preview
+        IF strings.ContainsAny(ln, Chr(10) + Chr(13) + Chr(27)) THEN RETURN "Preview lines may not hold line breaks or escape codes"
+    NEXT
+    RETURN ""
+END FUNCTION
+
+' extBuiltinKind — a kind DBtui has itself (an extension may not take it).
+FUNCTION extBuiltinKind(kind AS STRING) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO formPaletteKinds - 1
+        IF strings.EqualFold(formKindByIdx(i), kind) THEN RETURN TRUE
+    NEXT i
+    FOR i = 0 TO toolBuiltinCount() - 1
+        IF strings.EqualFold(toolKindByIdx(i), kind) THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' extTplDefines — does the template declare SUB / FUNCTION $N_<what>?
+FUNCTION extTplDefines(code AS STRING, what AS STRING) AS BOOLEAN
+    DIM re AS POINTER TO regexp.Regexp = regexp.MustCompile("(?im)^[ \t]*(SUB|FUNCTION)[ \t]+\$N_" + what + "[ \t]*\(")
+    RETURN re.MatchString(code)
+END FUNCTION
+
+' --- Looking up -------------------------------------------------------------
+
+' extFind — the loaded extension of this kind.
+FUNCTION extFind(kind AS STRING) AS (ExtKind, BOOLEAN)
+    FOR EACH k IN extReg
+        IF k.M.Kind = kind THEN RETURN k, TRUE
+    NEXT
+    DIM none AS ExtKind
+    RETURN none, FALSE
+END FUNCTION
+
+FUNCTION isExtKind(kind AS STRING) AS BOOLEAN
+    DIM ok AS BOOLEAN
+    _, ok = extFind(kind)
+    RETURN ok
+END FUNCTION
+
+FUNCTION isExtWidget(kind AS STRING) AS BOOLEAN
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    RETURN ok AND k.M.Type = "widget"
+END FUNCTION
+
+FUNCTION isExtTool(kind AS STRING) AS BOOLEAN
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    RETURN ok AND k.M.Type = "tool"
+END FUNCTION
+
+' extKindsOf — the loaded kinds of one type, alphabetical (the palettes'
+' order after the built-in kinds).
+FUNCTION extKindsOf(typ AS STRING) AS []STRING
+    DIM out AS []STRING
+    FOR EACH k IN extReg
+        IF k.M.Type = typ THEN APPEND(out, k.M.Kind)
+    NEXT
+    sort.Strings(out)
+    RETURN out
+END FUNCTION
+
+' extProps — an extension's properties as ToolProp rows (bool becomes the
+' no / yes enum the Properties panel already edits).
+FUNCTION extProps(kind AS STRING) AS []ToolProp
+    DIM ps AS []ToolProp
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    IF NOT ok THEN RETURN ps
+    FOR EACH p IN k.M.Props
+        DIM lbl AS STRING = p.Label
+        IF lbl = "" THEN lbl = p.Key
+        DIM prompt AS STRING = p.Prompt
+        IF prompt = "" THEN prompt = p.Key + ":"
+        DIM pk AS STRING = p.Kind
+        DIM opts AS STRING = ""
+        IF pk = "" THEN pk = "text"
+        IF pk = "bool" THEN
+            pk = "enum"
+            opts = "no,yes"
+        ELSEIF pk = "enum" THEN
+            opts = strings.Join(p.Options, ",")
+        END IF
+        DIM def AS STRING = p.Default
+        IF p.Kind = "bool" AND def = "" THEN def = "no"
+        IF p.Kind = "enum" AND def = "" THEN def = p.Options[0]
+        IF p.Kind = "int" AND def = "" THEN def = "0"
+        APPEND(ps, toolProp(p.Key, lbl, prompt, pk, opts, def))
+    NEXT
+    RETURN ps
+END FUNCTION
+
+' extEvents — the event names, the primary (stubbed) one first.
+FUNCTION extEvents(kind AS STRING) AS []STRING
+    DIM out AS []STRING
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    IF NOT ok THEN RETURN out
+    FOR EACH ev IN k.M.Events
+        APPEND(out, ev.Name)
+    NEXT
+    RETURN out
+END FUNCTION
+
+' extEventDef — one event's definition.
+FUNCTION extEventDef(kind AS STRING, ev AS STRING) AS (ExtEventDef, BOOLEAN)
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    IF ok THEN
+        FOR EACH e IN k.M.Events
+            IF e.Name = ev THEN RETURN e, TRUE
+        NEXT
+    END IF
+    DIM none AS ExtEventDef
+    RETURN none, FALSE
+END FUNCTION
+
+FUNCTION extEventSig(kind AS STRING, ev AS STRING) AS STRING
+    DIM e AS ExtEventDef
+    DIM ok AS BOOLEAN
+    e, ok = extEventDef(kind, ev)
+    IF NOT ok THEN RETURN "()"
+    RETURN "(" + strings.TrimSpace(e.Params) + ")"
+END FUNCTION
+
+FUNCTION extEventNote(kind AS STRING, ev AS STRING) AS STRING
+    DIM e AS ExtEventDef
+    DIM ok AS BOOLEAN
+    e, ok = extEventDef(kind, ev)
+    IF NOT ok OR e.Note = "" THEN RETURN "edit freely"
+    RETURN e.Note
+END FUNCTION
+
+FUNCTION extBlurb(kind AS STRING) AS STRING
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(kind)
+    IF NOT ok THEN RETURN ""
+    RETURN k.M.Blurb
+END FUNCTION
+
+' --- The design canvas ------------------------------------------------------
+
+' extDefault — a new extension widget or tool.
+FUNCTION extDefault(w AS DesignWidget) AS DesignWidget
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(w.Kind)
+    IF NOT ok THEN RETURN w
+    IF k.M.Type = "tool" THEN RETURN toolDefault(w)
+    w.Text = k.M.Text
+    w.W = k.M.Width
+    w.H = k.M.Height
+    IF w.W < 1 THEN w.W = 16
+    IF w.H < 1 THEN w.H = 3
+    RETURN w
+END FUNCTION
+
+' extVisibleText — a widget's one-line preview.
+FUNCTION extVisibleText(w AS DesignWidget) AS STRING
+    RETURN "[" + w.Kind + " " + w.Name + "]"
+END FUNCTION
+
+' extVisibleLines — a widget on the design canvas: its Preview, cut and
+' padded to W x H ($TEXT in it becomes the widget's Text), or a dotted box
+' with its kind in the middle when it has none.
+FUNCTION extVisibleLines(w AS DesignWidget) AS []STRING
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(w.Kind)
+    DIM lines AS []STRING
+    IF w.W < 1 OR w.H < 1 THEN RETURN lines
+    IF ok AND LEN(k.M.Preview) > 0 THEN
+        DIM r AS INTEGER
+        FOR r = 0 TO w.H - 1
+            DIM row AS STRING = ""
+            IF r < LEN(k.M.Preview) THEN row = strings.ReplaceAll(k.M.Preview[r], "$TEXT", w.Text)
+            DIM rs AS []RUNE = []RUNE(row)
+            IF LEN(rs) > w.W THEN rs = rs[:w.W]
+            row = string(rs) + strings.Repeat(" ", w.W - LEN(rs))
+            APPEND(lines, row)
+        NEXT r
+        RETURN lines
+    END IF
+    IF w.H = 1 THEN
+        DIM one AS []RUNE = []RUNE(extVisibleText(w))
+        IF LEN(one) > w.W THEN one = one[:w.W]
+        APPEND(lines, string(one) + strings.Repeat(" ", w.W - LEN(one)))
+        RETURN lines
+    END IF
+    DIM iw AS INTEGER = w.W - 2
+    IF iw < 0 THEN iw = 0
+    APPEND(lines, "┌" + strings.Repeat("┈", iw) + "┐")
+    DIM label AS STRING = " " + w.Kind + " "
+    DIM mid AS INTEGER = (w.H - 1) / 2
+    DIM rr AS INTEGER
+    FOR rr = 1 TO w.H - 2
+        DIM body AS STRING = strings.Repeat(" ", iw)
+        IF rr = mid AND iw >= LEN(label) THEN
+            DIM pad AS INTEGER = (iw - LEN(label)) / 2
+            body = strings.Repeat(" ", pad) + label + strings.Repeat(" ", iw - pad - LEN(label))
+        END IF
+        APPEND(lines, "┊" + body + "┊")
+    NEXT rr
+    APPEND(lines, "└" + strings.Repeat("┈", iw) + "┘")
+    RETURN lines
+END FUNCTION
+
+' extPropRow / extPropRowCount / extRowEditContext / extRowKind — the
+' Properties panel for an extension WIDGET: the five rows every widget has
+' (Kind, Name, Text, Pos, Size), then its own properties.
+FUNCTION extPropRowCount(w AS DesignWidget) AS INTEGER
+    RETURN 5 + LEN(extProps(w.Kind))
+END FUNCTION
+
+FUNCTION extPropRow(w AS DesignWidget, i AS INTEGER) AS STRING
+    IF i < 5 THEN RETURN ""
+    ' toolPropRow numbers a tool's own properties from 2.
+    RETURN toolPropRow(w, i - 3)
+END FUNCTION
+
+FUNCTION extRowEditContext(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING, STRING, STRING)
+    IF rowIdx < 5 THEN RETURN "", "", "", ""
+    RETURN toolRowEditContext(w, rowIdx - 3)
+END FUNCTION
+
+FUNCTION extRowKind(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING)
+    IF rowIdx < 5 THEN RETURN "", ""
+    RETURN toolRowKind(w, rowIdx - 3)
+END FUNCTION
+
+' --- Code generation ----------------------------------------------------------
+
+' extEmitImports — the IMPORTs the extension kinds on a form ask for, each
+' once.
+FUNCTION extEmitImports(ws AS []DesignWidget, qt AS STRING) AS STRING
+    DIM seen AS MAP OF STRING TO BOOLEAN
+    DIM s AS STRING = ""
+    FOR EACH w IN ws
+        DIM k AS ExtKind
+        DIM ok AS BOOLEAN
+        k, ok = extFind(w.Kind)
+        IF ok THEN
+            FOR EACH im IN k.M.Imports
+                IF NOT seen[im] THEN
+                    seen[im] = TRUE
+                    DIM cut AS INTEGER = strings.Index(im, " AS ")
+                    IF cut >= 0 THEN
+                        s = s + "IMPORT " + qt + strings.TrimSpace(Mid(im, 1, cut)) + qt + " AS " + strings.TrimSpace(Mid(im, cut + 5, LEN(im))) + "\n"
+                    ELSE
+                        s = s + "IMPORT " + qt + im + qt + "\n"
+                    END IF
+                END IF
+            NEXT
+        END IF
+    NEXT
+    RETURN s
+END FUNCTION
+
+' extPropLit — property p of w as a DBasic value: a number for int, TRUE /
+' FALSE for bool, a string literal for the rest.
+FUNCTION extPropLit(w AS DesignWidget, p AS ExtPropDef) AS STRING
+    IF p.Kind = "int" THEN RETURN strconv.Itoa(toolPropInt(w, p.Key))
+    IF p.Kind = "bool" THEN RETURN toolBool(toolPropYes(w, p.Key))
+    RETURN toolLit(toolPropVal(w, p.Key))
+END FUNCTION
+
+' extEmitRuntime — one instance's code: the template filled in, an empty
+' SUB for each event the program does not handle (so the template may
+' raise every event unconditionally), and the calls Main makes at start
+' and at the end.
+FUNCTION extEmitRuntime(w AS DesignWidget, userCode AS STRING) AS (STRING, STRING, STRING)
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(w.Kind)
+    IF NOT ok THEN RETURN "", "", ""
+    ' Longest placeholder first, so $P_Max never takes the front of $P_MaxValue.
+    DIM keys AS []STRING
+    DIM vals AS []STRING
+    APPEND(keys, "$TEXT")
+    APPEND(vals, toolLit(w.Text))
+    FOR EACH p IN k.M.Props
+        APPEND(keys, "$P_" + p.Key)
+        APPEND(vals, extPropLit(w, p))
+    NEXT
+    DIM i AS INTEGER
+    DIM j AS INTEGER
+    FOR i = 0 TO LEN(keys) - 1
+        FOR j = i + 1 TO LEN(keys) - 1
+            IF LEN(keys[j]) > LEN(keys[i]) THEN
+                keys[i], keys[j] = keys[j], keys[i]
+                vals[i], vals[j] = vals[j], vals[i]
+            END IF
+        NEXT j
+    NEXT i
+    DIM s AS STRING = "' ---- " + k.M.Kind + " " + w.Name + " (extension " + k.M.Kind
+    IF k.M.Version <> "" THEN s = s + " " + k.M.Version
+    s = s + ") ----\n"
+    s = s + toolFill(k.Code, w.Name, keys, vals)
+    IF NOT strings.HasSuffix(s, "\n") THEN s = s + "\n"
+    DIM evs AS []STRING = extEvents(w.Kind)
+    FOR i = 0 TO LEN(evs) - 1
+        DIM nm AS STRING = w.Name + "_" + evs[i]
+        ' The primary event's stub is seeded into the user section.
+        IF i > 0 AND NOT subDefined(userCode, nm) THEN
+            s = s + "' " + nm + " — not handled by the program.\n"
+            s = s + "SUB " + nm + extEventSig(w.Kind, evs[i]) + "\n"
+            s = s + "END SUB\n"
+        END IF
+    NEXT i
+    DIM starts AS STRING = ""
+    DIM stops AS STRING = ""
+    IF extTplDefines(k.Code, "Start") THEN starts = "    " + w.Name + "_Start()\n"
+    IF extTplDefines(k.Code, "Stop") THEN stops = "    " + w.Name + "_Stop()\n"
+    RETURN s, starts, stops
+END FUNCTION
+
+' extWidgetIndex — the focus number of widget `name` (its place in the form).
+FUNCTION extWidgetIndex(f AS DesignForm, name AS STRING) AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(f.Widgets) - 1
+        IF f.Widgets[i].Name = name THEN RETURN i
+    NEXT i
+    RETURN 0 - 1
+END FUNCTION
+
+' extEmitLayer — View: the widget's own render at (X, Y, Z), pinned to its
+' size, with focused = TRUE while it has the keyboard focus. The widget
+' draws its own focus, so no compFocusView restyle is applied.
+FUNCTION extEmitLayer(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys AS STRING, zStr AS STRING, f AS DesignForm) AS STRING
+    DIM wExpr AS STRING = strconv.Itoa(wv.W) + anchorWDelta(wv, f)
+    DIM hExpr AS STRING = strconv.Itoa(wv.H) + anchorHDelta(wv, f)
+    DIM s AS STRING = ""
+    s = s + "    DIM xv" + sfx + " AS STRING = " + wv.Name + "_Render(" + wExpr + ", " + hExpr + ", m.Focus = " + strconv.Itoa(extWidgetIndex(f, wv.Name)) + ")\n"
+    s = s + "    xv" + sfx + " = lipgloss.NewStyle().Width(" + wExpr + ").Height(" + hExpr + ").MaxWidth(" + wExpr + ").MaxHeight(" + hExpr + ").Render(xv" + sfx + ")\n"
+    s = s + "    DIM ly" + sfx + " AS POINTER TO lipgloss.Layer = lipgloss.NewLayer(xv" + sfx + ").X(" + xs + ").Y(" + ys + ").Z(" + zStr + ")\n"
+    RETURN s
+END FUNCTION
+
+' extEmitKey — Update, while the widget has the focus: its $N_Key.
+FUNCTION extEmitKey(ww AS DesignWidget, hasQueryClose AS BOOLEAN, qt AS STRING) AS STRING
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(ww.Kind)
+    IF NOT ok OR NOT extTplDefines(k.Code, "Key") THEN RETURN "            _ = key\n"
+    DIM s AS STRING = "            " + ww.Name + "_Key(key)\n"
+    s = s + "            IF _dbtuiQuitReq THEN\n"
+    s = s + emitQuit("                ", hasQueryClose, "", qt)
+    s = s + "            END IF\n"
+    RETURN s
+END FUNCTION
+
+' extEmitClick — Update, a left click inside the widget: its $N_Click with
+' widget-local cells.
+FUNCTION extEmitClick(mcw AS DesignWidget, mcXs AS STRING, mcYs AS STRING, hasQueryClose AS BOOLEAN, qt AS STRING) AS STRING
+    DIM k AS ExtKind
+    DIM ok AS BOOLEAN
+    k, ok = extFind(mcw.Kind)
+    IF NOT ok OR NOT extTplDefines(k.Code, "Click") THEN RETURN "            _ = mc\n"
+    DIM s AS STRING = "            " + mcw.Name + "_Click(mc.X - " + mcXs + ", mc.Y - " + mcYs + ")\n"
+    s = s + "            IF _dbtuiQuitReq THEN\n"
+    s = s + emitQuit("                ", hasQueryClose, "", qt)
+    s = s + "            END IF\n"
+    RETURN s
+END FUNCTION
+
+' formUnknownKinds — the kinds on a form that are neither DBtui's own nor a
+' loaded extension: a project opened without the extensions it was made
+' with. The generator leaves them out, so the IDE and `dbtui gen` say so.
+FUNCTION formUnknownKinds(f AS DesignForm) AS []STRING
+    DIM out AS []STRING
+    DIM seen AS MAP OF STRING TO BOOLEAN
+    FOR EACH w IN f.Widgets
+        IF NOT seen[w.Kind] AND NOT extBuiltinKind(w.Kind) AND NOT isExtKind(w.Kind) THEN
+            seen[w.Kind] = TRUE
+            APPEND(out, w.Kind)
+        END IF
+    NEXT
+    RETURN out
+END FUNCTION
+
+' --- dbtui ext: the command line ----------------------------------------------
+
+' extCommand — `dbtui ext list | install <folder> | remove <Kind> |
+' new widget|tool <Kind> [folder] | check <folder>`. Returns the exit code.
+FUNCTION extCommand(args AS []STRING) AS INTEGER
+    DIM usage AS STRING = "usage: dbtui ext list" + Chr(10) + "       dbtui ext new widget|tool <Kind> [folder]" + Chr(10) + "       dbtui ext check <folder>" + Chr(10) + "       dbtui ext install <folder> [--project <dir>]" + Chr(10) + "       dbtui ext remove <Kind> [--project <dir>]"
+    IF LEN(args) = 0 THEN
+        fmt.Fprintln(os.Stderr, usage)
+        RETURN 2
+    END IF
+    SELECT CASE args[0]
+        CASE "list"
+            extLoadStartup()
+            IF LEN(extReg) = 0 THEN fmt.Println("no extensions installed (user folder: " + extUserDir() + ")")
+            FOR EACH k IN extReg
+                fmt.Printf("%-16s %-6s %-8s %s  [%s] %s\n", k.M.Kind, k.M.Type, k.M.Version, k.M.Blurb, k.Source, k.Dir)
+            NEXT
+            FOR EACH p IN extProblems
+                fmt.Println("problem: " + p)
+            NEXT
+            IF LEN(extProblems) > 0 THEN RETURN 1
+            RETURN 0
+        CASE "check"
+            IF LEN(args) < 2 THEN
+                fmt.Fprintln(os.Stderr, usage)
+                RETURN 2
+            END IF
+            DIM ck AS ExtKind
+            DIM why AS STRING
+            ck, why = extReadFolder(args[1])
+            IF why <> "" THEN
+                fmt.Fprintln(os.Stderr, "not a valid extension: " + why)
+                RETURN 1
+            END IF
+            fmt.Println("ok: " + ck.M.Type + " " + ck.M.Kind + " (" + strconv.Itoa(LEN(ck.M.Props)) + " properties, " + strconv.Itoa(LEN(ck.M.Events)) + " events)")
+            RETURN 0
+        CASE "install"
+            IF LEN(args) < 2 THEN
+                fmt.Fprintln(os.Stderr, usage)
+                RETURN 2
+            END IF
+            DIM ik AS ExtKind
+            DIM iwhy AS STRING
+            ik, iwhy = extReadFolder(args[1])
+            IF iwhy <> "" THEN
+                fmt.Fprintln(os.Stderr, "not installed: " + iwhy)
+                RETURN 1
+            END IF
+            DIM dest AS STRING = extTargetDir(args)
+            IF dest = "" THEN
+                fmt.Fprintln(os.Stderr, "no extension folder: set DBTUI_EXTENSIONS")
+                RETURN 1
+            END IF
+            dest = filepath.Join(dest, ik.M.Kind)
+            DIM cerr AS ERROR = extCopyDir(ik.Dir, dest)
+            IF cerr <> NIL THEN
+                fmt.Fprintln(os.Stderr, "install failed: " + cerr.Error())
+                RETURN 1
+            END IF
+            fmt.Println("installed " + ik.M.Type + " " + ik.M.Kind + " in " + dest)
+            RETURN 0
+        CASE "remove"
+            IF LEN(args) < 2 OR NOT extIsIdent(args[1]) THEN
+                fmt.Fprintln(os.Stderr, usage)
+                RETURN 2
+            END IF
+            DIM rdir AS STRING = extTargetDir(args)
+            DIM target AS STRING = filepath.Join(rdir, args[1])
+            DIM rk AS ExtKind
+            DIM rwhy AS STRING
+            rk, rwhy = extReadFolder(target)
+            _ = rk
+            IF rdir = "" OR rwhy <> "" THEN
+                fmt.Fprintln(os.Stderr, "no extension " + args[1] + " in " + rdir)
+                RETURN 1
+            END IF
+            DIM rerr AS ERROR = os.RemoveAll(target)
+            IF rerr <> NIL THEN
+                fmt.Fprintln(os.Stderr, "remove failed: " + rerr.Error())
+                RETURN 1
+            END IF
+            fmt.Println("removed " + args[1] + " from " + rdir)
+            RETURN 0
+        CASE "new"
+            IF LEN(args) < 3 OR (args[1] <> "widget" AND args[1] <> "tool") OR NOT extIsIdent(args[2]) THEN
+                fmt.Fprintln(os.Stderr, usage)
+                RETURN 2
+            END IF
+            IF extBuiltinKind(args[2]) THEN
+                fmt.Fprintln(os.Stderr, args[2] + " is one of DBtui's own kinds: pick another name")
+                RETURN 1
+            END IF
+            DIM ndir AS STRING = args[2]
+            IF LEN(args) >= 4 THEN ndir = args[3]
+            DIM nwhy AS STRING = extScaffold(args[1], args[2], ndir)
+            IF nwhy <> "" THEN
+                fmt.Fprintln(os.Stderr, nwhy)
+                RETURN 1
+            END IF
+            fmt.Println("wrote " + filepath.Join(ndir, args[2] + ".dbext") + " and " + filepath.Join(ndir, args[2] + ".dbas"))
+            fmt.Println("try it:  dbtui ext check " + ndir + "  then  dbtui ext install " + ndir)
+            RETURN 0
+    END SELECT
+    fmt.Fprintln(os.Stderr, usage)
+    RETURN 2
+END FUNCTION
+
+' extTargetDir — where install / remove act: the user folder, or with
+' --project <dir> that project's extensions/ folder.
+FUNCTION extTargetDir(args AS []STRING) AS STRING
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(args) - 2
+        IF args[i] = "--project" THEN RETURN filepath.Join(args[i + 1], "extensions")
+    NEXT i
+    RETURN extUserDir()
+END FUNCTION
+
+' extReadFolder — the one extension in a folder (or a .dbext path).
+FUNCTION extReadFolder(dir AS STRING) AS (ExtKind, STRING)
+    DIM none AS ExtKind
+    IF strings.HasSuffix(dir, ".dbext") THEN RETURN extRead(dir)
+    DIM ents AS []os.DirEntry
+    DIM err AS ERROR
+    ents, err = os.ReadDir(dir)
+    IF err <> NIL THEN RETURN none, err.Error()
+    DIM found AS STRING = ""
+    FOR EACH e IN ents
+        IF NOT e.IsDir() AND strings.HasSuffix(e.Name(), ".dbext") THEN
+            IF found <> "" THEN RETURN none, "more than one .dbext in " + dir
+            found = e.Name()
+        END IF
+    NEXT
+    IF found = "" THEN RETURN none, "no .dbext manifest in " + dir
+    RETURN extRead(filepath.Join(dir, found))
+END FUNCTION
+
+' extCopyDir — copy an extension's folder (files only, one level: an
+' extension is a manifest, a template and whatever small files go with it).
+FUNCTION extCopyDir(src AS STRING, dest AS STRING) AS ERROR
+    DIM sa AS STRING
+    DIM da AS STRING
+    sa, _ = filepath.Abs(src)
+    da, _ = filepath.Abs(dest)
+    IF sa = da THEN RETURN NIL
+    DIM err AS ERROR = os.MkdirAll(dest, 0755)
+    IF err <> NIL THEN RETURN err
+    DIM ents AS []os.DirEntry
+    ents, err = os.ReadDir(src)
+    IF err <> NIL THEN RETURN err
+    FOR EACH e IN ents
+        IF e.Type().IsRegular() THEN
+            DIM data AS []BYTE
+            data, err = os.ReadFile(filepath.Join(src, e.Name()))
+            IF err <> NIL THEN RETURN err
+            err = os.WriteFile(filepath.Join(dest, e.Name()), data, 0644)
+            IF err <> NIL THEN RETURN err
+        END IF
+    NEXT
+    RETURN NIL
+END FUNCTION
+
+' extScaffold — a new extension to start from: a manifest and a template
+' that already work (a widget that counts clicks and keys, or a tool that
+' ticks), to be edited into the real thing.
+FUNCTION extScaffold(typ AS STRING, kind AS STRING, dir AS STRING) AS STRING
+    DIM err AS ERROR = os.MkdirAll(dir, 0755)
+    IF err <> NIL THEN RETURN err.Error()
+    DIM mpath AS STRING = filepath.Join(dir, kind + ".dbext")
+    DIM tpath AS STRING = filepath.Join(dir, kind + ".dbas")
+    IF fileIsRegular(mpath) OR fileIsRegular(tpath) THEN RETURN "not overwriting " + mpath + " / " + tpath
+    DIM man AS STRING
+    DIM tpl AS STRING
+    IF typ = "widget" THEN
+        man = extScaffoldWidgetManifest()
+        tpl = extScaffoldWidgetTpl()
+    ELSE
+        man = extScaffoldToolManifest()
+        tpl = extScaffoldToolTpl()
+    END IF
+    man = strings.ReplaceAll(man, "KIND", kind)
+    tpl = strings.ReplaceAll(tpl, "KIND", kind)
+    err = os.WriteFile(mpath, []BYTE(man), 0644)
+    IF err = NIL THEN err = os.WriteFile(tpath, []BYTE(tpl), 0644)
+    IF err <> NIL THEN RETURN err.Error()
+    RETURN ""
+END FUNCTION
+
+FUNCTION extScaffoldWidgetManifest() AS STRING
+    RETURN `{
+  "Kind": "KIND",
+  "Type": "widget",
+  "Blurb": "my widget",
+  "Description": "A starting point: counts clicks and Enter presses. Edit KIND.dbas.",
+  "Version": "0.1.0",
+  "Author": "",
+  "Width": 20,
+  "Height": 3,
+  "Text": "KIND",
+  "Preview": ["┌──────────────────┐", "│ $TEXT", "└──────────────────┘"],
+  "Imports": [],
+  "Props": [
+    {"Key": "Start", "Label": "Start", "Prompt": "the count it starts from:", "Kind": "int", "Default": "0"}
+  ],
+  "Events": [
+    {"Name": "Change", "Params": "count AS INTEGER", "Note": "the count went up"}
+  ]
+}
+`
+END FUNCTION
+
+FUNCTION extScaffoldWidgetTpl() AS STRING
+    RETURN `' KIND $N — a widget. $N is this widget's name, $TEXT its Text, $P_Start
+' its Start property. Everything here is copied into the program, once for
+' each KIND on a form, with those filled in.
+DIM _$N_Count AS INTEGER = $P_Start
+DIM _$N_Caption AS STRING = $TEXT
+
+' $N_Render — what the widget shows, w columns by h rows (required).
+' focused is TRUE while it has the keyboard focus.
+FUNCTION $N_Render(w AS INTEGER, h AS INTEGER, focused AS BOOLEAN) AS STRING
+    DIM st AS lipgloss.Style = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Width(w).Height(h)
+    IF focused THEN st = st.BorderForeground(lipgloss.Color("12"))
+    RETURN st.Render(_$N_Caption + ": " + Str(_$N_Count))
+END FUNCTION
+
+' $N_Key — a key while the widget has the focus (optional).
+SUB $N_Key(key AS STRING)
+    IF key = "enter" OR key = "space" THEN _$N_Bump()
+END SUB
+
+' $N_Click — a left click; x, y count from its top-left corner (optional).
+SUB $N_Click(x AS INTEGER, y AS INTEGER)
+    _ = x
+    _ = y
+    _$N_Bump()
+END SUB
+
+SUB _$N_Bump()
+    _$N_Count = _$N_Count + 1
+    $N_Change(_$N_Count)        ' raise the Change event
+END SUB
+
+' Helpers for the program: $N_Count(), $N_SetCount(n).
+FUNCTION $N_Count() AS INTEGER
+    RETURN _$N_Count
+END FUNCTION
+SUB $N_SetCount(n AS INTEGER)
+    _$N_Count = n
+END SUB
+`
+END FUNCTION
+
+FUNCTION extScaffoldToolManifest() AS STRING
+    RETURN `{
+  "Kind": "KIND",
+  "Type": "tool",
+  "Blurb": "my tool",
+  "Description": "A starting point: raises Tick every Interval ms. Edit KIND.dbas.",
+  "Version": "0.1.0",
+  "Author": "",
+  "Imports": ["time"],
+  "Props": [
+    {"Key": "Interval", "Label": "Interval", "Prompt": "milliseconds between ticks:", "Kind": "int", "Default": "1000"},
+    {"Key": "Enabled", "Label": "Enabled", "Prompt": "runs from the start:", "Kind": "bool", "Default": "yes"}
+  ],
+  "Events": [
+    {"Name": "Tick", "Params": "count AS INTEGER", "Note": "another Interval went by"}
+  ]
+}
+`
+END FUNCTION
+
+FUNCTION extScaffoldToolTpl() AS STRING
+    RETURN `' KIND $N — a tool. $N is this tool's name, $P_Interval and $P_Enabled
+' its properties. A goroutine must not touch the program's state: hand
+' each event to the UI thread with _dbtuiToolPost, as here.
+DIM _$N_Interval AS INTEGER = $P_Interval
+DIM _$N_Enabled AS BOOLEAN = $P_Enabled
+DIM _$N_Count AS INTEGER
+DIM _$N_Stop AS CHAN OF BOOLEAN
+
+' $N_Start — called when the program starts.
+SUB $N_Start()
+    IF NOT _$N_Enabled OR _$N_Interval <= 0 THEN RETURN
+    _$N_Stop = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Run(_$N_Stop, _$N_Interval)
+END SUB
+
+' $N_Stop — called when the program ends (and by the program, to pause).
+SUB $N_Stop()
+    IF _$N_Stop <> NIL THEN
+        SEND TRUE TO _$N_Stop
+        _$N_Stop = NIL
+    END IF
+END SUB
+
+SUB _$N_Run(stop AS CHAN OF BOOLEAN, ms AS INTEGER)
+    DIM tk AS POINTER TO time.Ticker = time.NewTicker(time.Duration(ms) * time.Millisecond)
+    DEFER tk.Stop()
+    DO
+        SELECT
+            CASE RECEIVE FROM stop
+                EXIT SUB
+            CASE RECEIVE FROM tk.C
+                _dbtuiToolPost(SUB()
+                    _$N_Count = _$N_Count + 1
+                    $N_Tick(_$N_Count)        ' raise the Tick event
+                END SUB)
+        END SELECT
+    LOOP
+END SUB
+`
+END FUNCTION

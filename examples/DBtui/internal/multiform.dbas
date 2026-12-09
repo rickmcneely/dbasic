@@ -659,7 +659,7 @@ FUNCTION generateProjectProgram(proj AS Project, projPath AS STRING) AS STRING
             IF proj.Forms[fi].Overlay THEN
                 DIM ovW AS INTEGER
                 DIM ovH AS INTEGER
-                ovW, ovH = formTermSize(proj.Forms[fi])
+                ovW, ovH = formTermSize(formWithoutTools(proj.Forms[fi]))
                 s = s + "    IF name = " + qt + proj.Forms[fi].Name + qt + " THEN RETURN " + strconv.Itoa(ovW) + ", " + strconv.Itoa(ovH) + "\n"
             END IF
         NEXT fi
@@ -950,6 +950,12 @@ FUNCTION generateProjectProgram(proj AS Project, projPath AS STRING) AS STRING
         s = s + "    wk" + fn + ", wkOk" + fn + " = msg.(" + fn + "__dbtuiWakeMsg)\n"
         s = s + "    IF wkOk" + fn + " THEN\n"
         s = s + "        _ = wk" + fn + "\n"
+        IF LEN(formTools(proj.Forms[fi])) > 0 THEN
+            ' A Tool's event (a closure on the wake message) runs even while
+            ' its form is closed: the tool keeps working, and its state stays
+            ' in step with the connection or command behind it.
+            s = s + "        IF wk" + fn + "._dbtuiFn <> NIL AND NOT _dbtuiIsOpen(" + qt + fn + qt + ") THEN wk" + fn + "._dbtuiFn()\n"
+        END IF
         s = s + "        IF _dbtuiIsOpen(" + qt + fn + qt + ") THEN cmd = _dbtuiFeed_" + fn + "(msg)\n"
         s = s + "        IF _dbtuiQuitAll OR LEN(_dbtuiOpen) = 0 THEN RETURN r, tea.Quit\n"
         s = s + "        RETURN r, cmd\n"
@@ -1052,6 +1058,14 @@ FUNCTION generateProjectProgram(proj AS Project, projPath AS STRING) AS STRING
     FOR fi = 0 TO LEN(proj.Forms) - 1
         fn = proj.Forms[fi].Name
         s = s + "    " + fn + "__currentProgram = prog\n"
+    NEXT fi
+    ' Each form's Tools run from the start of the program to its end.
+    FOR fi = 0 TO LEN(proj.Forms) - 1
+        IF LEN(formTools(proj.Forms[fi])) > 0 THEN
+            fn = proj.Forms[fi].Name
+            s = s + "    " + fn + "__dbtuiToolsStart()\n"
+            s = s + "    DEFER " + fn + "__dbtuiToolsStop()\n"
+        END IF
     NEXT fi
 
     s = s + "    DIM final AS tea.Model\n"

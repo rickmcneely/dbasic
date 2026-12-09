@@ -1,0 +1,78 @@
+' ---------------------------------------------------------------------------
+' Stepper — a whole number the user moves up and down.
+'
+' This text is a TEMPLATE. DBtui copies it into the program once for every
+' Stepper on a form, after replacing:
+'   $N        the Stepper's name (for example stpQty)
+'   $TEXT     its Text property, as a quoted string
+'   $P_Value, $P_Min, $P_Max, $P_Step   its own properties, as numbers
+' So with two Steppers called stpA and stpB the program gets stpA_Render,
+' stpB_Render, and so on — each with its own state.
+' ---------------------------------------------------------------------------
+
+' The widget's state. The leading _ marks these as private to the widget:
+' the program uses the helper functions below instead.
+DIM _$N_Value AS INTEGER = $P_Value
+DIM _$N_Min AS INTEGER = $P_Min
+DIM _$N_Max AS INTEGER = $P_Max
+DIM _$N_Step AS INTEGER = $P_Step
+DIM _$N_Caption AS STRING = $TEXT
+
+' $N_Render — REQUIRED. Returns what the widget shows: w columns by h rows.
+' DBtui calls it every time the screen is redrawn. focused is TRUE while
+' the widget has the keyboard focus, and the widget shows that itself.
+FUNCTION $N_Render(w AS INTEGER, h AS INTEGER, focused AS BOOLEAN) AS STRING
+    _ = h
+    DIM body AS STRING = _$N_Caption + ": ◀ " + Str(_$N_Value) + " ▶"
+    DIM st AS lipgloss.Style = lipgloss.NewStyle().Width(w)
+    IF focused THEN st = st.Reverse(TRUE)
+    RETURN st.Render(body)
+END FUNCTION
+
+' $N_Key — optional. A key pressed while the widget has the focus.
+' key is bubbletea's name for it: "up", "down", "+", "enter", "ctrl+s" ...
+SUB $N_Key(key AS STRING)
+    SELECT CASE key
+        CASE "up", "right", "+", "="
+            _$N_Move(_$N_Step)
+        CASE "down", "left", "-"
+            _$N_Move(0 - _$N_Step)
+        CASE "home"
+            $N_SetValue(_$N_Min)
+        CASE "end"
+            $N_SetValue(_$N_Max)
+    END SELECT
+END SUB
+
+' $N_Click — optional. A left click; x and y count from the widget's
+' top-left corner, so x tells which half was clicked.
+SUB $N_Click(x AS INTEGER, y AS INTEGER)
+    _ = y
+    DIM half AS INTEGER = (LEN(_$N_Caption) + 10) / 2
+    IF x < half THEN
+        _$N_Move(0 - _$N_Step)
+    ELSE
+        _$N_Move(_$N_Step)
+    END IF
+END SUB
+
+SUB _$N_Move(by AS INTEGER)
+    $N_SetValue(_$N_Value + by)
+END SUB
+
+' --- Helpers the program can call ----------------------------------------
+
+' $N_Value — the number now.
+FUNCTION $N_Value() AS INTEGER
+    RETURN _$N_Value
+END FUNCTION
+
+' $N_SetValue — set the number (kept between Min and Max). Raises Change
+' when the number really changes.
+SUB $N_SetValue(v AS INTEGER)
+    IF v < _$N_Min THEN v = _$N_Min
+    IF v > _$N_Max THEN v = _$N_Max
+    IF v = _$N_Value THEN RETURN
+    _$N_Value = v
+    $N_Change(_$N_Value)        ' raise the Change event
+END SUB

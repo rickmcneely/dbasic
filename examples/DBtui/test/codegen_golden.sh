@@ -76,6 +76,9 @@ PROJECTS=(
   "examples/keyup_demo/keyup_demo.dbproj"
   "examples/signal_demo/signal_demo.dbproj"
   "examples/autosave_demo/autosave_demo.dbproj"
+  "examples/tools_demo/tools_demo.dbproj"
+  "examples/netcfg_demo/netcfg_demo.dbproj"
+  "examples/ext_demo/ext_demo.dbproj"
 )
 
 fail=0
@@ -110,7 +113,11 @@ for proj in "${PROJECTS[@]}"; do
         [ -f "$g" ] && goldens+=("$g")
     done
     cp "${goldens[@]}" "$sandbox/"
-    ( cd "$sandbox" && "$BIN" gen "$stem.dbproj" >/dev/null 2>&1 )
+    # A project's own extensions (ext_demo) travel with it. The user's
+    # installed extensions must not take part: DBTUI_EXTENSIONS points at
+    # a folder that does not exist.
+    [ -d "$ROOT/$dir/extensions" ] && cp -r "$ROOT/$dir/extensions" "$sandbox/"
+    ( cd "$sandbox" && DBTUI_EXTENSIONS="$WORK/no-user-extensions" "$BIN" gen "$stem.dbproj" >/dev/null 2>&1 )
     if [ ! -f "$sandbox/$stem.dbas" ]; then
         echo "  FAIL $proj — gen produced no output"
         fail=1

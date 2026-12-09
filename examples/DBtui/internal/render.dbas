@@ -1086,21 +1086,16 @@ FUNCTION clipPropLine(s AS STRING, w AS INTEGER) AS STRING
     RETURN Mid(oneLine, 1, w - 1) + "…"
 END FUNCTION
 
-' toolItems — the Tools tab's rows, top to bottom: a label and the action a
-' click runs (through invokeAction, like a menu pick). One list feeds both
-' the render and the click hit-test so they cannot drift apart.
-FUNCTION toolItems() AS []CmdPaletteItem
-    DIM labels AS []STRING = strings.Split("New Form|Menu Editor|Check  F8|Run  F5|Find in Files|Go to Line|Command Palette|Quick Open|Keybindings|About", "|")
-    DIM actions AS []STRING = strings.Split("file.newform|tools.menueditor|run.check|run.run|edit.findinfiles|edit.goto|tools.cmdpalette|tools.quickopen|help.keys|help.about", "|")
-    DIM out AS []CmdPaletteItem
-    DIM i AS INTEGER
-    FOR i = 0 TO LEN(labels) - 1
-        DIM it AS CmdPaletteItem
-        it.Label = labels[i]
-        it.Action = actions[i]
-        out = APPEND(out, it)
-    NEXT i
-    RETURN out
+' toolRowText — the Tools tab's row for tool kind i: a marker, the kind
+' and, room permitting, what it is for — clipped by character count to w
+' cells (see clipPropLine) so a row never wraps.
+FUNCTION toolRowText(i AS INTEGER, w AS INTEGER) AS STRING
+    DIM kind AS STRING = toolKindByIdx(i)
+    DIM txt AS STRING = " ◆ " + kind
+    IF isExtKind(kind) THEN txt = " ◇ " + kind
+    IF LEN(kind) < 12 THEN txt = txt + strings.Repeat(" ", 12 - LEN(kind))
+    txt = txt + " " + toolBlurb(kind)
+    RETURN clipPropLine(txt, w)
 END FUNCTION
 
 FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigin AS INTEGER) AS STRING
@@ -1152,13 +1147,17 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
     DIM listLines AS []STRING
     DIM li AS INTEGER
     IF m.RightTab = "tools" THEN
-        ' Tools panel — one clickable row per tool (toolItems); the click
-        ' is handled in Update (2.6). Hovered row highlights like the palette.
-        DIM tools AS []CmdPaletteItem = toolItems()
+        ' Tools panel — the components with no face (widgets/tools.dbas),
+        ' one row each; a click puts one on the form (Update, 2.6). Hovered
+        ' row highlights like the palette. With no form open a last row says
+        ' where tools go.
+        DIM toolN AS INTEGER = toolKindCount()
+        DIM onForm AS BOOLEAN = (m.ViewMode = "form")
         FOR li = 0 TO listVisible - 1
             DIM toolTxt AS STRING = ""
-            IF li < LEN(tools) THEN toolTxt = " ◆ " + tools[li].Label
-            IF m.HoverY = listFirstY + li AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND li < LEN(tools) THEN
+            IF li < toolN THEN toolTxt = toolRowText(li, listInnerW)
+            IF li = toolN + 1 AND NOT onForm THEN toolTxt = clipPropLine(" (open a form with F7 to add one)", listInnerW)
+            IF m.HoverY = listFirstY + li AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND li < toolN THEN
                 listLines = APPEND(listLines, listHoverStyle.Render(toolTxt))
             ELSE
                 listLines = APPEND(listLines, listRowStyle.Render(toolTxt))
@@ -1172,14 +1171,16 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
         FOR li = 0 TO listVisible - 1
             DIM pki AS INTEGER = m.PaletteScroll + li
             DIM palTxt AS STRING = ""
-            IF pki >= 0 AND pki < formPaletteKinds THEN
+            IF pki >= 0 AND pki < formPaletteCount() THEN
                 DIM palMark AS STRING = " + "
                 IF li = 0 AND m.PaletteScroll > 0 THEN palMark = " ↑ "
-                IF li = listVisible - 1 AND pki < formPaletteKinds - 1 THEN palMark = " ↓ "
+                IF li = listVisible - 1 AND pki < formPaletteCount() - 1 THEN palMark = " ↓ "
                 palTxt = palMark + formKindByIdx(pki)
+                ' An installed extension (extensions.dbas) is marked as one.
+                IF pki >= formBuiltinCount() THEN palTxt = palTxt + " ◇"
             END IF
             DIM prowY AS INTEGER = listFirstY + li
-            IF m.HoverY = prowY AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND pki < formPaletteKinds THEN
+            IF m.HoverY = prowY AND m.HoverX > xOrigin AND m.HoverX < xOrigin + width - 1 AND pki < formPaletteCount() THEN
                 listLines = APPEND(listLines, listHoverStyle.Render(palTxt))
             ELSE
                 listLines = APPEND(listLines, listRowStyle.Render(palTxt))
@@ -1222,6 +1223,14 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
     IF m.ViewMode = "form" AND hasActiveTab(m) THEN
         IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
             DIM sw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
+            ' A Tool: its name and its own properties (toolPropRow walks the
+            ' same order as toolRowEditContext).
+            IF isCodeTool(sw.Kind) THEN
+                DIM tpi AS INTEGER
+                FOR tpi = 0 TO toolPropRowCount(sw) - 1
+                    propRows = APPEND(propRows, toolPropRow(sw, tpi))
+                NEXT tpi
+            ELSE
             ' Shared row order with propRowEditContext (form.dbas) so
             ' a click on row N pops the modal for the same field the
             ' user sees on that visual line.
@@ -1230,6 +1239,13 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
             propRows = APPEND(propRows, "Text   " + sw.Text)
             propRows = APPEND(propRows, fmt.Sprintf("Pos    %d, %d", sw.X, sw.Y))
             propRows = APPEND(propRows, fmt.Sprintf("Size   %d x %d", sw.W, sw.H))
+            ' An extension widget's own properties (extensions.dbas).
+            IF isExtWidget(sw.Kind) THEN
+                DIM xpi AS INTEGER
+                FOR xpi = 5 TO extPropRowCount(sw) - 1
+                    propRows = APPEND(propRows, extPropRow(sw, xpi))
+                NEXT xpi
+            END IF
             ' Kind-specific property rows. Order matches the FOR loop
             ' in propRowEditContext so clicks dispatch correctly.
             IF sw.Kind = "Checkbox" OR sw.Kind = "RadioButton" THEN
@@ -1342,6 +1358,7 @@ FUNCTION renderRightPane(m AS Model, width AS INTEGER, height AS INTEGER, xOrigi
             DIM bgLbl AS STRING = "(inherit)"
             IF sw.BgColor <> "" THEN bgLbl = sw.BgColor
             propRows = APPEND(propRows, "Bg     " + bgLbl)
+            END IF
         ELSE
             ' No widget selected → form-level properties. Fg/Bg rows open
             ' the color picker (formClickPropAt maps these row indices).

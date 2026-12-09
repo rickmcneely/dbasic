@@ -37,7 +37,8 @@ session (open tabs, pane sizes) in `~/.dbtui-state.json`.
 
 Without the UI, `dbtui gen <project>.dbproj` regenerates a project's `.dbas`
 (all of its files, for a project with several forms) exactly as F5 does, and
-then exits. That is what the test suite uses.
+then exits. That is what the test suite uses. `dbtui ext …` manages the
+widgets and tools you write yourself (see [EXTENSIONS.md](EXTENSIONS.md)).
 
 ```bash
 ./dbtui gen examples/quit_demo/quit_demo.dbproj
@@ -51,7 +52,7 @@ dbasic run examples/quit_demo/quit_demo.dbas
 | Menu bar (top) | File, Edit, View, Run, Window, Help. F10 or Alt+letter opens a menu. |
 | Left pane | The project tree. A click on a folder's `▸` / `▾` marker opens or closes it at once. A click on a name selects the row, and a second click (or Enter) opens the file or toggles the folder — select, then open, as in a file manager, so a file can be picked out without opening a tab. |
 | Middle pane | The form designer or the code editor, one tab per open file. F7 switches between a form and its code. |
-| Right pane, top | A list with two tabs. The first is **Widgets** (the palette) while a form is showing and **Outline** while code is showing: the file's top-level declarations (`S` SUB, `F` FUNCTION, `T` TYPE, `V` a DIM, `C` a CONST) and, indented under the routine or TYPE the cursor is in, the names it declares (`p` parameter, `l` local, `f` field). Click a row to go to its line. The second, **Tools**, is a list of shortcuts: New Form, Menu Editor, Check, Run, Find in Files, Go to Line, Command Palette, Quick Open, Keybindings, About. Click a row to run it. |
+| Right pane, top | A list with two tabs. The first is **Widgets** (the palette) while a form is showing and **Outline** while code is showing: the file's top-level declarations (`S` SUB, `F` FUNCTION, `T` TYPE, `V` a DIM, `C` a CONST) and, indented under the routine or TYPE the cursor is in, the names it declares (`p` parameter, `l` local, `f` field). Click a row to go to its line. The second, **Tools**, lists the components a program can use that have no face on screen: Timer, TcpClient, TcpServer, UdpSocket, HttpClient, NetCfg, Process, FileWatcher, Settings, and the Dialog box (see [Tools](#tools-components-with-no-face)), then any tools you installed yourself (see [extensions](#your-own-widgets-and-tools-extensions)). Click one to add it to the form showing. The shortcuts it used to hold (Menu Editor, Command Palette, Quick Open and the rest) are in the menus. |
 | Right pane, bottom | Properties of the selected widget, or of the form when nothing is selected. |
 | Output pane (F12) | Compiler output and Find in Files results. Click a `file:line` row to jump there. Run > Clear Output empties it. |
 | Status bar | The last message, the cursor position, and key hints. A long message takes the room it needs: hints are dropped from the right to fit it. |
@@ -110,7 +111,7 @@ to be renamed there too (Find in Files lists the places).
    The form must already be saved (Ctrl+S). DBtui writes the handler stub into
    the form's `.dbas` and opens it with the cursor in the new SUB.
 5. **Edit menus.** Select a Menubar and press Ctrl+E (or click its Menus
-   property, or use Tools > Menu Editor). In the editor: `a` adds an item, `x`
+   property, or use View > Menu Editor). In the editor: `a` adds an item, `x`
    deletes one, `.` and `,` indent and outdent it (indenting makes a submenu),
    `[` and `]` move it up and down, `s` makes it a separator, `c` checks it,
    `g` greys it out, Tab edits its caption, name and shortcut label, Enter
@@ -126,6 +127,10 @@ to be renamed there too (Find in Files lists the places).
 7. **Run.** F5 saves the form, regenerates its `.dbas`, compiles it, and hands
    the terminal to the program. Compile errors go to the Output pane instead.
    F8 only checks the code.
+
+A Tool (from the Tools tab) is placed and wired the same way, but it has no
+size and is never drawn: the designer shows it as a `◆ Kind name` stamp you
+can drag out of the way, and its properties are its own (below).
 
 ### Properties every widget has
 
@@ -407,7 +412,7 @@ code generated from it.
 
 ## Widget reference
 
-There are 19 kinds. Handler signatures: `KeyDown(key AS STRING)` gets the key's
+There are 19 kinds; eighteen are on the Widgets tab and the Dialog is on the Tools tab. Handler signatures: `KeyDown(key AS STRING)` gets the key's
 name (`"a"`, `"enter"`, `"ctrl+s"`); `KeyPress(key AS STRING)` gets the typed
 text and fires only for keys that type something; `KeyUp(key AS STRING)` gets
 the name of a key that was released (on terminals that report releases — see
@@ -576,6 +581,92 @@ Notes on behaviour:
   is passed through). A form with a Canvas also gets the raw `Form_Key` and
   `Form_Mouse` hooks below. `examples/editor_demo` and
   `examples/splitpane_demo` show what can be built this way.
+
+## Tools: components with no face
+
+The Tools tab holds what Visual Basic kept in the same box beside the
+controls: components that do a job for the program without being drawn — a
+timer, a socket. Each one placed on a form brings ready-made code into the
+generated `.dbas`: helpers named after it, and events that arrive in your
+code on the UI thread exactly like a button's Click (a background goroutine
+does the waiting, and hands each event to the program to run between
+redraws, so a handler may set widgets freely). Tools start when the program
+starts and stop when it ends; in a project of several forms, a form's tools
+run whether or not the form is open.
+
+The first event in each list is the one DBtui writes a stub for; the others
+are called only if your code has a SUB of that name (right-click the stamp
+to add one). `name` stands for the tool's name.
+
+| Tool | Properties | Helpers | Events |
+|------|------------|---------|--------|
+| **Timer** | Interval (ms), Enabled | `name_Enabled()`, `name_SetEnabled(b)`, `name_Interval()`, `name_SetInterval(ms)` | `Timer()` |
+| **TcpClient** | Host, Port, Lines (LineMode) | `name_Connect()`, `name_Close()`, `name_Send(text)`, `name_IsConnected()`, `name_Host/SetHost`, `name_Port/SetPort` | `DataArrival(data)`, `Connected()`, `Closed()`, `Error(message)` |
+| **TcpServer** | Port (0 = any free one), Lines, Listen | `name_Listen()`, `name_Stop()`, `name_Send(conn, text)`, `name_Broadcast(text)`, `name_Disconnect(conn)`, `name_Clients()`, `name_Listening()`, `name_Address()`, `name_Port/SetPort` | `DataArrival(conn, data)`, `ClientConnected(conn, address)`, `ClientClosed(conn)`, `Error(message)` |
+| **UdpSocket** | LocalPort (Port; 0 = any free one), RemoteHost (Host), RemotePort (ToPort), AutoOpen (Open) | `name_Open()`, `name_Close()`, `name_Send(text)`, `name_SendTo(address, text)`, `name_IsOpen()`, `name_Address()`, `name_LocalPort/SetLocalPort`, `name_RemoteHost/SetRemoteHost`, `name_RemotePort/SetRemotePort` | `DataArrival(data, address)`, `Error(message)` |
+| **NetCfg** | Interval (ms; 0 = only on Refresh) | `name_Refresh()`, `name_Ready()`, `name_Nics()` (a list of `NetCfgNic`), `name_Nic(name)`, `name_NicNames()`, `name_Hostname()`, `name_PrimaryIP()`, `name_Gateway()`, `name_GatewayNic()`, `name_DNS()`, `name_SearchDomains()`, `name_TakenAt()`, `name_Report()`, `name_NicReport(name)`, `name_Interval/SetInterval`; `NetCfgSize(bytes)` | `Updated()`, `Changed()`, `Error(message)` |
+| **HttpClient** | URL, Timeout (s) | `name_Get(url)`, `name_Post(url, contentType, body)`, `name_Cancel()`, `name_Busy()`, `name_URL/SetURL` | `Response(status, body)`, `Error(message)` |
+| **Process** | Command, WorkDir, AutoRun | `name_Start()`, `name_Run(cmdline)`, `name_Send(text)`, `name_CloseInput()`, `name_Kill()`, `name_Running()`, `name_Command/SetCommand` | `Output(text)`, `Exited(code)`, `Error(message)` |
+| **FileWatcher** | Path, Interval (ms), Enabled | `name_Path/SetPath`, `name_Enabled/SetEnabled`, `name_Interval/SetInterval` | `Changed(path)` |
+| **Settings** | AppName | `name_Get(key, default)`, `name_Set(key, value)`, `name_Delete(key)`, `name_Keys()`, `name_File()` | — |
+| **Dialog** | Kind and the rest (see the widget reference) | `Show<Name>()` | `Close(button …)` |
+
+Notes:
+
+- **Lines.** With LineMode on, each DataArrival is one line without its
+  newline, and Send adds one; off, DataArrival gets whatever arrived.
+- **Process** runs its command line through the system shell (`sh -c`, or
+  `cmd /C` on Windows), so pipes and `;` work; output and errors both arrive
+  as Output lines. `Run(cmdline)` sets the command and starts it.
+- **FileWatcher** polls (portable, no extra package): it reports a file, or
+  any file in a folder, that is created, changed or deleted.
+- **Settings** keeps `key value` pairs in `settings.txt` in the user's
+  config folder (`~/.config/<AppName>/` on Linux), written on every Set.
+- **UdpSocket** has no connection: each Send is one datagram (it may be
+  lost, or arrive out of order) and each one that arrives is one
+  DataArrival, with the sender's `host:port` — pass that to `SendTo` to
+  answer it. Send and SendTo open the port first if it is not open. A
+  RemoteHost of `255.255.255.255` broadcasts. With LocalPort 0,
+  `name_LocalPort()` says the port the system chose.
+- **NetCfg** reads in the background, once at the start and then every
+  Interval: every network interface as a `NetCfgNic` (Name, Index, MAC, MTU,
+  Up, Running, Loopback, Flags, IPv4 and IPv6 as `address/prefix`, State,
+  SpeedMbps, RxBytes, TxBytes, and RxRate / TxRate in bytes a second since
+  the reading before), the host name, the default IPv4 gateway and its
+  interface, the address the machine goes out from, the DNS servers and
+  search domains. `Updated` follows every reading; `Changed` only when
+  something other than the traffic moved. State, speed and the traffic
+  come from Linux's `/sys`; elsewhere State is up or down and they stay 0.
+  The gateway comes from `/proc/net/route` on Linux, `route -n get
+  default` on macOS and the BSDs, `route print` on Windows; DNS from
+  `resolv.conf`, or on Windows from PowerShell (asked every 30 seconds, or
+  on Refresh, as it is slow).
+- `examples/tools_demo` uses every tool but the Dialog and NetCfg;
+  `examples/netcfg_demo` shows NetCfg.
+
+## Your own widgets and tools (extensions)
+
+You can add widgets and tools of your own without rebuilding DBtui. An
+extension is a folder with a JSON manifest (`<Kind>.dbext`: its properties,
+events and design-time look) and a DBasic template (`<Kind>.dbas`: the code
+copied into every program that uses it). Once installed, it appears at the
+end of the Widgets or Tools palette, marked `◇`. From there you place it,
+set its properties, add its event handlers and run it like a built-in kind.
+
+```bash
+dbtui ext new widget Gauge          # a working widget to start from
+dbtui ext check Gauge               # is the manifest right?
+dbtui ext install Gauge             # for you; --project <dir> for one project
+dbtui ext list                      # what DBtui finds, and anything it skipped
+```
+
+Extensions are read from your user folder (`$DBTUI_EXTENSIONS`, else
+`~/.config/dbtui/extensions`) and from a project's own `extensions/` folder.
+The generated program contains the template's code, so it builds anywhere.
+**[EXTENSIONS.md](EXTENSIONS.md)** is the full guide: the manifest, the
+template's placeholders and the routines DBtui calls, events, goroutines,
+and the commands. `examples/ext_demo` uses a `Stepper` widget and a
+`Countdown` tool from its own `extensions/` folder.
 
 ## Widgets created at run time
 
@@ -777,8 +868,8 @@ Three scripts under `test/`. Run them from this directory; each prints
 | Script | What it proves |
 |---|---|
 | `bash test/codegen_golden.sh` | The IDE builds, and regenerating each of the 29 example projects reproduces its committed `.dbas` files byte for byte. |
-| `bash test/smoke_widgets.sh` | The generated programs behave (432 cases): twenty-six of them are built and driven under a pseudo-terminal, and the screen is checked after keys, clicks, wheel events and changes of the terminal's size (grown, shrunk under the form's designed size, restored; a bordered form's maximise glyph). The Windows Terminal relaunch is checked through its dry run: the exact command line for a plain launch, arguments, a designed title, `Form_StartSize` and a multi-form program, and every case that must not relaunch. KeyUp is checked against a driver that answers as a kitty-protocol terminal and is sent the protocol's release reports, and against one that does not answer. The signal cases send a running program SIGTERM, SIGINT, SIGHUP and SIGKILL, and close its terminal under it, then read what its `Form_QueryClose` and `Form_Close` wrote. |
-| `bash test/smoke_ide.sh` | The IDE's own UI behaves (159 cases): About, the Tools tab, the replace walk, the New Form confirmation and what a second form does to a project, the event popup (KeyUp among its events, a handler written with its signature and wired in), the designer's colour preview, its TabStrip pages and a file Dialog's properties, the Parent property's validation, Run > Clear Output, the Menu Editor, dragging a Panel or TabStrip with its children, removing and renaming a form, the offer to comment out the lines that used a removed form, a form's own names made private to it and the report of a name that is still declared twice, a widget rename carried into the other forms' files, F7 and F8 from a per-form file, the status bar making room for a long message, the project tree's folder markers, the find switches (case, whole word, regular expressions with `$1`) in Find, Replace and Find in Files, by their function keys and by Alt+C / Alt+W / Alt+R, the scope-aware outline, and Rename Symbol. It runs the IDE with a scratch HOME and working directory. |
+| `bash test/smoke_widgets.sh` | The generated programs behave (437 cases): twenty-seven of them are built and driven under a pseudo-terminal, and the screen is checked after keys, clicks, wheel events and changes of the terminal's size (grown, shrunk under the form's designed size, restored; a bordered form's maximise glyph). The Windows Terminal relaunch is checked through its dry run: the exact command line for a plain launch, arguments, a designed title, `Form_StartSize` and a multi-form program, and every case that must not relaunch. KeyUp is checked against a driver that answers as a kitty-protocol terminal and is sent the protocol's release reports, and against one that does not answer. The signal cases send a running program SIGTERM, SIGINT, SIGHUP and SIGKILL, and close its terminal under it, then read what its `Form_QueryClose` and `Form_Close` wrote. |
+| `bash test/smoke_ide.sh` | The IDE's own UI behaves (162 cases): About, the Tools tab (its components put on a form, with their own properties) and the menu routes to the shortcuts it used to hold, the replace walk, the New Form confirmation and what a second form does to a project, the event popup (KeyUp among its events, a handler written with its signature and wired in), the designer's colour preview, its TabStrip pages and a file Dialog's properties, the Parent property's validation, Run > Clear Output, the Menu Editor, dragging a Panel or TabStrip with its children, removing and renaming a form, the offer to comment out the lines that used a removed form, a form's own names made private to it and the report of a name that is still declared twice, a widget rename carried into the other forms' files, F7 and F8 from a per-form file, the status bar making room for a long message, the project tree's folder markers, the find switches (case, whole word, regular expressions with `$1`) in Find, Replace and Find in Files, by their function keys and by Alt+C / Alt+W / Alt+R, the scope-aware outline, and Rename Symbol. It runs the IDE with a scratch HOME and working directory. |
 
 A fourth, `bash test/real_kitty.sh`, runs `keyup_demo` in the real kitty
 terminal on a virtual display (it needs `kitty`, `Xvfb` and `xdotool`, and

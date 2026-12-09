@@ -1,0 +1,77 @@
+' ---------------------------------------------------------------------------
+' Countdown — a tool: it has no face on screen, only events and helpers.
+'
+' A TEMPLATE, filled in once for every Countdown on a form:
+'   $N             the tool's name (for example cdn)
+'   $P_Seconds     its Seconds property, as a number
+'   $P_AutoStart   its AutoStart property, as TRUE or FALSE
+' ---------------------------------------------------------------------------
+
+DIM _$N_From AS INTEGER = $P_Seconds
+DIM _$N_Left AS INTEGER = $P_Seconds
+DIM _$N_Auto AS BOOLEAN = $P_AutoStart
+DIM _$N_Quit AS CHAN OF BOOLEAN
+DIM _$N_Begun AS BOOLEAN
+
+' $N_Start — DBtui calls it once when the program starts. The program may
+' call it too, to (re)start the count after Stop or Done.
+SUB $N_Start()
+    ' The first call is DBtui's: run now only when AutoStart is on.
+    IF NOT _$N_Begun THEN
+        _$N_Begun = TRUE
+        IF NOT _$N_Auto THEN RETURN
+    END IF
+    $N_Stop()
+    IF _$N_Left <= 0 THEN _$N_Left = _$N_From
+    _$N_Quit = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Run(_$N_Quit)
+END SUB
+
+' $N_Stop — DBtui calls it when the program ends; the program may call it to
+' pause the count (Start carries on from where it stopped).
+SUB $N_Stop()
+    IF _$N_Quit <> NIL THEN
+        SEND TRUE TO _$N_Quit
+        _$N_Quit = NIL
+    END IF
+END SUB
+
+' $N_Reset — back to Seconds, stopped.
+SUB $N_Reset()
+    $N_Stop()
+    _$N_Left = _$N_From
+END SUB
+
+' $N_Remaining — the seconds still to go.
+FUNCTION $N_Remaining() AS INTEGER
+    RETURN _$N_Left
+END FUNCTION
+
+' $N_SetSeconds — the number a fresh count starts from.
+SUB $N_SetSeconds(n AS INTEGER)
+    _$N_From = n
+END SUB
+
+' _$N_Run — the goroutine. It only waits: every change to the program's
+' state is handed to the UI thread with _dbtuiToolPost, so the event
+' handlers may set widgets exactly as a button's Click does.
+SUB _$N_Run(quit AS CHAN OF BOOLEAN)
+    DIM tk AS POINTER TO time.Ticker = time.NewTicker(time.Second)
+    DEFER tk.Stop()
+    DO
+        SELECT
+            CASE RECEIVE FROM quit
+                EXIT SUB
+            CASE RECEIVE FROM tk.C
+                _dbtuiToolPost(SUB()
+                    IF _$N_Left <= 0 THEN RETURN
+                    _$N_Left = _$N_Left - 1
+                    $N_Tick(_$N_Left)            ' raise Tick
+                    IF _$N_Left = 0 THEN
+                        $N_Stop()
+                        $N_Done()                ' raise Done
+                    END IF
+                END SUB)
+        END SELECT
+    LOOP
+END SUB

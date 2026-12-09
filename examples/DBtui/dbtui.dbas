@@ -245,6 +245,26 @@ TYPE DesignWidget
     ' (top-left, stretch, ...) are still understood. Edited via the preset enum
     ' row or the visual edge picker (right-click the Anchor row).
     DIM Anchors     AS STRING  ' "" (=T,L) | edge CSV like "B,L" / "T,L,R" / "T,B,L,R"
+
+    ' --- Tool properties ----------------------------------------------
+    ' A Tool (a Timer, a TcpClient ... — widgets/tools.dbas) keeps its
+    ' properties here by name ("Interval" -> "1000"); one it does not list
+    ' has the default from toolProps. Left out of the .dbproj when empty, so
+    ' projects without tools save exactly as before.
+    DIM Props AS MAP OF STRING TO STRING `json:"Props,omitempty"`
+END TYPE
+
+' ToolProp — one property of a Tool kind, as widgets/tools.dbas lists them:
+' its key in DesignWidget.Props, the short label of its Properties row, the
+' prompt of its edit box, its kind ("text", "int" or "enum"), the options of
+' an enum (comma-separated) and the value it starts with.
+TYPE ToolProp
+    DIM Key    AS STRING
+    DIM Label  AS STRING
+    DIM Prompt AS STRING
+    DIM Kind   AS STRING
+    DIM Opts   AS STRING
+    DIM Def    AS STRING
 END TYPE
 
 TYPE DesignForm
@@ -371,8 +391,8 @@ TYPE Model
     ' Right-pane sub-tab. The strip across the top of the right pane
     ' shows [ Widgets ] [ Tools ]; clicking flips this between "list"
     ' (widgets/outline + properties — the original behaviour) and
-    ' "tools" (clickable shortcuts to the design / build commands —
-    ' see toolItems in render.dbas). The label that's currently active gets
+    ' "tools" (the components with no face — Timer, TcpClient, Dialog ...
+    ' — a click puts one on the form; see widgets/tools.dbas). The label that's currently active gets
     ' inverted; rendering of the body switches on this value.
     DIM RightTab AS STRING               ' "list" or "tools"
     ' Scroll offset into the (alphabetical) Widgets palette so every kind is
@@ -920,6 +940,10 @@ FUNCTION buildMenus(m AS Model) AS []MenuDef
     viewItems = APPEND(viewItems, mkItem("(F)orm Designer  F7", "view.form"))
     viewItems = APPEND(viewItems, mkItem("(C)ode Editor    F7", "view.code"))
     viewItems = APPEND(viewItems, mkItem("(N)ew Form          ", "view.newform"))
+    viewItems = APPEND(viewItems, mkSep())
+    viewItems = APPEND(viewItems, mkItem("(M)enu Editor  Ctrl+E", "tools.menueditor"))
+    viewItems = APPEND(viewItems, mkItem("Command (P)alette Ctrl+Shift+P", "tools.cmdpalette"))
+    viewItems = APPEND(viewItems, mkItem("(Q)uick Open    Ctrl+P", "tools.quickopen"))
     menus = APPEND(menus, mkMenu("(V)iew", viewItems))
 
     DIM runItems AS []MenuItem
@@ -2354,21 +2378,27 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 RETURN m, NIL
             END IF
         END IF
-        ' (2.6) Tools tab rows — each runs its action (toolItems order;
-        '       rows start at y = 3, as many as the list box shows).
+        ' (2.6) Tools tab rows — a click puts that Tool on the form (toolKindByIdx
+        '       order; rows start at y = 3, as many as the list box shows),
+        '       exactly as a Widgets-palette click adds a widget. Tools live on
+        '       forms, so in the code editor the click only says so.
         IF m.RightTab = "tools" AND mcMsg.X >= m.Width - m.RightW AND mcMsg.X < m.Width AND mcMsg.Y >= 3 THEN
             DIM tlBot AS INTEGER = 0
             IF m.BottomVisible THEN tlBot = effBottomH(m)
             DIM tlBodyH AS INTEGER = m.Height - 2 - tlBot
             IF tlBodyH < 4 THEN tlBodyH = 4
             DIM tlRow AS INTEGER = mcMsg.Y - 3
-            DIM tlTools AS []CmdPaletteItem = toolItems()
-            IF tlRow < (tlBodyH - 1) / 2 - 2 AND tlRow < LEN(tlTools) THEN
-                DIM tlQuit AS BOOLEAN
-                DIM tlCmd AS tea.Cmd
-                tlQuit, tlCmd = invokeAction(@m, tlTools[tlRow].Action)
-                IF tlQuit THEN RETURN m, tea.Quit
-                RETURN m, tlCmd
+            IF tlRow < (tlBodyH - 1) / 2 - 2 AND tlRow < toolKindCount() THEN
+                IF m.ViewMode <> "form" THEN
+                    m.Status = "Tools go on a form: open one with F7, then pick " + toolKindByIdx(tlRow)
+                    RETURN m, NIL
+                END IF
+                IF NOT hasActiveTab(m) OR m.Tabs[m.TabIdx].Kind <> "form" THEN
+                    newUntitledForm(@m)
+                END IF
+                formAddWidget(@m, toolKindByIdx(tlRow))
+                invalidateEditorCache(@m)
+                RETURN m, NIL
             END IF
         END IF
         ' (3) Tabs caption row (y = 1) in code mode with open tabs.
@@ -2518,7 +2548,7 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
             ' resize-drag (changes W/H) instead of selecting/moving.
             IF m.Tabs[m.TabIdx].SelWidget >= 0 AND m.Tabs[m.TabIdx].SelWidget < LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN
                 DIM rsw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[m.Tabs[m.TabIdx].SelWidget]
-                IF fcx = rsw.X + rsw.W - 1 AND fcy = rsw.Y + rsw.H - 1 AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) THEN
+                IF fcx = rsw.X + rsw.W - 1 AND fcy = rsw.Y + rsw.H - 1 AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) AND NOT isCodeTool(rsw.Kind) THEN
                     m.DragMode = "formResize"
                     RETURN m, NIL
                 END IF
@@ -2694,6 +2724,14 @@ FUNCTION (m AS Model) Update(msg AS tea.Msg) AS (tea.Model, tea.Cmd)
                 ' border); height = event count + 2 (top/bottom border).
                 DIM rcKind AS STRING = m.Tabs[m.TabIdx].Form.Widgets[rcW].Kind
                 DIM rcEvs AS []STRING = widgetEvents(rcKind)
+                ' A tool with no events (Settings) has nothing to pick: say how
+                ' it is used instead of opening an empty popup.
+                IF LEN(rcEvs) = 0 THEN
+                    m.CtxWidget = 0 - 1
+                    DIM rcNm AS STRING = m.Tabs[m.TabIdx].Form.Widgets[rcW].Name
+                    m.Status = rcKind + " has no events: call " + rcNm + "_Get / " + rcNm + "_Set from your code"
+                    RETURN m, NIL
+                END IF
                 DIM rcOuterW AS INTEGER = ctxEventMaxW(m) + 2 + 2
                 DIM rcOuterH AS INTEGER = LEN(rcEvs) + 2
                 DIM rcAx AS INTEGER = mcMsg.X
@@ -3705,6 +3743,8 @@ INCLUDE "internal/widgets/scrollpanel.dbas"
 INCLUDE "internal/widgets/menubar.dbas"
 INCLUDE "internal/widgets/panel.dbas"
 INCLUDE "internal/widgets/dialog.dbas"
+INCLUDE "internal/widgets/tools.dbas"
+INCLUDE "internal/extensions.dbas"
 INCLUDE "internal/events.dbas"
 INCLUDE "internal/live.dbas"
 INCLUDE "internal/dynamic.dbas"
@@ -4018,6 +4058,12 @@ SUB Main()
     ' writes it back. Useful for CI, scripted regen, and for shipping
     ' worked examples without requiring the user to spin up the TUI.
     DIM args AS []STRING = os.Args
+    ' `dbtui ext ...` — list, check, install, remove or start an extension
+    ' (a user-written widget or tool: internal/extensions.dbas).
+    IF LEN(args) >= 2 AND args[1] = "ext" THEN os.Exit(extCommand(args[2:]))
+    ' The user's extensions and ./extensions; a project's own are read when
+    ' it is opened (readProjectFromDisk).
+    extLoadStartup()
     IF LEN(args) >= 2 AND args[1] = "gen" THEN
         IF LEN(args) < 3 THEN
             fmt.Fprintln(os.Stderr, "usage: dbtui gen <form.dbproj>")
@@ -4044,6 +4090,11 @@ SUB Main()
             fmt.Fprintln(os.Stderr, "empty project:", gpath)
             os.Exit(1)
         END IF
+        ' Kinds whose extension is not installed are left out: warn.
+        FOR EACH gf IN gproj.Forms
+            DIM gmiss AS []STRING = formUnknownKinds(gf)
+            IF LEN(gmiss) > 0 THEN fmt.Fprintln(os.Stderr, "warning: form " + gf.Name + ": not installed, left out of the program: " + strings.Join(gmiss, ", ") + " (see EXTENSIONS.md)")
+        NEXT
         ' Several forms: one file per form plus the program that joins
         ' them (multiform.dbas).
         IF LEN(gproj.Forms) > 1 THEN

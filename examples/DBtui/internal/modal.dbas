@@ -145,6 +145,12 @@ END SUB
 ' wprop:* enum `key`. Shared by the dropdown commit and the left-click cycle.
 SUB applyWidgetEnum(m AS POINTER TO Model, sel AS INTEGER, key AS STRING, val AS STRING)
     IF sel < 0 OR sel >= LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN RETURN
+    ' A Tool's own property (widgets/tools.dbas).
+    IF strings.HasPrefix(key, "tprop:") THEN
+        DIM tpWhy AS STRING = toolApplyProp(m, key, val)
+        IF tpWhy <> "" THEN m.Status = "not changed: " + tpWhy
+        RETURN
+    END IF
     IF key = "wprop:orient" THEN
         m.Tabs[m.TabIdx].Form.Widgets[sel].Orient = val
     ELSEIF key = "wprop:dialogkind" THEN
@@ -623,6 +629,13 @@ FUNCTION dispatchModalClose(m AS POINTER TO Model, button AS STRING, text AS STR
         IF sfPath = "" THEN RETURN FALSE, NIL
         m.Tabs[m.TabIdx].Path = sfPath
         saveForm(m)
+        RETURN FALSE, NIL
+    END IF
+    ' "tprop:<Key>" — a Tool's own property (widgets/tools.dbas checks and
+    ' stores it).
+    IF strings.HasPrefix(m.ModalContext, "tprop:") THEN
+        DIM tpWhy AS STRING = toolApplyProp(m, m.ModalContext, text)
+        IF tpWhy <> "" THEN m.Status = "not changed: " + tpWhy
         RETURN FALSE, NIL
     END IF
     ' "wprop:*" — widget property edits from clicks on the

@@ -1,0 +1,2007 @@
+' =========================================================================
+' widgets/tools.dbas — the Tools tab: components with no face.
+'
+' VB6 kept a second kind of control in its toolbox: the ones the program
+' uses but the user never sees — the Timer, the Winsock socket, the Inet
+' control. A Tool is DBtui's version. It is dropped on a form like a widget,
+' shows on the design canvas as a small stamp (◆ Timer timer1) so it can be
+' selected, renamed and given properties, and has events and helpers like
+' any widget; at run time it draws nothing.
+'
+'   Dialog       a message, input or file-picker box (internal/widgets/
+'                dialog.dbas — it is generated as a widget; listed here
+'                because the form does not show it until the program does)
+'   FileWatcher  <Name>_Changed(path) when a file or a folder's files change
+'   HttpClient   web requests; <Name>_Response(status, body)
+'   NetCfg       the network setup, read live: every NIC (addresses, state,
+'                speed, traffic), host name, gateway, DNS; <Name>_Updated()
+'   Process      runs a command line; <Name>_Output(text) per line it prints
+'   Settings     values kept between runs, in the user's config folder
+'   TcpClient    a TCP connection; <Name>_DataArrival(data)
+'   TcpServer    accepts TCP connections; <Name>_DataArrival(conn, data)
+'   Timer        <Name>_Timer() every Interval milliseconds
+'   UdpSocket    sends and receives UDP datagrams; <Name>_DataArrival(data,
+'                address)
+'
+' How a Tool works in the generated program. Its background work (a
+' ticker, a socket read, a running command) is a goroutine. A goroutine
+' must not touch the UI, so each event is handed to the UI thread as a
+' closure riding on the wake message (_dbtuiToolPost); Update runs it there
+' and the handler sees a consistent model, exactly like a click handler.
+' Every tool keeps a generation number: stopping or restarting it bumps the
+' number, and a late event from the old run sees the change and is dropped.
+'
+' A Tool's properties are kept in DesignWidget.Props (a map, so a new tool
+' needs no new field); toolProps lists each kind's properties with their
+' defaults, and the Properties panel, the inline editor and the generator
+' all read that one table.
+'
+' Code generation: generateFormPrelude takes the tools out of the form
+' (formWithoutTools) before its visual pass, so a form with no tools — every
+' form written before Tools existed — generates exactly the code it always
+' did; toolsEmit* below then add the tools' code.
+' =========================================================================
+
+' --- The palette ----------------------------------------------------------
+
+' toolKindCount / toolKindByIdx — the Tools tab's list, alphabetical, as the
+' Widgets tab is. One list feeds both the render and the click hit-test.
+' After DBtui's own come the tools installed as extensions
+' (extensions.dbas), alphabetical too.
+FUNCTION toolKindCount() AS INTEGER
+    RETURN toolBuiltinCount() + LEN(extKindsOf("tool"))
+END FUNCTION
+
+FUNCTION toolBuiltinCount() AS INTEGER
+    RETURN 10
+END FUNCTION
+
+FUNCTION toolKindByIdx(i AS INTEGER) AS STRING
+    IF i >= toolBuiltinCount() THEN
+        DIM xs AS []STRING = extKindsOf("tool")
+        IF i - toolBuiltinCount() < LEN(xs) THEN RETURN xs[i - toolBuiltinCount()]
+        RETURN ""
+    END IF
+    SELECT CASE i
+        CASE 0
+            RETURN "Dialog"
+        CASE 1
+            RETURN "FileWatcher"
+        CASE 2
+            RETURN "HttpClient"
+        CASE 3
+            RETURN "NetCfg"
+        CASE 4
+            RETURN "Process"
+        CASE 5
+            RETURN "Settings"
+        CASE 6
+            RETURN "TcpClient"
+        CASE 7
+            RETURN "TcpServer"
+        CASE 8
+            RETURN "Timer"
+        CASE 9
+            RETURN "UdpSocket"
+    END SELECT
+    RETURN ""
+END FUNCTION
+
+' toolBlurb — the few words shown beside a tool's name in the Tools tab
+' (short enough to fit the pane at its default width).
+FUNCTION toolBlurb(kind AS STRING) AS STRING
+    IF isExtKind(kind) THEN RETURN extBlurb(kind)
+    SELECT CASE kind
+        CASE "Dialog"
+            RETURN "message boxes"
+        CASE "FileWatcher"
+            RETURN "file changes"
+        CASE "HttpClient"
+            RETURN "web requests"
+        CASE "NetCfg"
+            RETURN "network setup"
+        CASE "Process"
+            RETURN "run commands"
+        CASE "Settings"
+            RETURN "saved values"
+        CASE "TcpClient"
+            RETURN "TCP connect"
+        CASE "TcpServer"
+            RETURN "TCP listen"
+        CASE "Timer"
+            RETURN "every N ms"
+        CASE "UdpSocket"
+            RETURN "UDP datagrams"
+    END SELECT
+    RETURN ""
+END FUNCTION
+
+' isToolKind — a kind listed on the Tools tab (Dialog included).
+FUNCTION isToolKind(kind AS STRING) AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO toolKindCount() - 1
+        IF toolKindByIdx(i) = kind THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+END FUNCTION
+
+' isCodeTool — a Tool generated by this file. (Dialog is a Tool on the
+' palette but is generated as a widget.)
+FUNCTION isCodeTool(kind AS STRING) AS BOOLEAN
+    RETURN isToolKind(kind) AND kind <> "Dialog"
+END FUNCTION
+
+' --- Properties -------------------------------------------------------------
+
+' toolProp — build one ToolProp row of the table below.
+FUNCTION toolProp(key AS STRING, label AS STRING, prompt AS STRING, kind AS STRING, opts AS STRING, def AS STRING) AS ToolProp
+    DIM p AS ToolProp
+    p.Key = key
+    p.Label = label
+    p.Prompt = prompt
+    p.Kind = kind
+    p.Opts = opts
+    p.Def = def
+    RETURN p
+END FUNCTION
+
+' toolProps — each Tool's properties, in Properties-panel order. Kind is
+' "text", "int" (a whole number) or "enum" (one of Opts, comma-separated).
+' Def is the value a new tool starts with, and the value of a property the
+' .dbproj does not mention.
+FUNCTION toolProps(kind AS STRING) AS []ToolProp
+    IF isExtKind(kind) THEN RETURN extProps(kind)
+    DIM ps AS []ToolProp
+    SELECT CASE kind
+        CASE "Timer"
+            APPEND(ps, toolProp("Interval", "Interval", "milliseconds between Timer events (0 = stopped):", "int", "", "1000"))
+            APPEND(ps, toolProp("Enabled", "Enabled", "runs from the start:", "enum", "no,yes", "yes"))
+        CASE "TcpClient"
+            APPEND(ps, toolProp("Host", "Host", "server name or address:", "text", "", "localhost"))
+            APPEND(ps, toolProp("Port", "Port", "server port:", "int", "", "7000"))
+            APPEND(ps, toolProp("LineMode", "Lines", "one DataArrival per line (Send adds the newline):", "enum", "no,yes", "no"))
+        CASE "TcpServer"
+            APPEND(ps, toolProp("Port", "Port", "port to listen on (0 = any free one):", "int", "", "7000"))
+            APPEND(ps, toolProp("LineMode", "Lines", "one DataArrival per line (Send adds the newline):", "enum", "no,yes", "no"))
+            APPEND(ps, toolProp("Listen", "Listen", "listens from the start:", "enum", "no,yes", "yes"))
+        CASE "HttpClient"
+            APPEND(ps, toolProp("URL", "URL", "address used when Get / Post are given none:", "text", "", ""))
+            APPEND(ps, toolProp("Timeout", "Timeout", "seconds before a request gives up:", "int", "", "30"))
+        CASE "NetCfg"
+            APPEND(ps, toolProp("Interval", "Interval", "milliseconds between readings (0 = only when Refresh is called):", "int", "", "2000"))
+        CASE "Process"
+            APPEND(ps, toolProp("Command", "Command", "command line run by Start:", "text", "", ""))
+            APPEND(ps, toolProp("WorkDir", "WorkDir", "folder it runs in (blank = the program's):", "text", "", ""))
+            APPEND(ps, toolProp("AutoStart", "AutoRun", "runs Command when the program starts:", "enum", "no,yes", "no"))
+        CASE "FileWatcher"
+            APPEND(ps, toolProp("Path", "Path", "file or folder to watch:", "text", "", "."))
+            APPEND(ps, toolProp("Interval", "Interval", "milliseconds between looks:", "int", "", "1000"))
+            APPEND(ps, toolProp("Enabled", "Enabled", "watches from the start:", "enum", "no,yes", "yes"))
+        CASE "UdpSocket"
+            APPEND(ps, toolProp("LocalPort", "Port", "port to receive on (0 = any free one):", "int", "", "7001"))
+            APPEND(ps, toolProp("RemoteHost", "Host", "where Send sends: name or address (255.255.255.255 = broadcast):", "text", "", "localhost"))
+            APPEND(ps, toolProp("RemotePort", "ToPort", "port Send sends to:", "int", "", "7001"))
+            APPEND(ps, toolProp("AutoOpen", "Open", "opens the port from the start:", "enum", "no,yes", "yes"))
+        CASE "Settings"
+            APPEND(ps, toolProp("AppName", "AppName", "folder name under the config dir (blank = program name):", "text", "", ""))
+    END SELECT
+    RETURN ps
+END FUNCTION
+
+' toolPropDef — the default of property `key` of `kind` ("" if none).
+FUNCTION toolPropDef(kind AS STRING, key AS STRING) AS STRING
+    FOR EACH p IN toolProps(kind)
+        IF p.Key = key THEN RETURN p.Def
+    NEXT
+    RETURN ""
+END FUNCTION
+
+' toolPropVal — the value of property `key` on tool `w`: what the user set,
+' else the default.
+FUNCTION toolPropVal(w AS DesignWidget, key AS STRING) AS STRING
+    DIM v AS STRING
+    DIM ok AS BOOLEAN
+    v, ok = w.Props[key]
+    IF ok THEN RETURN v
+    RETURN toolPropDef(w.Kind, key)
+END FUNCTION
+
+' toolPropInt — a number property, falling back to its default (and then
+' to 0) when the stored text is not a whole number.
+FUNCTION toolPropInt(w AS DesignWidget, key AS STRING) AS INTEGER
+    DIM n AS INTEGER
+    DIM err AS ERROR
+    n, err = strconv.Atoi(strings.TrimSpace(toolPropVal(w, key)))
+    IF err = NIL THEN RETURN n
+    n, err = strconv.Atoi(toolPropDef(w.Kind, key))
+    IF err = NIL THEN RETURN n
+    RETURN 0
+END FUNCTION
+
+' toolPropYes — an enum no / yes property.
+FUNCTION toolPropYes(w AS DesignWidget, key AS STRING) AS BOOLEAN
+    RETURN toolPropVal(w, key) = "yes"
+END FUNCTION
+
+' toolPropsWith — a copy of `props` with key set to val. A new map every
+' time: widgets are copied by value (copy / paste, the undo history), and a
+' shared map would let an edit to one copy show up in the other.
+FUNCTION toolPropsWith(props AS MAP OF STRING TO STRING, key AS STRING, val AS STRING) AS MAP OF STRING TO STRING
+    DIM out AS MAP OF STRING TO STRING
+    FOR EACH k, v IN props
+        out[k] = v
+    NEXT
+    out[key] = val
+    RETURN out
+END FUNCTION
+
+' toolPropCheck — "" when val is a valid value for property p, otherwise
+' why not (shown in the status bar). A number must be a whole number of
+' zero or more; an enum one of its options.
+FUNCTION toolPropCheck(p AS ToolProp, val AS STRING) AS STRING
+    IF p.Kind = "int" THEN
+        DIM n AS INTEGER
+        DIM err AS ERROR
+        n, err = strconv.Atoi(val)
+        IF err <> NIL OR n < 0 THEN RETURN p.Key + " is a whole number, 0 or more"
+    END IF
+    IF p.Kind = "enum" THEN
+        FOR EACH o IN strings.Split(p.Opts, ",")
+            IF o = val THEN RETURN ""
+        NEXT
+        RETURN p.Key + " is one of " + strings.ReplaceAll(p.Opts, ",", ", ")
+    END IF
+    RETURN ""
+END FUNCTION
+
+' toolPropByCtx — the property a Properties edit key ("tprop:Interval")
+' names on a tool of `kind`; ok = FALSE when it names none.
+FUNCTION toolPropByCtx(kind AS STRING, ctx AS STRING) AS (ToolProp, BOOLEAN)
+    DIM none AS ToolProp
+    IF NOT strings.HasPrefix(ctx, "tprop:") THEN RETURN none, FALSE
+    DIM key AS STRING = Mid(ctx, 7, LEN(ctx) - 6)
+    FOR EACH p IN toolProps(kind)
+        IF p.Key = key THEN RETURN p, TRUE
+    NEXT
+    RETURN none, FALSE
+END FUNCTION
+
+' toolApplyProp — set property `ctx` ("tprop:<Key>") of the selected tool
+' to `text` (from the inline editor, the input dialog or an enum pick).
+' Returns "" or the reason the value was refused.
+FUNCTION toolApplyProp(m AS POINTER TO Model, ctx AS STRING, text AS STRING) AS STRING
+    DIM sel AS INTEGER = m.Tabs[m.TabIdx].SelWidget
+    IF sel < 0 OR sel >= LEN(m.Tabs[m.TabIdx].Form.Widgets) THEN RETURN ""
+    DIM w AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[sel]
+    DIM p AS ToolProp
+    DIM ok AS BOOLEAN
+    p, ok = toolPropByCtx(w.Kind, ctx)
+    IF NOT ok THEN RETURN ""
+    DIM val AS STRING = text
+    IF p.Kind <> "text" THEN val = strings.ToLower(strings.TrimSpace(text))
+    DIM why AS STRING = toolPropCheck(p, val)
+    IF why <> "" THEN RETURN why
+    m.Tabs[m.TabIdx].Form.Widgets[sel].Props = toolPropsWith(w.Props, p.Key, val)
+    m.Tabs[m.TabIdx].Dirty = TRUE
+    RETURN ""
+END FUNCTION
+
+' toolPropRow — the Properties-panel text of a tool's row `i` (0 = Kind,
+' 1 = Name, then toolProps), "" past the last. propRowEditContext and the
+' panel render both walk this order.
+FUNCTION toolPropRow(w AS DesignWidget, i AS INTEGER) AS STRING
+    IF i = 0 THEN RETURN "Kind   " + w.Kind
+    IF i = 1 THEN RETURN "Name   " + w.Name
+    DIM ps AS []ToolProp = toolProps(w.Kind)
+    IF i - 2 >= LEN(ps) THEN RETURN ""
+    DIM p AS ToolProp = ps[i - 2]
+    DIM shown AS STRING = toolPropVal(w, p.Key)
+    IF shown = "" THEN shown = "(none)"
+    DIM lbl AS STRING = p.Label
+    IF LEN(lbl) < 7 THEN lbl = lbl + strings.Repeat(" ", 7 - LEN(lbl))
+    RETURN lbl + " " + shown
+END FUNCTION
+
+' toolPropRowCount — how many Properties rows a tool has.
+FUNCTION toolPropRowCount(w AS DesignWidget) AS INTEGER
+    RETURN 2 + LEN(toolProps(w.Kind))
+END FUNCTION
+
+' toolRowEditContext — propRowEditContext for a code Tool: the modal title,
+' prompt, current value and edit key of row `rowIdx` (all "" for a row that
+' is not editable: the Kind).
+FUNCTION toolRowEditContext(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING, STRING, STRING)
+    IF rowIdx = 1 THEN RETURN "Edit Name", "Name:", w.Name, "wprop:name"
+    DIM ps AS []ToolProp = toolProps(w.Kind)
+    IF rowIdx < 2 OR rowIdx - 2 >= LEN(ps) THEN RETURN "", "", "", ""
+    DIM p AS ToolProp = ps[rowIdx - 2]
+    RETURN "Edit " + p.Key, p.Prompt, toolPropVal(w, p.Key), "tprop:" + p.Key
+END FUNCTION
+
+' toolRowKind — propRowKind for a code Tool row: "enum" + options, or "text".
+FUNCTION toolRowKind(w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING)
+    DIM ps AS []ToolProp = toolProps(w.Kind)
+    IF rowIdx = 1 THEN RETURN "text", ""
+    IF rowIdx < 2 OR rowIdx - 2 >= LEN(ps) THEN RETURN "", ""
+    IF ps[rowIdx - 2].Kind = "enum" THEN RETURN "enum", ps[rowIdx - 2].Opts
+    RETURN "text", ""
+END FUNCTION
+
+' --- The design canvas ------------------------------------------------------
+
+' toolDefault — a new tool: one row, as wide as its stamp. Its properties
+' start at their defaults (Props stays empty until one is changed).
+FUNCTION toolDefault(w AS DesignWidget) AS DesignWidget
+    w.Text = ""
+    w.H = 1
+    w.W = LEN(toolVisibleText(w)) + 8
+    RETURN w
+END FUNCTION
+
+' toolVisibleText — the design-time stamp: a diamond, the kind, the name.
+' (Dialog keeps its own stamp, dialogVisibleText.)
+FUNCTION toolVisibleText(w AS DesignWidget) AS STRING
+    RETURN "◆ " + w.Kind + " " + w.Name
+END FUNCTION
+
+' --- Events -----------------------------------------------------------------
+
+' toolEvents — the events a code Tool raises, the primary one first (the
+' one generateUserStubs seeds and the generated code always calls; the
+' others are called only when the user section defines them).
+FUNCTION toolEvents(kind AS STRING) AS []STRING
+    IF isExtKind(kind) THEN RETURN extEvents(kind)
+    SELECT CASE kind
+        CASE "Timer"
+            RETURN strings.Split("Timer", ",")
+        CASE "TcpClient"
+            RETURN strings.Split("DataArrival,Connected,Closed,Error", ",")
+        CASE "TcpServer"
+            RETURN strings.Split("DataArrival,ClientConnected,ClientClosed,Error", ",")
+        CASE "HttpClient"
+            RETURN strings.Split("Response,Error", ",")
+        CASE "NetCfg"
+            RETURN strings.Split("Updated,Changed,Error", ",")
+        CASE "Process"
+            RETURN strings.Split("Output,Exited,Error", ",")
+        CASE "FileWatcher"
+            RETURN strings.Split("Changed", ",")
+        CASE "UdpSocket"
+            RETURN strings.Split("DataArrival,Error", ",")
+    END SELECT
+    DIM none AS []STRING
+    RETURN none
+END FUNCTION
+
+' toolEventSig — the parameter list of a code Tool's handler.
+FUNCTION toolEventSig(kind AS STRING, ev AS STRING) AS STRING
+    IF isExtKind(kind) THEN RETURN extEventSig(kind, ev)
+    IF ev = "Error" THEN RETURN "(message AS STRING)"
+    IF kind = "TcpClient" AND ev = "DataArrival" THEN RETURN "(data AS STRING)"
+    IF kind = "TcpServer" AND ev = "DataArrival" THEN RETURN "(conn AS INTEGER, data AS STRING)"
+    IF kind = "TcpServer" AND ev = "ClientConnected" THEN RETURN "(conn AS INTEGER, address AS STRING)"
+    IF kind = "TcpServer" AND ev = "ClientClosed" THEN RETURN "(conn AS INTEGER)"
+    IF kind = "HttpClient" AND ev = "Response" THEN RETURN "(status AS INTEGER, body AS STRING)"
+    IF kind = "Process" AND ev = "Output" THEN RETURN "(text AS STRING)"
+    IF kind = "Process" AND ev = "Exited" THEN RETURN "(code AS INTEGER)"
+    IF kind = "FileWatcher" AND ev = "Changed" THEN RETURN "(path AS STRING)"
+    IF kind = "UdpSocket" AND ev = "DataArrival" THEN RETURN "(data AS STRING, address AS STRING)"
+    RETURN "()"
+END FUNCTION
+
+' toolEventNote — the comment above a seeded or popup-created handler stub.
+FUNCTION toolEventNote(kind AS STRING, ev AS STRING) AS STRING
+    IF isExtKind(kind) THEN RETURN extEventNote(kind, ev)
+    IF ev = "Error" AND kind = "NetCfg" THEN RETURN "the network setup could not be read; message says why"
+    IF ev = "Error" THEN RETURN "a connection or request failed; message says why"
+    SELECT CASE kind + "." + ev
+        CASE "Timer.Timer"
+            RETURN "runs every Interval milliseconds while the timer is Enabled"
+        CASE "TcpClient.DataArrival"
+            RETURN "data from the server (a whole line when LineMode is yes)"
+        CASE "TcpClient.Connected"
+            RETURN "the connection opened by _Connect is ready"
+        CASE "TcpClient.Closed"
+            RETURN "the server closed the connection"
+        CASE "TcpServer.DataArrival"
+            RETURN "data from client conn (a whole line when LineMode is yes)"
+        CASE "TcpServer.ClientConnected"
+            RETURN "client conn connected from address"
+        CASE "TcpServer.ClientClosed"
+            RETURN "client conn went away"
+        CASE "HttpClient.Response"
+            RETURN "a request finished: status (200 = OK) and the body"
+        CASE "NetCfg.Updated"
+            RETURN "a new reading is in (read it with Nics, Gateway, DNS ...)"
+        CASE "NetCfg.Changed"
+            RETURN "the setup changed: a NIC, an address, the gateway or DNS"
+        CASE "Process.Output"
+            RETURN "a line the command printed (output and errors both)"
+        CASE "Process.Exited"
+            RETURN "the command ended; code is its exit code"
+        CASE "FileWatcher.Changed"
+            RETURN "path was created, changed or deleted"
+        CASE "UdpSocket.DataArrival"
+            RETURN "one datagram, sent from address (SendTo(address, ...) answers it)"
+    END SELECT
+    RETURN "edit freely"
+END FUNCTION
+
+' toolEventStub — a complete handler stub for tool w's event ev.
+FUNCTION toolEventStub(w AS DesignWidget, ev AS STRING) AS STRING
+    DIM sig AS STRING = toolEventSig(w.Kind, ev)
+    DIM s AS STRING = "' " + ev + " for " + w.Name + ": " + toolEventNote(w.Kind, ev) + ".\n"
+    s = s + "SUB " + w.Name + "_" + ev + sig + "\n"
+    s = s + "    ' TODO: your code here.\n"
+    ' Each parameter, so that an untouched stub still builds cleanly.
+    FOR EACH param IN strings.Split(strings.Trim(sig, "()"), ",")
+        DIM pn AS STRING = strings.TrimSpace(param)
+        IF strings.Contains(pn, " AS ") THEN s = s + "    _ = " + Mid(pn, 1, strings.Index(pn, " AS ")) + "\n"
+    NEXT
+    s = s + "END SUB\n"
+    RETURN s
+END FUNCTION
+
+' --- Code generation ----------------------------------------------------------
+
+' formTools — the form's code Tools, in design order, and its extension
+' widgets: everything that brings code of its own to the end of the
+' program (an extension widget is also drawn: formWithoutTools keeps it).
+FUNCTION formTools(f AS DesignForm) AS []DesignWidget
+    DIM out AS []DesignWidget
+    FOR EACH w IN f.Widgets
+        IF isCodeTool(w.Kind) OR isExtWidget(w.Kind) THEN APPEND(out, w)
+    NEXT
+    RETURN out
+END FUNCTION
+
+' formWithoutTools — the form with its code Tools taken out: what the
+' visual generator sees.
+FUNCTION formWithoutTools(f AS DesignForm) AS DesignForm
+    DIM out AS DesignForm = f
+    DIM ws AS []DesignWidget
+    FOR EACH w IN f.Widgets
+        IF NOT isCodeTool(w.Kind) THEN APPEND(ws, w)
+    NEXT
+    out.Widgets = ws
+    RETURN out
+END FUNCTION
+
+' toolsHave — does any of the tools have this kind?
+FUNCTION toolsHave(tools AS []DesignWidget, kind AS STRING) AS BOOLEAN
+    FOR EACH w IN tools
+        IF w.Kind = kind THEN RETURN TRUE
+    NEXT
+    RETURN FALSE
+END FUNCTION
+
+' toolsEmitImports — the packages the tools' code uses. Written plainly
+' (no AS), so that the same IMPORT in the user's own code is just a repeat.
+FUNCTION toolsEmitImports(tools AS []DesignWidget, qt AS STRING) AS STRING
+    IF LEN(tools) = 0 THEN RETURN ""
+    DIM net AS BOOLEAN = toolsHave(tools, "TcpClient") OR toolsHave(tools, "TcpServer")
+    DIM udp AS BOOLEAN = toolsHave(tools, "UdpSocket")
+    DIM ncfg AS BOOLEAN = toolsHave(tools, "NetCfg")
+    DIM web AS BOOLEAN = toolsHave(tools, "HttpClient")
+    DIM proc AS BOOLEAN = toolsHave(tools, "Process")
+    DIM srt AS BOOLEAN = toolsHave(tools, "FileWatcher") OR toolsHave(tools, "Settings") OR toolsHave(tools, "TcpServer")
+    DIM tm AS BOOLEAN = net OR web OR ncfg OR toolsHave(tools, "Timer") OR toolsHave(tools, "FileWatcher")
+    DIM s AS STRING = ""
+    IF net OR proc THEN s = s + "IMPORT " + qt + "bufio" + qt + "\n"
+    IF net OR web OR proc THEN s = s + "IMPORT " + qt + "io" + qt + "\n"
+    IF ncfg THEN s = s + "IMPORT " + qt + "context" + qt + "\n"
+    IF net OR udp OR ncfg THEN s = s + "IMPORT " + qt + "net" + qt + "\n"
+    IF web THEN s = s + "IMPORT " + qt + "net/http" + qt + "\n"
+    IF srt THEN s = s + "IMPORT " + qt + "sort" + qt + "\n"
+    IF ncfg THEN s = s + "IMPORT " + qt + "strconv" + qt + "\n"
+    IF tm THEN s = s + "IMPORT " + qt + "time" + qt + "\n"
+    s = s + extEmitImports(tools, qt)
+    RETURN s
+END FUNCTION
+
+' toolLit — a DBasic string literal holding s. Control characters other
+' than those escapeForDBString writes as \n \r \t are dropped, so nothing in
+' a .dbproj can leave the literal.
+FUNCTION toolLit(s AS STRING) AS STRING
+    DIM clean AS STRING = ""
+    FOR EACH ch IN s
+        DIM code AS INTEGER = Asc(ch)
+        IF code >= 32 OR code = 9 OR code = 10 OR code = 13 THEN clean = clean + ch
+    NEXT
+    RETURN Chr(34) + escapeForDBString(clean) + Chr(34)
+END FUNCTION
+
+' toolBool — a property as the DBasic TRUE / FALSE.
+FUNCTION toolBool(b AS BOOLEAN) AS STRING
+    IF b THEN RETURN "TRUE"
+    RETURN "FALSE"
+END FUNCTION
+
+' toolCall — the call of tool w's event ev with args, when the program
+' handles it: the primary event always (its stub is seeded), any other only
+' when the user section defines its SUB. "" when it is not handled.
+FUNCTION toolCall(w AS DesignWidget, ev AS STRING, args AS STRING, userCode AS STRING) AS STRING
+    DIM evs AS []STRING = toolEvents(w.Kind)
+    IF LEN(evs) > 0 AND evs[0] = ev THEN RETURN w.Name + "_" + ev + "(" + args + ")"
+    IF subDefined(userCode, w.Name + "_" + ev) THEN RETURN w.Name + "_" + ev + "(" + args + ")"
+    RETURN ""
+END FUNCTION
+
+' toolFill — a template with its tool's name ($N) and the given
+' placeholders ($WORDS) filled in, in one pass: a value that itself holds
+' a $ (a command line's $HOME) is left as it is.
+FUNCTION toolFill(tpl AS STRING, name AS STRING, keys AS []STRING, vals AS []STRING) AS STRING
+    DIM pairs AS []STRING
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(keys) - 1
+        APPEND(pairs, keys[i])
+        APPEND(pairs, vals[i])
+    NEXT i
+    APPEND(pairs, "$N")
+    APPEND(pairs, name)
+    RETURN strings.NewReplacer(pairs...).Replace(tpl)
+END FUNCTION
+
+' toolsEmitRuntime — all the tools' code: the shared plumbing once, then
+' each tool's state, helpers and goroutines. Top-level declarations,
+' written after the generated Main.
+FUNCTION toolsEmitRuntime(tools AS []DesignWidget, userCode AS STRING) AS STRING
+    IF LEN(tools) = 0 THEN RETURN ""
+    DIM s AS STRING = toolsSharedTpl()
+    IF toolsHave(tools, "TcpClient") OR toolsHave(tools, "TcpServer") THEN s = s + toolsReadTpl()
+    IF toolsHave(tools, "FileWatcher") THEN s = s + toolsSnapTpl()
+    IF toolsHave(tools, "NetCfg") THEN s = s + netCfgSharedTpl()
+    DIM starts AS STRING = ""
+    DIM stops AS STRING = ""
+    FOR EACH w IN tools
+        DIM keys AS []STRING
+        DIM vals AS []STRING
+        DIM fail AS STRING = toolCall(w, "Error", "message", userCode)
+        IF fail = "" THEN fail = "_ = message"
+        APPEND(keys, "$FAIL")
+        APPEND(vals, fail)
+        SELECT CASE w.Kind
+            CASE "Timer"
+                APPEND(keys, "$INTERVAL")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Interval")))
+                APPEND(keys, "$ENABLED")
+                APPEND(vals, toolBool(toolPropYes(w, "Enabled")))
+                APPEND(keys, "$ONTIMER")
+                APPEND(vals, toolCall(w, "Timer", "", userCode))
+                s = s + toolFill(timerTpl(), w.Name, keys, vals)
+                starts = starts + "    _" + w.Name + "_Restart()\n"
+                stops = stops + "    _" + w.Name + "_Halt()\n"
+            CASE "FileWatcher"
+                APPEND(keys, "$INTERVAL")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Interval")))
+                APPEND(keys, "$ENABLED")
+                APPEND(vals, toolBool(toolPropYes(w, "Enabled")))
+                APPEND(keys, "$PATH")
+                APPEND(vals, toolLit(toolPropVal(w, "Path")))
+                APPEND(keys, "$ONCHANGED")
+                APPEND(vals, toolCall(w, "Changed", "p", userCode))
+                s = s + toolFill(watcherTpl(), w.Name, keys, vals)
+                starts = starts + "    _" + w.Name + "_Restart()\n"
+                stops = stops + "    _" + w.Name + "_Halt()\n"
+            CASE "TcpClient"
+                APPEND(keys, "$HOST")
+                APPEND(vals, toolLit(toolPropVal(w, "Host")))
+                APPEND(keys, "$PORT")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Port")))
+                APPEND(keys, "$LINES")
+                APPEND(vals, toolBool(toolPropYes(w, "LineMode")))
+                APPEND(keys, "$ONCONNECTED")
+                APPEND(vals, toolCall(w, "Connected", "", userCode))
+                APPEND(keys, "$ONDATA")
+                APPEND(vals, toolCall(w, "DataArrival", "data", userCode))
+                APPEND(keys, "$ONCLOSED")
+                APPEND(vals, toolCall(w, "Closed", "", userCode))
+                s = s + toolFill(tcpClientTpl(), w.Name, keys, vals)
+                stops = stops + "    " + w.Name + "_Close()\n"
+            CASE "TcpServer"
+                APPEND(keys, "$PORT")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Port")))
+                APPEND(keys, "$LINES")
+                APPEND(vals, toolBool(toolPropYes(w, "LineMode")))
+                APPEND(keys, "$ONCLIENT")
+                APPEND(vals, toolCall(w, "ClientConnected", "id, addr", userCode))
+                APPEND(keys, "$ONDATA")
+                APPEND(vals, toolCall(w, "DataArrival", "id, data", userCode))
+                APPEND(keys, "$ONGONE")
+                APPEND(vals, toolCall(w, "ClientClosed", "id", userCode))
+                s = s + toolFill(tcpServerTpl(), w.Name, keys, vals)
+                IF toolPropYes(w, "Listen") THEN starts = starts + "    " + w.Name + "_Listen()\n"
+                stops = stops + "    " + w.Name + "_Stop()\n"
+            CASE "HttpClient"
+                APPEND(keys, "$URL")
+                APPEND(vals, toolLit(toolPropVal(w, "URL")))
+                APPEND(keys, "$TIMEOUT")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Timeout")))
+                APPEND(keys, "$ONRESPONSE")
+                APPEND(vals, toolCall(w, "Response", "status, text", userCode))
+                s = s + toolFill(httpTpl(), w.Name, keys, vals)
+            CASE "Process"
+                APPEND(keys, "$COMMAND")
+                APPEND(vals, toolLit(toolPropVal(w, "Command")))
+                APPEND(keys, "$WORKDIR")
+                APPEND(vals, toolLit(toolPropVal(w, "WorkDir")))
+                APPEND(keys, "$ONOUTPUT")
+                APPEND(vals, toolCall(w, "Output", "ln", userCode))
+                APPEND(keys, "$ONEXITED")
+                APPEND(vals, toolCall(w, "Exited", "code", userCode))
+                s = s + toolFill(processTpl(), w.Name, keys, vals)
+                IF toolPropYes(w, "AutoStart") THEN starts = starts + "    " + w.Name + "_Start()\n"
+                stops = stops + "    " + w.Name + "_Kill()\n"
+            CASE "NetCfg"
+                APPEND(keys, "$INTERVAL")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "Interval")))
+                APPEND(keys, "$ONUPDATED")
+                APPEND(vals, toolCall(w, "Updated", "", userCode))
+                DIM onCh AS STRING = toolCall(w, "Changed", "", userCode)
+                IF onCh = "" THEN
+                    onCh = "_ = changed"
+                ELSE
+                    onCh = "IF changed THEN " + onCh
+                END IF
+                APPEND(keys, "$ONCHANGED")
+                APPEND(vals, onCh)
+                s = s + toolFill(netCfgTpl(), w.Name, keys, vals)
+                starts = starts + "    _" + w.Name + "_Restart()\n"
+                stops = stops + "    _" + w.Name + "_Halt()\n"
+            CASE "UdpSocket"
+                APPEND(keys, "$LOCALPORT")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "LocalPort")))
+                APPEND(keys, "$REMOTEHOST")
+                APPEND(vals, toolLit(toolPropVal(w, "RemoteHost")))
+                APPEND(keys, "$REMOTEPORT")
+                APPEND(vals, strconv.Itoa(toolPropInt(w, "RemotePort")))
+                APPEND(keys, "$ONDATA")
+                APPEND(vals, toolCall(w, "DataArrival", "data, sender", userCode))
+                s = s + toolFill(udpTpl(), w.Name, keys, vals)
+                IF toolPropYes(w, "AutoOpen") THEN starts = starts + "    " + w.Name + "_Open()\n"
+                stops = stops + "    " + w.Name + "_Close()\n"
+            CASE "Settings"
+                APPEND(keys, "$APP")
+                APPEND(vals, toolLit(toolPropVal(w, "AppName")))
+                s = s + toolFill(settingsTpl(), w.Name, keys, vals)
+            CASE ELSE
+                ' An extension (extensions.dbas): its template, filled in.
+                DIM xCode AS STRING
+                DIM xStart AS STRING
+                DIM xStop AS STRING
+                xCode, xStart, xStop = extEmitRuntime(w, userCode)
+                s = s + xCode
+                starts = starts + xStart
+                stops = stops + xStop
+        END SELECT
+    NEXT
+    s = s + "' _dbtuiToolsStart — called by Main once the program is running: lets the\n"
+    s = s + "' tools' events through and starts the tools that run from the start.\n"
+    s = s + "SUB _dbtuiToolsStart()\n"
+    s = s + "    IF _dbtuiToolsLive THEN RETURN\n"
+    s = s + "    _dbtuiToolsLive = TRUE\n"
+    s = s + "    Close(_dbtuiToolsReady)\n"
+    s = s + starts
+    s = s + "END SUB\n"
+    s = s + "' _dbtuiToolsStop — when the program ends: stop timers, close connections,\n"
+    s = s + "' end the commands still running.\n"
+    s = s + "SUB _dbtuiToolsStop()\n"
+    s = s + stops
+    s = s + "END SUB\n"
+    RETURN s
+END FUNCTION
+
+' --- Templates --------------------------------------------------------------
+' DBasic as the generated program has it; $N is the tool's name, the other
+' $WORDS are filled in by toolsEmitRuntime. Kept as raw strings so that the
+' generated code can be read here as it will be read there.
+
+FUNCTION toolsSharedTpl() AS STRING
+    RETURN `
+' ---- Tools: the form's non-visual components ----------------------------
+' A tool's background work runs in goroutines. Its events reach the UI
+' thread as a closure on the wake message (_dbtuiToolPost), which Update
+' runs; a goroutine that posts before the program is running waits for
+' _dbtuiToolsStart.
+DIM _dbtuiToolsLive AS BOOLEAN
+DIM _dbtuiToolsReady AS CHAN OF BOOLEAN = MAKE_CHAN(BOOLEAN)
+SUB _dbtuiToolPost(fn AS SUB())
+    RECEIVE _ FROM _dbtuiToolsReady
+    IF _currentProgram = NIL THEN RETURN
+    DIM _tm AS _dbtuiWakeMsg
+    _tm._dbtuiFn = fn
+    _currentProgram.Send(_tm)
+END SUB
+`
+END FUNCTION
+
+FUNCTION toolsReadTpl() AS STRING
+    RETURN `' _dbtuiToolRead — read a connection until it ends, handing each piece
+' (each line in line mode) to onData, then the reason to onEnd ("" when
+' the other side closed it).
+SUB _dbtuiToolRead(c AS net.Conn, lines AS BOOLEAN, onData AS SUB(STRING), onEnd AS SUB(STRING))
+    DIM why AS STRING = ""
+    IF lines THEN
+        DIM sc AS POINTER TO bufio.Scanner = bufio.NewScanner(c)
+        DIM sbuf(65535) AS BYTE
+        sc.Buffer(sbuf, 1048576)
+        DO WHILE sc.Scan()
+            onData(strings.TrimSuffix(sc.Text(), Chr(13)))
+        LOOP
+        IF sc.Err() <> NIL THEN why = sc.Err().Error()
+    ELSE
+        DIM buf(4095) AS BYTE
+        DO
+            DIM n AS INTEGER
+            DIM err AS ERROR
+            n, err = c.Read(buf)
+            IF n > 0 THEN onData(string(buf[:n]))
+            IF err <> NIL THEN
+                IF err <> io.EOF THEN why = err.Error()
+                EXIT DO
+            END IF
+        LOOP
+    END IF
+    onEnd(why)
+END SUB
+`
+END FUNCTION
+
+FUNCTION toolsSnapTpl() AS STRING
+    RETURN `' _dbtuiToolSnap — what a FileWatcher compares: each file (the path
+' itself, and a folder's files) with its size and time of change.
+FUNCTION _dbtuiToolSnap(path AS STRING) AS MAP OF STRING TO STRING
+    DIM out AS MAP OF STRING TO STRING
+    DIM fi AS os.FileInfo
+    DIM err AS ERROR
+    fi, err = os.Stat(path)
+    IF err <> NIL THEN RETURN out
+    out[path] = fmt.Sprint(fi.Size(), " ", fi.ModTime().UnixNano())
+    IF NOT fi.IsDir() THEN RETURN out
+    DIM ents AS []os.DirEntry
+    ents, err = os.ReadDir(path)
+    IF err <> NIL THEN RETURN out
+    FOR EACH e IN ents
+        DIM ei AS os.FileInfo
+        ei, err = e.Info()
+        IF err = NIL THEN out[path + string(os.PathSeparator) + e.Name()] = fmt.Sprint(ei.Size(), " ", ei.ModTime().UnixNano())
+    NEXT
+    RETURN out
+END FUNCTION
+`
+END FUNCTION
+
+FUNCTION timerTpl() AS STRING
+    RETURN `' ---- Timer $N: $N_Timer runs every Interval ms while it is Enabled ----
+DIM _$N_Enabled AS BOOLEAN = $ENABLED
+DIM _$N_Interval AS INTEGER = $INTERVAL
+DIM _$N_Stop AS CHAN OF BOOLEAN
+DIM _$N_Gen AS INTEGER
+' _$N_Halt — stop the ticking goroutine, if one runs.
+SUB _$N_Halt()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Stop <> NIL THEN
+        SEND TRUE TO _$N_Stop
+        _$N_Stop = NIL
+    END IF
+END SUB
+' _$N_Restart — start counting again (after a change to Interval or Enabled).
+SUB _$N_Restart()
+    _$N_Halt()
+    IF NOT _dbtuiToolsLive OR NOT _$N_Enabled OR _$N_Interval <= 0 THEN RETURN
+    _$N_Stop = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Run(_$N_Stop, _$N_Interval, _$N_Gen)
+END SUB
+SUB _$N_Run(stop AS CHAN OF BOOLEAN, ms AS INTEGER, gen AS INTEGER)
+    DIM tk AS POINTER TO time.Ticker = time.NewTicker(time.Duration(ms) * time.Millisecond)
+    DEFER tk.Stop()
+    DO
+        SELECT
+            CASE RECEIVE FROM stop
+                EXIT SUB
+            CASE RECEIVE FROM tk.C
+                _dbtuiToolPost(SUB()
+                    IF _$N_Gen = gen THEN $ONTIMER
+                END SUB)
+        END SELECT
+    LOOP
+END SUB
+' $N_Enabled / $N_SetEnabled — whether the timer runs.
+FUNCTION $N_Enabled() AS BOOLEAN
+    RETURN _$N_Enabled
+END FUNCTION
+SUB $N_SetEnabled(value AS BOOLEAN)
+    IF _$N_Enabled = value THEN RETURN
+    _$N_Enabled = value
+    _$N_Restart()
+END SUB
+' $N_Interval / $N_SetInterval — milliseconds between events (0 stops the
+' timer). Setting it starts the count again.
+FUNCTION $N_Interval() AS INTEGER
+    RETURN _$N_Interval
+END FUNCTION
+SUB $N_SetInterval(ms AS INTEGER)
+    _$N_Interval = ms
+    _$N_Restart()
+END SUB
+`
+END FUNCTION
+
+FUNCTION watcherTpl() AS STRING
+    RETURN `' ---- FileWatcher $N: $N_Changed(path) when a watched file changes ----
+DIM _$N_Enabled AS BOOLEAN = $ENABLED
+DIM _$N_Interval AS INTEGER = $INTERVAL
+DIM _$N_Path AS STRING = $PATH
+DIM _$N_Stop AS CHAN OF BOOLEAN
+DIM _$N_Gen AS INTEGER
+SUB _$N_Halt()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Stop <> NIL THEN
+        SEND TRUE TO _$N_Stop
+        _$N_Stop = NIL
+    END IF
+END SUB
+SUB _$N_Restart()
+    _$N_Halt()
+    IF NOT _dbtuiToolsLive OR NOT _$N_Enabled OR _$N_Path = "" THEN RETURN
+    DIM ms AS INTEGER = _$N_Interval
+    IF ms < 50 THEN ms = 50
+    _$N_Stop = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Run(_$N_Stop, _$N_Path, ms, _$N_Gen)
+END SUB
+' _$N_Run — look every ms milliseconds; each path that appeared, changed or
+' went is reported, in name order.
+SUB _$N_Run(stop AS CHAN OF BOOLEAN, path AS STRING, ms AS INTEGER, gen AS INTEGER)
+    DIM last AS MAP OF STRING TO STRING = _dbtuiToolSnap(path)
+    DIM tk AS POINTER TO time.Ticker = time.NewTicker(time.Duration(ms) * time.Millisecond)
+    DEFER tk.Stop()
+    DO
+        SELECT
+            CASE RECEIVE FROM stop
+                EXIT SUB
+            CASE RECEIVE FROM tk.C
+                DIM now AS MAP OF STRING TO STRING = _dbtuiToolSnap(path)
+                DIM changed AS []STRING
+                FOR EACH k, v IN now
+                    DIM was AS STRING
+                    DIM had AS BOOLEAN
+                    was, had = last[k]
+                    IF NOT had OR was <> v THEN APPEND(changed, k)
+                NEXT
+                FOR EACH k, v IN last
+                    DIM has AS BOOLEAN
+                    _, has = now[k]
+                    _ = v
+                    IF NOT has THEN APPEND(changed, k)
+                NEXT
+                sort.Strings(changed)
+                last = now
+                FOR EACH ch IN changed
+                    DIM p AS STRING = ch
+                    _dbtuiToolPost(SUB()
+                        IF _$N_Gen = gen THEN $ONCHANGED
+                    END SUB)
+                NEXT
+        END SELECT
+    LOOP
+END SUB
+' $N_Path / $N_SetPath — the file or folder watched.
+FUNCTION $N_Path() AS STRING
+    RETURN _$N_Path
+END FUNCTION
+SUB $N_SetPath(path AS STRING)
+    _$N_Path = path
+    _$N_Restart()
+END SUB
+' $N_Enabled / $N_SetEnabled — whether it watches.
+FUNCTION $N_Enabled() AS BOOLEAN
+    RETURN _$N_Enabled
+END FUNCTION
+SUB $N_SetEnabled(value AS BOOLEAN)
+    IF _$N_Enabled = value THEN RETURN
+    _$N_Enabled = value
+    _$N_Restart()
+END SUB
+' $N_Interval / $N_SetInterval — milliseconds between looks.
+FUNCTION $N_Interval() AS INTEGER
+    RETURN _$N_Interval
+END FUNCTION
+SUB $N_SetInterval(ms AS INTEGER)
+    _$N_Interval = ms
+    _$N_Restart()
+END SUB
+`
+END FUNCTION
+
+FUNCTION tcpClientTpl() AS STRING
+    RETURN `' ---- TcpClient $N: one TCP connection to Host:Port ----
+DIM _$N_Host AS STRING = $HOST
+DIM _$N_Port AS INTEGER = $PORT
+DIM _$N_Lines AS BOOLEAN = $LINES
+DIM _$N_Conn AS net.Conn
+DIM _$N_Gen AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+' $N_Connect — open the connection; $N_Connected follows when it is ready
+' ($N_Error if it cannot be made). An open connection is closed first.
+SUB $N_Connect()
+    $N_Close()
+    SPAWN _$N_Dial(net.JoinHostPort(_$N_Host, fmt.Sprint(_$N_Port)), _$N_Gen, _$N_Lines)
+END SUB
+SUB _$N_Dial(addr AS STRING, gen AS INTEGER, lines AS BOOLEAN)
+    DIM c AS net.Conn
+    DIM err AS ERROR
+    c, err = net.DialTimeout("tcp", addr, 10 * time.Second)
+    IF err <> NIL THEN
+        DIM why AS STRING = err.Error()
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen = gen THEN _$N_Fail(why)
+        END SUB)
+        RETURN
+    END IF
+    _dbtuiToolPost(SUB()
+        IF _$N_Gen <> gen THEN
+            c.Close()
+            RETURN
+        END IF
+        _$N_Conn = c
+        $ONCONNECTED
+    END SUB)
+    _dbtuiToolRead(c, lines, SUB(data AS STRING)
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen = gen THEN $ONDATA
+        END SUB)
+    END SUB, SUB(why AS STRING)
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen <> gen THEN RETURN
+            _$N_Gen = _$N_Gen + 1
+            _$N_Conn = NIL
+            IF why <> "" THEN _$N_Fail(why)
+            $ONCLOSED
+        END SUB)
+    END SUB)
+END SUB
+' $N_Close — close the connection (no $N_Closed: that is for the server
+' closing it).
+SUB $N_Close()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Conn <> NIL THEN
+        _$N_Conn.Close()
+        _$N_Conn = NIL
+    END IF
+END SUB
+' $N_Send — send text (with a newline after it in line mode).
+SUB $N_Send(text AS STRING)
+    IF _$N_Conn = NIL THEN
+        _$N_Fail("not connected")
+        RETURN
+    END IF
+    IF _$N_Lines THEN text = text + Chr(10)
+    _$N_Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+    DIM err AS ERROR
+    _, err = _$N_Conn.Write([]BYTE(text))
+    IF err <> NIL THEN _$N_Fail(err.Error())
+END SUB
+' $N_IsConnected — TRUE while the connection is open.
+FUNCTION $N_IsConnected() AS BOOLEAN
+    RETURN _$N_Conn <> NIL
+END FUNCTION
+' $N_Host / $N_SetHost, $N_Port / $N_SetPort — where $N_Connect goes.
+FUNCTION $N_Host() AS STRING
+    RETURN _$N_Host
+END FUNCTION
+SUB $N_SetHost(host AS STRING)
+    _$N_Host = host
+END SUB
+FUNCTION $N_Port() AS INTEGER
+    RETURN _$N_Port
+END FUNCTION
+SUB $N_SetPort(port AS INTEGER)
+    _$N_Port = port
+END SUB
+`
+END FUNCTION
+
+FUNCTION tcpServerTpl() AS STRING
+    RETURN `' ---- TcpServer $N: accepts TCP connections on Port ----
+DIM _$N_Port AS INTEGER = $PORT
+DIM _$N_Lines AS BOOLEAN = $LINES
+DIM _$N_Ln AS net.Listener
+DIM _$N_Conns AS MAP OF INTEGER TO net.Conn
+DIM _$N_Gen AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+' $N_Listen — start accepting clients (stops first if already listening).
+' Each client gets a number, conn, which the events and $N_Send use.
+SUB $N_Listen()
+    $N_Stop()
+    DIM ln AS net.Listener
+    DIM err AS ERROR
+    ln, err = net.Listen("tcp", ":" + fmt.Sprint(_$N_Port))
+    IF err <> NIL THEN
+        _$N_Fail(err.Error())
+        RETURN
+    END IF
+    _$N_Ln = ln
+    SPAWN _$N_Accept(ln, _$N_Gen, _$N_Lines)
+END SUB
+SUB _$N_Accept(ln AS net.Listener, gen AS INTEGER, lines AS BOOLEAN)
+    DIM seq AS INTEGER = 0
+    DO
+        DIM c AS net.Conn
+        DIM err AS ERROR
+        c, err = ln.Accept()
+        IF err <> NIL THEN EXIT SUB
+        seq = seq + 1
+        DIM id AS INTEGER = seq
+        DIM cc AS net.Conn = c
+        DIM addr AS STRING = c.RemoteAddr().String()
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen <> gen THEN
+                cc.Close()
+                RETURN
+            END IF
+            _$N_Conns[id] = cc
+            $ONCLIENT
+        END SUB)
+        SPAWN _dbtuiToolRead(c, lines, SUB(data AS STRING)
+            _dbtuiToolPost(SUB()
+                IF _$N_Gen <> gen THEN RETURN
+                DIM live AS BOOLEAN
+                _, live = _$N_Conns[id]
+                IF live THEN $ONDATA
+            END SUB)
+        END SUB, SUB(why AS STRING)
+            _dbtuiToolPost(SUB()
+                IF _$N_Gen <> gen THEN RETURN
+                DIM live AS BOOLEAN
+                _, live = _$N_Conns[id]
+                IF NOT live THEN RETURN
+                DELETE(_$N_Conns, id)
+                _ = why
+                $ONGONE
+            END SUB)
+        END SUB)
+    LOOP
+END SUB
+' $N_Stop — stop listening and close every client.
+SUB $N_Stop()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Ln <> NIL THEN
+        _$N_Ln.Close()
+        _$N_Ln = NIL
+    END IF
+    FOR EACH id, c IN _$N_Conns
+        c.Close()
+        DELETE(_$N_Conns, id)
+    NEXT
+END SUB
+' $N_Send — send text to client conn (with a newline in line mode).
+SUB $N_Send(conn AS INTEGER, text AS STRING)
+    DIM c AS net.Conn
+    DIM ok AS BOOLEAN
+    c, ok = _$N_Conns[conn]
+    IF NOT ok THEN RETURN
+    IF _$N_Lines THEN text = text + Chr(10)
+    c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+    DIM err AS ERROR
+    _, err = c.Write([]BYTE(text))
+    IF err <> NIL THEN _$N_Fail(err.Error())
+END SUB
+' $N_Broadcast — send text to every client.
+SUB $N_Broadcast(text AS STRING)
+    FOR EACH id IN $N_Clients()
+        $N_Send(id, text)
+    NEXT
+END SUB
+' $N_Disconnect — close client conn (no $N_ClientClosed for it).
+SUB $N_Disconnect(conn AS INTEGER)
+    DIM c AS net.Conn
+    DIM ok AS BOOLEAN
+    c, ok = _$N_Conns[conn]
+    IF NOT ok THEN RETURN
+    DELETE(_$N_Conns, conn)
+    c.Close()
+END SUB
+' $N_Clients — the numbers of the connected clients, lowest first.
+FUNCTION $N_Clients() AS []INTEGER
+    DIM ids AS []INTEGER
+    FOR EACH id, c IN _$N_Conns
+        _ = c
+        APPEND(ids, id)
+    NEXT
+    sort.Ints(ids)
+    RETURN ids
+END FUNCTION
+' $N_Listening — TRUE while it accepts clients.
+FUNCTION $N_Listening() AS BOOLEAN
+    RETURN _$N_Ln <> NIL
+END FUNCTION
+' $N_Address — the address it listens on, e.g. "[::]:7000" ("" when not
+' listening). With Port 0 this is how the program learns the port it got.
+FUNCTION $N_Address() AS STRING
+    IF _$N_Ln = NIL THEN RETURN ""
+    RETURN _$N_Ln.Addr().String()
+END FUNCTION
+' $N_Port / $N_SetPort — the port $N_Listen uses.
+FUNCTION $N_Port() AS INTEGER
+    RETURN _$N_Port
+END FUNCTION
+SUB $N_SetPort(port AS INTEGER)
+    _$N_Port = port
+END SUB
+`
+END FUNCTION
+
+FUNCTION httpTpl() AS STRING
+    RETURN `' ---- HttpClient $N: web requests, each answered by $N_Response ----
+DIM _$N_URL AS STRING = $URL
+DIM _$N_Timeout AS INTEGER = $TIMEOUT
+DIM _$N_Gen AS INTEGER
+DIM _$N_Busy AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+' $N_Get — fetch url (blank = the URL property).
+SUB $N_Get(url AS STRING)
+    _$N_Start("GET", url, "", "")
+END SUB
+' $N_Post — send body to url (blank = the URL property) as contentType,
+' e.g. "application/json".
+SUB $N_Post(url AS STRING, contentType AS STRING, body AS STRING)
+    _$N_Start("POST", url, contentType, body)
+END SUB
+SUB _$N_Start(method AS STRING, url AS STRING, ctype AS STRING, body AS STRING)
+    IF url = "" THEN url = _$N_URL
+    _$N_Busy = _$N_Busy + 1
+    SPAWN _$N_Do(method, url, ctype, body, _$N_Gen, _$N_Timeout)
+END SUB
+SUB _$N_Do(method AS STRING, url AS STRING, ctype AS STRING, body AS STRING, gen AS INTEGER, secs AS INTEGER)
+    DIM status AS INTEGER = 0
+    DIM text AS STRING = ""
+    DIM why AS STRING = ""
+    DIM req AS POINTER TO http.Request
+    DIM err AS ERROR
+    req, err = http.NewRequest(method, url, strings.NewReader(body))
+    IF err = NIL THEN
+        IF ctype <> "" THEN req.Header.Set("Content-Type", ctype)
+        DIM cl AS http.Client
+        cl.Timeout = time.Duration(secs) * time.Second
+        DIM resp AS POINTER TO http.Response
+        resp, err = cl.Do(req)
+        IF err = NIL THEN
+            DIM data AS []BYTE
+            data, err = io.ReadAll(io.LimitReader(resp.Body, 16777216))
+            resp.Body.Close()
+            status = resp.StatusCode
+            text = string(data)
+        END IF
+    END IF
+    IF err <> NIL THEN why = err.Error()
+    _dbtuiToolPost(SUB()
+        _$N_Busy = _$N_Busy - 1
+        IF _$N_Gen <> gen THEN RETURN
+        IF why <> "" THEN
+            _$N_Fail(why)
+        ELSE
+            $ONRESPONSE
+        END IF
+    END SUB)
+END SUB
+' $N_Cancel — forget the requests still running: no event comes for them.
+SUB $N_Cancel()
+    _$N_Gen = _$N_Gen + 1
+END SUB
+' $N_Busy — TRUE while a request is running.
+FUNCTION $N_Busy() AS BOOLEAN
+    RETURN _$N_Busy > 0
+END FUNCTION
+' $N_URL / $N_SetURL — the address used when none is given.
+FUNCTION $N_URL() AS STRING
+    RETURN _$N_URL
+END FUNCTION
+SUB $N_SetURL(url AS STRING)
+    _$N_URL = url
+END SUB
+`
+END FUNCTION
+
+FUNCTION processTpl() AS STRING
+    RETURN `' ---- Process $N: runs a command line, one $N_Output per line printed ----
+DIM _$N_Command AS STRING = $COMMAND
+DIM _$N_WorkDir AS STRING = $WORKDIR
+DIM _$N_Cmd AS POINTER TO exec.Cmd
+DIM _$N_In AS io.WriteCloser
+DIM _$N_Gen AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+' $N_Start — run the Command property.
+SUB $N_Start()
+    $N_Run(_$N_Command)
+END SUB
+' $N_Run — run cmdline through the system shell (sh, or cmd on Windows).
+' A command still running is ended first.
+SUB $N_Run(cmdline AS STRING)
+    $N_Kill()
+    DIM c AS POINTER TO exec.Cmd
+    IF runtime.GOOS = "windows" THEN
+        c = exec.Command("cmd", "/C", cmdline)
+    ELSE
+        c = exec.Command("sh", "-c", cmdline)
+    END IF
+    c.Dir = _$N_WorkDir
+    DIM pr AS POINTER TO io.PipeReader
+    DIM pw AS POINTER TO io.PipeWriter
+    pr, pw = io.Pipe()
+    c.Stdout = pw
+    c.Stderr = pw
+    DIM inp AS io.WriteCloser
+    DIM err AS ERROR
+    inp, err = c.StdinPipe()
+    IF err = NIL THEN err = c.Start()
+    IF err <> NIL THEN
+        _$N_Fail(err.Error())
+        RETURN
+    END IF
+    _$N_Cmd = c
+    _$N_In = inp
+    SPAWN _$N_Wait(c, pr, pw, _$N_Gen)
+END SUB
+SUB _$N_Wait(c AS POINTER TO exec.Cmd, pr AS POINTER TO io.PipeReader, pw AS POINTER TO io.PipeWriter, gen AS INTEGER)
+    DIM done AS CHAN OF BOOLEAN = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Lines(pr, gen, done)
+    DIM err AS ERROR = c.Wait()
+    _ = err
+    pw.Close()
+    RECEIVE _ FROM done
+    DIM code AS INTEGER = 0 - 1
+    IF c.ProcessState <> NIL THEN code = c.ProcessState.ExitCode()
+    _dbtuiToolPost(SUB()
+        IF _$N_Gen <> gen THEN RETURN
+        _$N_Cmd = NIL
+        _$N_In = NIL
+        $ONEXITED
+    END SUB)
+END SUB
+SUB _$N_Lines(pr AS POINTER TO io.PipeReader, gen AS INTEGER, done AS CHAN OF BOOLEAN)
+    DIM sc AS POINTER TO bufio.Scanner = bufio.NewScanner(pr)
+    DIM sbuf(65535) AS BYTE
+    sc.Buffer(sbuf, 1048576)
+    DO WHILE sc.Scan()
+        DIM ln AS STRING = strings.TrimSuffix(sc.Text(), Chr(13))
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen = gen THEN $ONOUTPUT
+        END SUB)
+    LOOP
+    io.Copy(io.Discard, pr)
+    SEND TRUE TO done
+END SUB
+' $N_Send — type a line into the command (it reads it as input).
+SUB $N_Send(text AS STRING)
+    IF _$N_In = NIL THEN
+        _$N_Fail("no command is running")
+        RETURN
+    END IF
+    DIM err AS ERROR
+    _, err = io.WriteString(_$N_In, text + Chr(10))
+    IF err <> NIL THEN _$N_Fail(err.Error())
+END SUB
+' $N_CloseInput — end the command's input (as Ctrl+D would).
+SUB $N_CloseInput()
+    IF _$N_In <> NIL THEN _$N_In.Close()
+END SUB
+' $N_Kill — end the command now (no $N_Exited for it).
+SUB $N_Kill()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Cmd <> NIL AND _$N_Cmd.Process <> NIL THEN _$N_Cmd.Process.Kill()
+    _$N_Cmd = NIL
+    _$N_In = NIL
+END SUB
+' $N_Running — TRUE while the command runs.
+FUNCTION $N_Running() AS BOOLEAN
+    RETURN _$N_Cmd <> NIL
+END FUNCTION
+' $N_Command / $N_SetCommand — the command line $N_Start runs.
+FUNCTION $N_Command() AS STRING
+    RETURN _$N_Command
+END FUNCTION
+SUB $N_SetCommand(cmdline AS STRING)
+    _$N_Command = cmdline
+END SUB
+`
+END FUNCTION
+
+FUNCTION udpTpl() AS STRING
+    RETURN `' ---- UdpSocket $N: UDP datagrams, received on LocalPort ----
+' UDP has no connection: each Send is one datagram, which may be lost or
+' arrive out of order, and each one that arrives is one $N_DataArrival.
+DIM _$N_LocalPort AS INTEGER = $LOCALPORT
+DIM _$N_RemoteHost AS STRING = $REMOTEHOST
+DIM _$N_RemotePort AS INTEGER = $REMOTEPORT
+DIM _$N_Pc AS net.PacketConn
+DIM _$N_Gen AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+' $N_Open — open LocalPort and start receiving (an open port is closed
+' first). Send and SendTo open it themselves when it is not open.
+SUB $N_Open()
+    $N_Close()
+    DIM pc AS net.PacketConn
+    DIM err AS ERROR
+    pc, err = net.ListenPacket("udp", ":" + fmt.Sprint(_$N_LocalPort))
+    IF err <> NIL THEN
+        _$N_Fail(err.Error())
+        RETURN
+    END IF
+    _$N_Pc = pc
+    SPAWN _$N_Recv(pc, _$N_Gen)
+END SUB
+SUB _$N_Recv(pc AS net.PacketConn, gen AS INTEGER)
+    DIM buf(65535) AS BYTE
+    DO
+        DIM n AS INTEGER
+        DIM ad AS net.Addr
+        DIM err AS ERROR
+        n, ad, err = pc.ReadFrom(buf)
+        IF n > 0 AND ad <> NIL THEN
+            DIM data AS STRING = string(buf[:n])
+            DIM sender AS STRING = ad.String()
+            _dbtuiToolPost(SUB()
+                IF _$N_Gen = gen THEN $ONDATA
+            END SUB)
+        END IF
+        IF err <> NIL THEN
+            DIM why AS STRING = err.Error()
+            _dbtuiToolPost(SUB()
+                IF _$N_Gen <> gen THEN RETURN
+                _$N_Gen = _$N_Gen + 1
+                _$N_Pc = NIL
+                pc.Close()
+                _$N_Fail(why)
+            END SUB)
+            EXIT SUB
+        END IF
+    LOOP
+END SUB
+' $N_Close — stop receiving and free the port.
+SUB $N_Close()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Pc <> NIL THEN
+        _$N_Pc.Close()
+        _$N_Pc = NIL
+    END IF
+END SUB
+' $N_Send — send text as one datagram to RemoteHost:RemotePort.
+SUB $N_Send(text AS STRING)
+    $N_SendTo(net.JoinHostPort(_$N_RemoteHost, fmt.Sprint(_$N_RemotePort)), text)
+END SUB
+' $N_SendTo — send text as one datagram to address ("host:port", e.g. the
+' address a DataArrival came from, which answers it).
+SUB $N_SendTo(address AS STRING, text AS STRING)
+    IF _$N_Pc = NIL THEN $N_Open()
+    IF _$N_Pc = NIL THEN RETURN
+    DIM ua AS POINTER TO net.UDPAddr
+    DIM err AS ERROR
+    ua, err = net.ResolveUDPAddr("udp", address)
+    IF err <> NIL THEN
+        _$N_Fail(err.Error())
+        RETURN
+    END IF
+    _, err = _$N_Pc.WriteTo([]BYTE(text), ua)
+    IF err <> NIL THEN _$N_Fail(err.Error())
+END SUB
+' $N_IsOpen — TRUE while the port is open.
+FUNCTION $N_IsOpen() AS BOOLEAN
+    RETURN _$N_Pc <> NIL
+END FUNCTION
+' $N_Address — the local address, e.g. "[::]:7001" ("" when not open).
+FUNCTION $N_Address() AS STRING
+    IF _$N_Pc = NIL THEN RETURN ""
+    RETURN _$N_Pc.LocalAddr().String()
+END FUNCTION
+' $N_LocalPort / $N_SetLocalPort — the port received on. While open this is
+' the port actually in use (with LocalPort 0, the one the system chose); a
+' new one takes effect at the next $N_Open.
+FUNCTION $N_LocalPort() AS INTEGER
+    IF _$N_Pc <> NIL THEN
+        DIM la AS STRING = _$N_Pc.LocalAddr().String()
+        RETURN VAL(Mid(la, strings.LastIndex(la, ":") + 2, 10))
+    END IF
+    RETURN _$N_LocalPort
+END FUNCTION
+SUB $N_SetLocalPort(port AS INTEGER)
+    _$N_LocalPort = port
+END SUB
+' $N_RemoteHost / $N_SetRemoteHost, $N_RemotePort / $N_SetRemotePort —
+' where $N_Send sends.
+FUNCTION $N_RemoteHost() AS STRING
+    RETURN _$N_RemoteHost
+END FUNCTION
+SUB $N_SetRemoteHost(host AS STRING)
+    _$N_RemoteHost = host
+END SUB
+FUNCTION $N_RemotePort() AS INTEGER
+    RETURN _$N_RemotePort
+END FUNCTION
+SUB $N_SetRemotePort(port AS INTEGER)
+    _$N_RemotePort = port
+END SUB
+`
+END FUNCTION
+
+FUNCTION settingsTpl() AS STRING
+    RETURN `' ---- Settings $N: values kept between runs ----
+' Stored in the user's config folder (~/.config/<AppName>/settings.txt on
+' Linux, %AppData%\<AppName>\settings.txt on Windows), one "key" "value"
+' pair a line.
+DIM _$N_App AS STRING = $APP
+DIM _$N_Vals AS MAP OF STRING TO STRING
+DIM _$N_Loaded AS BOOLEAN
+' $N_File — the file the values are kept in.
+FUNCTION $N_File() AS STRING
+    DIM app AS STRING = _$N_App
+    IF app = "" THEN
+        app = os.Args[0]
+        DIM cut AS INTEGER = strings.LastIndexAny(app, "/" + Chr(92))
+        IF cut >= 0 THEN app = app[cut + 1:]
+        app = strings.TrimSuffix(app, ".exe")
+    END IF
+    DIM dir AS STRING
+    DIM err AS ERROR
+    dir, err = os.UserConfigDir()
+    IF err <> NIL THEN dir = "."
+    RETURN dir + string(os.PathSeparator) + app + string(os.PathSeparator) + "settings.txt"
+END FUNCTION
+SUB _$N_Load()
+    IF _$N_Loaded THEN RETURN
+    _$N_Loaded = TRUE
+    DIM data AS []BYTE
+    DIM err AS ERROR
+    data, err = os.ReadFile($N_File())
+    IF err <> NIL THEN RETURN
+    FOR EACH ln IN strings.Split(string(data), Chr(10))
+        DIM k AS STRING
+        DIM v AS STRING
+        DIM n AS INTEGER
+        n, err = fmt.Sscanf(ln, "%q %q", @k, @v)
+        IF err = NIL AND n = 2 THEN _$N_Vals[k] = v
+    NEXT
+END SUB
+SUB _$N_Save()
+    DIM sb AS strings.Builder
+    FOR EACH k IN $N_Keys()
+        sb.WriteString(fmt.Sprintf("%q %q", k, _$N_Vals[k]) + Chr(10))
+    NEXT
+    DIM path AS STRING = $N_File()
+    os.MkdirAll(path[:strings.LastIndex(path, string(os.PathSeparator))], 0755)
+    IF os.WriteFile(path + ".tmp", []BYTE(sb.String()), 0644) = NIL THEN os.Rename(path + ".tmp", path)
+END SUB
+' $N_Get — the value kept under key, or def when there is none.
+FUNCTION $N_Get(key AS STRING, def AS STRING) AS STRING
+    _$N_Load()
+    DIM v AS STRING
+    DIM ok AS BOOLEAN
+    v, ok = _$N_Vals[key]
+    IF ok THEN RETURN v
+    RETURN def
+END FUNCTION
+' $N_Set — keep value under key (written to the file at once).
+SUB $N_Set(key AS STRING, value AS STRING)
+    _$N_Load()
+    _$N_Vals[key] = value
+    _$N_Save()
+END SUB
+' $N_Delete — forget key.
+SUB $N_Delete(key AS STRING)
+    _$N_Load()
+    DELETE(_$N_Vals, key)
+    _$N_Save()
+END SUB
+' $N_Keys — every key kept, in order.
+FUNCTION $N_Keys() AS []STRING
+    _$N_Load()
+    DIM ks AS []STRING
+    FOR EACH k, v IN _$N_Vals
+        _ = v
+        APPEND(ks, k)
+    NEXT
+    sort.Strings(ks)
+    RETURN ks
+END FUNCTION
+`
+END FUNCTION
+
+FUNCTION netCfgSharedTpl() AS STRING
+    RETURN `' ---- NetCfg: reading the network setup (shared by every NetCfg) ----
+' NetCfgNic — one network interface as a NetCfg last read it. State,
+' SpeedMbps and the byte counts come from the system where it says them
+' (Linux); elsewhere State is "up" or "down" and the rest stay 0.
+TYPE NetCfgNic
+    Name AS STRING          ' eth0, wlan0, en0, "Ethernet 2" ...
+    Index AS INTEGER        ' the system's number for it
+    MAC AS STRING           ' hardware address ("" for loopback, tunnels)
+    MTU AS INTEGER          ' largest packet, in bytes
+    Up AS BOOLEAN           ' switched on
+    Running AS BOOLEAN      ' up and with a link
+    Loopback AS BOOLEAN     ' the machine talking to itself (lo)
+    Flags AS STRING         ' all of them, e.g. "up|broadcast|running"
+    IPv4 AS []STRING        ' addresses with their prefix: 192.168.1.10/24
+    IPv6 AS []STRING
+    State AS STRING         ' up, down, dormant, unknown ...
+    SpeedMbps AS INTEGER    ' link speed (0 = not known)
+    RxBytes AS INTEGER      ' received since it came up
+    TxBytes AS INTEGER      ' sent since it came up
+    RxRate AS INTEGER       ' bytes a second received, since the last reading
+    TxRate AS INTEGER       ' bytes a second sent
+END TYPE
+
+' NetCfgSize — a byte count the way people read it: 512 B, 1.5 KB, 3.2 MB.
+FUNCTION NetCfgSize(n AS INTEGER) AS STRING
+    DIM units AS []STRING = strings.Split("B,KB,MB,GB,TB", ",")
+    DIM v AS DOUBLE = n
+    DIM u AS INTEGER = 0
+    DO WHILE v >= 1024 AND u < LEN(units) - 1
+        v = v / 1024.0
+        u = u + 1
+    LOOP
+    IF u = 0 THEN RETURN fmt.Sprint(n, " B")
+    RETURN fmt.Sprintf("%.1f %s", v, units[u])
+END FUNCTION
+
+' _dbtuiNetSnap — one whole reading.
+TYPE _dbtuiNetSnap
+    Nics AS []NetCfgNic
+    Hostname AS STRING
+    Gateway AS STRING
+    GatewayNic AS STRING
+    DNS AS []STRING
+    Search AS []STRING
+    PrimaryIP AS STRING
+    Fail AS STRING
+    Taken AS time.Time
+END TYPE
+
+' _dbtuiNetRun — the output of a command, "" if it fails or takes more than
+' 5 seconds (a gateway or DNS lookup on systems with no file to read).
+FUNCTION _dbtuiNetRun(name AS STRING, args AS ...STRING) AS STRING
+    DIM ctx AS context.Context
+    DIM cancel AS context.CancelFunc
+    ctx, cancel = context.WithTimeout(context.Background(), 5 * time.Second)
+    DEFER cancel()
+    DIM out AS []BYTE
+    DIM err AS ERROR
+    out, err = exec.CommandContext(ctx, name, args...).Output()
+    IF err <> NIL THEN RETURN ""
+    RETURN string(out)
+END FUNCTION
+
+' _dbtuiNetFile — a small system file's text, trimmed ("" if unreadable).
+FUNCTION _dbtuiNetFile(path AS STRING) AS STRING
+    DIM data AS []BYTE
+    DIM err AS ERROR
+    data, err = os.ReadFile(path)
+    IF err <> NIL THEN RETURN ""
+    RETURN strings.TrimSpace(string(data))
+END FUNCTION
+
+' _dbtuiNetNum — a system file holding one whole number (0 if not).
+FUNCTION _dbtuiNetNum(path AS STRING) AS INTEGER
+    DIM n AS INT64
+    DIM err AS ERROR
+    n, err = strconv.ParseInt(_dbtuiNetFile(path), 10, 64)
+    IF err <> NIL OR n < 0 THEN RETURN 0
+    RETURN INTEGER(n)
+END FUNCTION
+
+' _dbtuiNetHexIP — Linux's /proc/net/route writes an IPv4 address as 8 hex
+' digits, lowest byte first: 0101A8C0 is 192.168.1.1.
+FUNCTION _dbtuiNetHexIP(h AS STRING) AS STRING
+    IF LEN(h) <> 8 THEN RETURN ""
+    DIM parts AS []STRING
+    FOR i = 3 TO 0 STEP -1
+        DIM v AS UINT64
+        DIM err AS ERROR
+        v, err = strconv.ParseUint(Mid(h, i * 2 + 1, 2), 16, 8)
+        IF err <> NIL THEN RETURN ""
+        APPEND(parts, fmt.Sprint(v))
+    NEXT i
+    RETURN strings.Join(parts, ".")
+END FUNCTION
+
+' _dbtuiNetGateway — the default IPv4 gateway and the NIC it is reached
+' through, asked the way each system answers it.
+FUNCTION _dbtuiNetGateway(nics AS []NetCfgNic) AS (STRING, STRING)
+    DIM gw AS STRING = ""
+    DIM dev AS STRING = ""
+    IF runtime.GOOS = "linux" THEN
+        ' Iface Destination Gateway Flags RefCnt Use Metric ...: the
+        ' default route has Destination 0; the lowest Metric wins.
+        DIM best AS INTEGER = 0 - 1
+        FOR EACH ln IN strings.Split(_dbtuiNetFile("/proc/net/route"), Chr(10))
+            DIM f AS []STRING = strings.Fields(ln)
+            IF LEN(f) >= 7 AND f[1] = "00000000" AND f[2] <> "00000000" THEN
+                DIM metric AS INTEGER = VAL(f[6])
+                IF best < 0 OR metric < best THEN
+                    best = metric
+                    gw = _dbtuiNetHexIP(f[2])
+                    dev = f[0]
+                END IF
+            END IF
+        NEXT
+    ELSEIF runtime.GOOS = "windows" THEN
+        ' route print: "0.0.0.0  0.0.0.0  <gateway>  <interface address>  <metric>"
+        DIM bestW AS INTEGER = 0 - 1
+        DIM via AS STRING = ""
+        FOR EACH ln IN strings.Split(_dbtuiNetRun("route", "print", "-4", "0.0.0.0"), Chr(10))
+            DIM f AS []STRING = strings.Fields(ln)
+            IF LEN(f) >= 5 AND f[0] = "0.0.0.0" AND f[1] = "0.0.0.0" AND net.ParseIP(f[2]) <> NIL THEN
+                DIM metric AS INTEGER = VAL(f[4])
+                IF bestW < 0 OR metric < bestW THEN
+                    bestW = metric
+                    gw = f[2]
+                    via = f[3]
+                END IF
+            END IF
+        NEXT
+        FOR EACH n IN nics
+            FOR EACH a IN n.IPv4
+                IF strings.HasPrefix(a, via + "/") THEN dev = n.Name
+            NEXT
+        NEXT
+    ELSE
+        ' macOS and the BSDs: "route -n get default" says "gateway: x" and
+        ' "interface: en0".
+        FOR EACH ln IN strings.Split(_dbtuiNetRun("route", "-n", "get", "default"), Chr(10))
+            DIM t AS STRING = strings.TrimSpace(ln)
+            IF strings.HasPrefix(t, "gateway:") THEN gw = strings.TrimSpace(Mid(t, 9, LEN(t)))
+            IF strings.HasPrefix(t, "interface:") THEN dev = strings.TrimSpace(Mid(t, 11, LEN(t)))
+        NEXT
+    END IF
+    RETURN gw, dev
+END FUNCTION
+
+' _dbtuiNetDNS — the DNS servers and the search domains. Unix systems keep
+' them in resolv.conf (systemd-resolved's own copy names the real servers
+' rather than its 127.0.0.53 stub); Windows is asked through PowerShell,
+' which is slow, so a NetCfg asks it only every 30 seconds.
+FUNCTION _dbtuiNetDNS() AS ([]STRING, []STRING)
+    DIM servers AS []STRING
+    DIM search AS []STRING
+    DIM seen AS MAP OF STRING TO BOOLEAN
+    IF runtime.GOOS = "windows" THEN
+        DIM ps AS STRING = "Get-DnsClientServerAddress | Where-Object { $_.ServerAddresses } | ForEach-Object { $_.ServerAddresses }; Write-Output '--'; (Get-DnsClientGlobalSetting).SuffixSearchList"
+        DIM inSearch AS BOOLEAN = FALSE
+        FOR EACH ln IN strings.Split(_dbtuiNetRun("powershell", "-NoProfile", "-NonInteractive", "-Command", ps), Chr(10))
+            DIM t AS STRING = strings.TrimSpace(ln)
+            IF t = "--" THEN
+                inSearch = TRUE
+            ELSEIF t <> "" AND NOT seen[t] THEN
+                seen[t] = TRUE
+                IF inSearch THEN
+                    APPEND(search, t)
+                ELSE
+                    APPEND(servers, t)
+                END IF
+            END IF
+        NEXT
+        RETURN servers, search
+    END IF
+    DIM conf AS STRING = _dbtuiNetFile("/run/systemd/resolve/resolv.conf")
+    IF conf = "" THEN conf = _dbtuiNetFile("/etc/resolv.conf")
+    FOR EACH ln IN strings.Split(conf, Chr(10))
+        DIM f AS []STRING = strings.Fields(ln)
+        IF LEN(f) >= 2 AND f[0] = "nameserver" AND NOT seen[f[1]] THEN
+            seen[f[1]] = TRUE
+            APPEND(servers, f[1])
+        END IF
+        IF LEN(f) >= 2 AND (f[0] = "search" OR f[0] = "domain") THEN
+            FOR EACH d IN f[1:]
+                IF NOT seen["s:" + d] THEN
+                    seen["s:" + d] = TRUE
+                    APPEND(search, d)
+                END IF
+            NEXT
+        END IF
+    NEXT
+    RETURN servers, search
+END FUNCTION
+
+' _dbtuiNetTake — read everything once (in a goroutine: it touches files
+' and may run commands). withDNS = FALSE leaves DNS out (the caller keeps
+' the last answer).
+FUNCTION _dbtuiNetTake(withDNS AS BOOLEAN) AS _dbtuiNetSnap
+    DIM snap AS _dbtuiNetSnap
+    snap.Taken = time.Now()
+    DIM err AS ERROR
+    DIM host AS STRING
+    host, err = os.Hostname()
+    IF err = NIL THEN snap.Hostname = host
+    DIM ifs AS []net.Interface
+    ifs, err = net.Interfaces()
+    IF err <> NIL THEN
+        snap.Fail = err.Error()
+        RETURN snap
+    END IF
+    FOR EACH ifc IN ifs
+        DIM n AS NetCfgNic
+        n.Name = ifc.Name
+        n.Index = ifc.Index
+        n.MAC = ifc.HardwareAddr.String()
+        n.MTU = ifc.MTU
+        n.Flags = ifc.Flags.String()
+        DIM fl AS STRING = "|" + n.Flags + "|"
+        n.Up = strings.Contains(fl, "|up|")
+        n.Running = strings.Contains(fl, "|running|")
+        n.Loopback = strings.Contains(fl, "|loopback|")
+        DIM addrs AS []net.Addr
+        addrs, err = ifc.Addrs()
+        IF err = NIL THEN
+            FOR EACH a IN addrs
+                DIM cidr AS STRING = a.String()
+                IF strings.Contains(cidr, ":") THEN
+                    APPEND(n.IPv6, cidr)
+                ELSE
+                    APPEND(n.IPv4, cidr)
+                END IF
+            NEXT
+        END IF
+        IF runtime.GOOS = "linux" THEN
+            DIM sys AS STRING = "/sys/class/net/" + ifc.Name + "/"
+            n.State = _dbtuiNetFile(sys + "operstate")
+            n.SpeedMbps = _dbtuiNetNum(sys + "speed")
+            n.RxBytes = _dbtuiNetNum(sys + "statistics/rx_bytes")
+            n.TxBytes = _dbtuiNetNum(sys + "statistics/tx_bytes")
+        END IF
+        IF n.State = "" OR n.State = "unknown" THEN
+            IF n.Up THEN
+                n.State = "up"
+            ELSE
+                n.State = "down"
+            END IF
+        END IF
+        APPEND(snap.Nics, n)
+    NEXT
+    DIM gw AS STRING
+    DIM dev AS STRING
+    gw, dev = _dbtuiNetGateway(snap.Nics)
+    snap.Gateway = gw
+    snap.GatewayNic = dev
+    IF withDNS THEN
+        DIM servers AS []STRING
+        DIM search AS []STRING
+        servers, search = _dbtuiNetDNS()
+        snap.DNS = servers
+        snap.Search = search
+    END IF
+    ' The address this machine goes out from: "dialling" UDP sends nothing,
+    ' it only asks the system which route and source address it would use.
+    DIM c AS net.Conn
+    c, err = net.Dial("udp", "8.8.8.8:53")
+    IF err = NIL THEN
+        DIM ip AS STRING
+        ip, _, err = net.SplitHostPort(c.LocalAddr().String())
+        IF err = NIL THEN snap.PrimaryIP = ip
+        c.Close()
+    END IF
+    RETURN snap
+END FUNCTION
+
+' _dbtuiNetSig — what counts as the setup, for NetCfg's Changed: everything
+' but the traffic counters.
+FUNCTION _dbtuiNetSig(snap AS _dbtuiNetSnap) AS STRING
+    DIM sb AS strings.Builder
+    sb.WriteString(fmt.Sprint(snap.Hostname, "|", snap.Gateway, "|", snap.GatewayNic, "|", snap.DNS, "|", snap.Search, "|", snap.PrimaryIP, "|", snap.Fail))
+    FOR EACH n IN snap.Nics
+        sb.WriteString(fmt.Sprint(";", n.Name, n.Index, n.MAC, n.MTU, n.Flags, n.IPv4, n.IPv6, n.State, n.SpeedMbps))
+    NEXT
+    RETURN sb.String()
+END FUNCTION
+`
+END FUNCTION
+
+FUNCTION netCfgTpl() AS STRING
+    RETURN `' ---- NetCfg $N: the network setup, read every Interval ms ----
+DIM _$N_Interval AS INTEGER = $INTERVAL
+DIM _$N_Snap AS _dbtuiNetSnap
+DIM _$N_Have AS BOOLEAN
+DIM _$N_Sig AS STRING
+DIM _$N_Stop AS CHAN OF BOOLEAN
+DIM _$N_Ask AS CHAN OF BOOLEAN
+DIM _$N_Gen AS INTEGER
+SUB _$N_Fail(message AS STRING)
+    $FAIL
+END SUB
+SUB _$N_Halt()
+    _$N_Gen = _$N_Gen + 1
+    IF _$N_Stop <> NIL THEN
+        SEND TRUE TO _$N_Stop
+        _$N_Stop = NIL
+        _$N_Ask = NIL
+    END IF
+END SUB
+' _$N_Restart — start the reader (it reads once at once, then every
+' Interval ms, and whenever $N_Refresh asks).
+SUB _$N_Restart()
+    _$N_Halt()
+    IF NOT _dbtuiToolsLive THEN RETURN
+    _$N_Stop = MAKE_CHAN(BOOLEAN, 1)
+    _$N_Ask = MAKE_CHAN(BOOLEAN, 1)
+    SPAWN _$N_Run(_$N_Stop, _$N_Ask, _$N_Interval, _$N_Gen)
+END SUB
+SUB _$N_Run(stop AS CHAN OF BOOLEAN, ask AS CHAN OF BOOLEAN, ms AS INTEGER, gen AS INTEGER)
+    IF ms <= 0 THEN ms = 86400000
+    DIM tk AS POINTER TO time.Ticker = time.NewTicker(time.Duration(ms) * time.Millisecond)
+    DEFER tk.Stop()
+    DIM dns AS []STRING
+    DIM search AS []STRING
+    DIM dnsAt AS time.Time
+    DIM asked AS BOOLEAN = TRUE
+    DO
+        ' DNS on Windows costs a PowerShell run: every 30 s, or when asked.
+        DIM withDNS AS BOOLEAN = runtime.GOOS <> "windows" OR asked OR time.Since(dnsAt) > 30 * time.Second
+        DIM snap AS _dbtuiNetSnap = _dbtuiNetTake(withDNS)
+        IF withDNS THEN
+            dns = snap.DNS
+            search = snap.Search
+            dnsAt = time.Now()
+        ELSE
+            snap.DNS = dns
+            snap.Search = search
+        END IF
+        _dbtuiToolPost(SUB()
+            IF _$N_Gen = gen THEN _$N_Install(snap)
+        END SUB)
+        asked = FALSE
+        SELECT
+            CASE RECEIVE FROM stop
+                EXIT SUB
+            CASE RECEIVE FROM ask
+                asked = TRUE
+            CASE RECEIVE FROM tk.C
+                asked = FALSE
+        END SELECT
+    LOOP
+END SUB
+' _$N_Install — on the UI thread: work out the traffic rates against the
+' last reading, keep the new one, raise the events.
+SUB _$N_Install(snap AS _dbtuiNetSnap)
+    IF snap.Fail <> "" THEN
+        _$N_Fail(snap.Fail)
+        RETURN
+    END IF
+    IF _$N_Have THEN
+        DIM secs AS DOUBLE = snap.Taken.Sub(_$N_Snap.Taken).Seconds()
+        IF secs > 0 THEN
+            FOR i = 0 TO LEN(snap.Nics) - 1
+                FOR EACH old IN _$N_Snap.Nics
+                    IF old.Name = snap.Nics[i].Name AND snap.Nics[i].RxBytes >= old.RxBytes AND snap.Nics[i].TxBytes >= old.TxBytes THEN
+                        snap.Nics[i].RxRate = (snap.Nics[i].RxBytes - old.RxBytes) / secs
+                        snap.Nics[i].TxRate = (snap.Nics[i].TxBytes - old.TxBytes) / secs
+                    END IF
+                NEXT
+            NEXT i
+        END IF
+    END IF
+    DIM sig AS STRING = _dbtuiNetSig(snap)
+    DIM changed AS BOOLEAN = _$N_Have AND sig <> _$N_Sig
+    _$N_Snap = snap
+    _$N_Have = TRUE
+    _$N_Sig = sig
+    $ONUPDATED
+    $ONCHANGED
+END SUB
+' $N_Refresh — read the setup again now ($N_Updated follows).
+SUB $N_Refresh()
+    IF _$N_Ask = NIL THEN RETURN
+    SELECT
+        CASE SEND TRUE TO _$N_Ask
+            RETURN
+        CASE ELSE
+            RETURN
+    END SELECT
+END SUB
+' $N_Ready — TRUE once the first reading is in.
+FUNCTION $N_Ready() AS BOOLEAN
+    RETURN _$N_Have
+END FUNCTION
+' $N_Nics — every network interface, in the system's order.
+FUNCTION $N_Nics() AS []NetCfgNic
+    RETURN _$N_Snap.Nics
+END FUNCTION
+' $N_NicNames — their names.
+FUNCTION $N_NicNames() AS []STRING
+    DIM names AS []STRING
+    FOR EACH n IN _$N_Snap.Nics
+        APPEND(names, n.Name)
+    NEXT
+    RETURN names
+END FUNCTION
+' $N_Nic — the interface called name (a blank one, Name "", if none is).
+FUNCTION $N_Nic(name AS STRING) AS NetCfgNic
+    FOR EACH n IN _$N_Snap.Nics
+        IF n.Name = name THEN RETURN n
+    NEXT
+    DIM none AS NetCfgNic
+    RETURN none
+END FUNCTION
+' $N_Hostname — this machine's name.
+FUNCTION $N_Hostname() AS STRING
+    RETURN _$N_Snap.Hostname
+END FUNCTION
+' $N_Gateway / $N_GatewayNic — the default IPv4 gateway and the interface
+' it is reached through ("" when there is none: no network).
+FUNCTION $N_Gateway() AS STRING
+    RETURN _$N_Snap.Gateway
+END FUNCTION
+FUNCTION $N_GatewayNic() AS STRING
+    RETURN _$N_Snap.GatewayNic
+END FUNCTION
+' $N_PrimaryIP — the address this machine goes out to the internet from.
+FUNCTION $N_PrimaryIP() AS STRING
+    RETURN _$N_Snap.PrimaryIP
+END FUNCTION
+' $N_DNS / $N_SearchDomains — the DNS servers asked, and the domains tried
+' after a bare name.
+FUNCTION $N_DNS() AS []STRING
+    RETURN _$N_Snap.DNS
+END FUNCTION
+FUNCTION $N_SearchDomains() AS []STRING
+    RETURN _$N_Snap.Search
+END FUNCTION
+' $N_TakenAt — when the last reading was taken, as hh:mm:ss.
+FUNCTION $N_TakenAt() AS STRING
+    IF NOT _$N_Have THEN RETURN ""
+    RETURN _$N_Snap.Taken.Format("15:04:05")
+END FUNCTION
+' $N_Report — all of it as text, one fact a line, ready for a TextArea.
+FUNCTION $N_Report() AS STRING
+    DIM nl AS STRING = Chr(10)
+    DIM s AS STRING = "Host     " + _$N_Snap.Hostname + nl
+    s = s + "Address  " + _$N_Snap.PrimaryIP + nl
+    s = s + "Gateway  " + _$N_Snap.Gateway
+    IF _$N_Snap.GatewayNic <> "" THEN s = s + " (" + _$N_Snap.GatewayNic + ")"
+    s = s + nl + "DNS      " + strings.Join(_$N_Snap.DNS, ", ") + nl
+    s = s + "Search   " + strings.Join(_$N_Snap.Search, ", ") + nl
+    FOR EACH n IN _$N_Snap.Nics
+        s = s + nl + $N_NicReport(n.Name)
+    NEXT
+    RETURN s
+END FUNCTION
+' $N_NicReport — one interface as text: state, speed, MTU, MAC, addresses,
+' traffic.
+FUNCTION $N_NicReport(name AS STRING) AS STRING
+    DIM n AS NetCfgNic = $N_Nic(name)
+    IF n.Name = "" THEN RETURN ""
+    DIM nl AS STRING = Chr(10)
+    DIM s AS STRING = n.Name + "  " + n.State
+    IF n.SpeedMbps > 0 THEN s = s + "  " + fmt.Sprint(n.SpeedMbps) + " Mb/s"
+    s = s + "  MTU " + fmt.Sprint(n.MTU) + nl
+    IF n.MAC <> "" THEN s = s + "  ether " + n.MAC + nl
+    FOR EACH a IN n.IPv4
+        s = s + "  inet  " + a + nl
+    NEXT
+    FOR EACH a IN n.IPv6
+        s = s + "  inet6 " + a + nl
+    NEXT
+    IF n.RxBytes > 0 OR n.TxBytes > 0 THEN
+        s = s + "  rx " + NetCfgSize(n.RxBytes) + " (" + NetCfgSize(n.RxRate) + "/s)"
+        s = s + "  tx " + NetCfgSize(n.TxBytes) + " (" + NetCfgSize(n.TxRate) + "/s)" + nl
+    END IF
+    s = s + "  flags " + n.Flags + nl
+    RETURN s
+END FUNCTION
+' $N_Interval / $N_SetInterval — milliseconds between readings (0 = only
+' when $N_Refresh asks). Setting it starts the reader again.
+FUNCTION $N_Interval() AS INTEGER
+    RETURN _$N_Interval
+END FUNCTION
+SUB $N_SetInterval(ms AS INTEGER)
+    _$N_Interval = ms
+    _$N_Restart()
+END SUB
+`
+END FUNCTION

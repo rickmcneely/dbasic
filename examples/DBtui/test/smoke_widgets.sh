@@ -1762,6 +1762,59 @@ case_run "$OV" "several forms: the second SIGTERM ends the program" "$OVDRAW,sig
 case_run "$OV" "several forms: with that form closed nothing refuses" "hold:0.3,signal:TERM,hold:0.5" \
     --alive no
 
+# --- tools_demo: the Tools tab's components (no face, events only) ---------
+# Timer, Settings, TcpServer+TcpClient, Process, FileWatcher, UdpSocket (HttpClient is
+# left alone: it would need the network). Settings writes under the user's
+# config folder, so the run gets a HOME of its own. The buttons are clicked
+# (screen rows: Echo 6, Run 8, Touch 15, Ping 19).
+TOOLS="$WORK/tools"
+build_prog examples/tools_demo/tools_demo.dbas "$TOOLS"
+TDIR="$WORK/toolsrun"; mkdir -p "$TDIR/home"
+cat > "$WORK/tools.sh" <<WRAP
+#!/bin/sh
+cd "$TDIR" && HOME="$TDIR/home" XDG_CONFIG_HOME="$TDIR/home/.config" exec "$TOOLS"
+WRAP
+chmod +x "$WORK/tools.sh"
+case_run "$WORK/tools.sh" "Timer ticks the clock; Settings counts the first run" "hold:2.5" \
+    --want "Settings: run number 1" --not "Clock: --:--:--"
+case_run "$WORK/tools.sh" "Settings remembered the run between starts" "hold:0.5" \
+    --want "Settings: run number 2"
+case_run "$WORK/tools.sh" "TcpClient talks to the TcpServer: the echo comes back" "hold:0.5,lclick:4.6,hold:1.5" \
+    --want "echo: HELLO"
+case_run "$WORK/tools.sh" "Process runs a command: each line arrives, then its exit code" "hold:0.5,lclick:4.8,hold:1.5" \
+    --want "one" --want "three" --want "Process output: exit 0"
+case_run "$WORK/tools.sh" "FileWatcher reports a file written into the folder" "hold:0.5,lclick:4.15,hold:1.5" \
+    --want "FileWatcher: changed" --want "touched.txt"
+case_run "$WORK/tools.sh" "UdpSocket sends a datagram to another: the answer comes back" "hold:0.5,lclick:4.19,hold:1.5" \
+    --want "udp: PING"
+
+# --- netcfg_demo: a NetCfg reads the network setup live -------------------
+# Every machine has a loopback interface (lo, lo0, "Loopback ..."), so the
+# list cannot be empty; the status line says a reading came in.
+NETCFG="$WORK/netcfg"
+build_prog examples/netcfg_demo/netcfg_demo.dbas "$NETCFG"
+case_run "$NETCFG" "NetCfg fills in the host and its interfaces" "hold:2.5" \
+    --want "Host:     $(hostname)" --want "127.0.0.1" --want "interfaces, every 1000 ms" --want "MTU"
+
+# --- ext_demo: a widget and a tool from the project's extensions/ folder ----
+# Stepper (an extension widget: its own Render, Key and Click) and Countdown
+# (an extension tool: a goroutine whose Tick and Done reach the UI thread).
+# Screen rows: Stepper 4 (its left half steps down, its right half up), Go 6.
+EXT="$WORK/ext"
+build_prog examples/ext_demo/ext_demo.dbas "$EXT"
+case_run "$EXT" "an extension widget draws itself from its properties" "hold:1" \
+    --want "Seconds: ◀ 3 ▶" --want "Ready"
+case_run "$EXT" "an extension widget takes keys when focused and raises its event" "hold:1,tab,up,up,hold:0.3" \
+    --want "Seconds: ◀ 5 ▶" --want "Count down from 5"
+case_run "$EXT" "an extension widget's helper keeps it between Min and Max" "hold:1,tab,down,down,down,down,hold:0.3" \
+    --want "Seconds: ◀ 1 ▶"
+case_run "$EXT" "an extension widget gets clicks in its own cells" "hold:1,lclick:22.4,hold:0.3,lclick:4.4,lclick:4.4,hold:0.3" \
+    --want "Seconds: ◀ 2 ▶" --want "Count down from 2"
+case_run "$EXT" "an extension tool raises its first event" "hold:1,lclick:5.6,hold:1.4" \
+    --want "2 left"
+case_run "$EXT" "an extension tool raises its second event" "hold:1,lclick:5.6,hold:3.6" \
+    --want "Lift-off!"
+
 if [ "$fail" -ne 0 ]; then
     echo "RESULT: FAIL"
     exit 1

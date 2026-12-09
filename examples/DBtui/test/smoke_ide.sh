@@ -75,7 +75,7 @@ cp "$ROOT/examples/chrome_demo/chrome_demo.dbproj" "$PROJ/chrome.dbproj"
 printf 'alpha beta\nbeta gamma\nbeta beta\n' > "$PROJ/notes.dbas"
 [ -d "$WORK/seed" ] && cp "$WORK/seed"/* "$PROJ/"
 cd "$PROJ" || exit 2
-HOME="$WORK/home" exec "$BIN"
+HOME="$WORK/home" DBTUI_EXTENSIONS="$WORK/userext" exec "$BIN"
 WRAP
 chmod +x "$WORK/ide.sh"
 IDE="$WORK/ide.sh"
@@ -103,24 +103,25 @@ case_run "F1 shows the keybindings" "f1,hold:0.5" \
 
 # --- Status bar: the message comes first ------------------------------------
 # A message too long to sit beside every key hint is shown whole; hints are
-# dropped from the right to make room (Tools > Menu Editor with no form open).
-case_run "a long status message is shown whole" "lclick:95.2,lclick:90.5,hold:0.5" \
+# dropped from the right to make room (View > Menu Editor with no form open).
+case_run "a long status message is shown whole" "alt+v,m,hold:0.5" \
     --want "Menu Editor: open a form first (F7)" --want "F5 Run" --not "^W Close"
 
 # --- Tools tab (right pane; its tab label is on row 2, rows start at row 4) --
-case_run "Tools tab lists the tools" "lclick:95.2,hold:0.5" \
-    --want "Menu Editor" --want "Command Palette" --want "Find in Files" --not "coming"
-# Every row runs its action: About (10th row) ...
-case_run "Tools > About opens the About box" "lclick:95.2,lclick:90.13,hold:1" \
-    --want "About DBtui" --want "Licence:  MIT"
-# ... Go to Line (6th) pops its prompt ...
-case_run "Tools > Go to Line opens its prompt" "lclick:95.2,lclick:90.9,hold:0.5" \
-    --want "Go To Line" --want "Line number:"
-# ... Command Palette (7th) opens the palette ...
-case_run "Tools > Command Palette opens it" "lclick:95.2,lclick:90.10,hold:0.5" \
+# It lists the components with no face (Timer, sockets ...), not shortcuts.
+case_run "Tools tab lists the components with no face" "lclick:95.2,hold:0.5" \
+    --want "Timer" --want "TcpServer" --want "HttpClient" --want "FileWatcher" \
+    --want "Settings" --want "Dialog" --want "UdpSocket" --want "NetCfg" --not "Command Palette" --not "Find in Files"
+# A Tool goes on a form: from the code editor a click only says so (Timer is
+# the 9th row).
+case_run "a Tool clicked in the code editor asks for a form" "lclick:95.2,lclick:90.12,hold:0.5" \
+    --want "Tools go on a form: open one with F7, then pick Timer"
+# The shortcuts the tab used to hold are in the menus.
+case_run "View > Command Palette opens it" "alt+v,p,hold:0.5" \
     --want "File: New"
-# ... and Menu Editor (2nd) explains itself when no form is open.
-case_run "Tools > Menu Editor needs a form" "lclick:95.2,lclick:90.5,hold:0.5" \
+case_run "Edit > Go to Line opens its prompt" "alt+e,g,hold:0.5" \
+    --want "Go To Line" --want "Line number:"
+case_run "View > Menu Editor needs a form" "alt+v,m,hold:0.5" \
     --want "Menu Editor: open a form"
 
 # --- Replace (F4): find prompt, replace-with prompt, then HOW --------------
@@ -148,6 +149,20 @@ case_run "Replace All still replaces everything" "$REPL,right,enter,hold:0.5" \
 # --- New Form on a saved project: says what multi-form means first ---------
 # Open quit.dbproj (its form); File > New Form is the third File item.
 FORM="ctrl+p,q,u,i,t,.,d,b,p,enter,hold:1.5,alt+f,down,down,enter,hold:0.5"
+# Tools tab in the form designer (quit.dbp is a form): a click puts the Tool
+# on the form as a stamp, selected, with its own properties and no resize
+# handle (rows: Dialog 4, FileWatcher 5 ... NetCfg 7 ... TcpServer 11, Timer 12, UdpSocket 13).
+TQ="ctrl+p,q,u,i,t,.,d,b,p,enter,hold:1.5,lclick:95.2,hold:0.3"
+case_run "a Tool clicked in the designer goes on the form" "$TQ,lclick:90.12,hold:0.5" \
+    --want "◆ Timer timer1" --want "Kind   Timer" --want "Interval 1000" --want "Enabled yes" --not "◢"
+case_run "each Tool has its own properties" "$TQ,lclick:90.11,hold:0.5" \
+    --want "◆ TcpServer tcpserver1" --want "Port    7000" --want "Lines   no" --want "Listen  yes"
+case_run "the UdpSocket Tool has its own properties" "$TQ,lclick:90.13,hold:0.5" \
+    --want "◆ UdpSocket udpsocket1" --want "Port    7001" --want "Host    localhost" --want "ToPort  7001" --want "Open    yes"
+case_run "the NetCfg Tool has its own properties" "$TQ,lclick:90.7,hold:0.5" \
+    --want "◆ NetCfg netcfg1" --want "Kind   NetCfg" --want "Interval 2000"
+case_run "a Tool's property is edited in place" "$TQ,lclick:90.12,hold:0.3,lclick:80.24,hold:0.3,backspace,backspace,backspace,backspace,2,5,0,enter,hold:0.5" \
+    --want "Interval 250"
 case_run "New Form explains what several forms mean first" "$FORM" \
     --want "Add Form" --want "several forms is still one" --want "frmStart_btnGo_Click" \
     --want "Show<Form>() opens a form" --want "[ Add Form ]" --want "[ Cancel ]"
@@ -640,8 +655,8 @@ case_run "a page widget shows its Page property" "$TABS,lclick:42.6,lclick:34.9,
 case_run "editing Page moves a widget to another page" "$TABS,lclick:42.6,lclick:34.9,hold:0.3,lclick:80.29,hold:0.3,backspace,2,enter,hold:0.5" \
     --want "[Advanced]" --want "[ Apply ]" --want "2 (About)" --not "[ ] Fast mode"
 # With the TabStrip selected (a click on its rule), a widget picked from the
-# palette (Label: row 9) lands on the page it is showing.
-case_run "a widget added on a TabStrip joins its page" "$TABS,lclick:38.7,lclick:75.9,hold:0.5" \
+# palette (Label: row 8) lands on the page it is showing.
+case_run "a widget added on a TabStrip joins its page" "$TABS,lclick:38.7,lclick:75.8,hold:0.5" \
     --want "label1" --want "Parent tabs" --want "0 (General)"
 
 # --- Designer: the Dialog widget's file kind -------------------------------
@@ -751,12 +766,12 @@ case_run "Run > Clear Output empties it" "$CHECK,alt+r,down,down,enter,hold:0.5"
     --want "Output" --want "alpha beta" --not "[check FAIL]" --not "undefined function" --not "analysis failed"
 
 # c. The Menu Editor on a form that has a Menubar (chrome.dbproj: menubar1,
-# File > New, Open, Quit and Edit > Cut, Copy). Tools > Menu Editor finds the
+# File > New, Open, Quit and Edit > Cut, Copy). View > Menu Editor finds the
 # Menubar by itself. In the editor (rows: File 20, New 21, Open 22, Quit 23,
 # Edit 24; the Caption field is row 14, OK / Cancel row 28) a click on a row
 # selects it, a click on Caption edits it.
-MENUED="$CHROME,lclick:95.2,lclick:90.5,hold:0.5"
-case_run "Tools > Menu Editor opens on the form's Menubar" "$MENUED" \
+MENUED="$CHROME,alt+v,m,hold:0.5"
+case_run "View > Menu Editor opens on the form's Menubar" "$MENUED" \
     --want "Menu Editor — menubar1" --want "Caption:  File" --want "Name:     mnuFile" \
     --want "Quit" --want "Copy" --want "[ OK ]"
 case_run "Menu Editor: an edited caption is saved with OK" "$MENUED,lclick:26.23,lclick:35.14,X,lclick:24.28,hold:0.3,ctrl+s,hold:0.5" \
@@ -929,9 +944,9 @@ case2 "Alt+C and Alt+W in Replace: Cat matches cat" "$OWORDS,f4,alt+c,alt+w,c,a,
     --want "X concat X" --want "replaced 3 occurrence(s)"
 case2 "Alt+R in Replace: a regular expression matches" "$ONOTES,f4,alt+r,b,.,t,a,enter,X,enter,right,enter,hold:0.5" \
     --want "replaced 4 occurrence(s)" --want "alpha X" --want "X gamma" --want "X X"
-# Find in Files (Tools tab, 5th row) has the switches; it ignores case
+# Find in Files (Edit menu) has the switches; it ignores case
 # unless Case is on.
-FIF="lclick:95.2,lclick:90.8,hold:0.5"
+FIF="alt+e,i,hold:0.5"
 case2 "Find in Files shows the switches, Case off" "$FIF" \
     --want "Search:" --want "[ ] Case F6  [ ] Word F7  [ ] Regex F8"
 case2 "Find in Files takes a regular expression" "$FIF,f8,g,a,m,+,a,\$,enter,hold:1" \
@@ -993,6 +1008,70 @@ case2 "a member is not renamed" "$OSCOPE,ctrl+g,2,4,enter,hold:0.3,end,left,left
     --want "rename: .total is a member" --not "Rename Symbol"
 case2 "a keyword is not renamed" "$OSCOPE,ctrl+g,1,enter,hold:0.3,f2,hold:0.5" \
     --want "rename: DIM is a keyword" --not "Rename Symbol"
+
+# --- Extensions: widgets and tools a user writes (EXTENSIONS.md) -----------
+# The IDE's wrapper points DBTUI_EXTENSIONS at $WORK/userext, which is empty
+# except here, so a user's own installed extensions never change a case.
+# First the command line: dbtui ext new / check / install / list / remove.
+ext_cli() {
+    cases=$((cases + 1))
+    local label="$1"; shift
+    local want="$1"; shift
+    local code="$1"; shift
+    echo "== ext: $label =="
+    local got rc
+    got="$(cd "$WORK/extcli" && DBTUI_EXTENSIONS="$WORK/userext" "$BIN" ext "$@" 2>&1)"; rc=$?
+    if [ "$rc" -ne "$code" ]; then
+        echo "  [FAIL] exit $rc, want $code: $got"; fail=1
+    elif ! printf '%s' "$got" | grep -qF -- "$want"; then
+        echo "  [FAIL] want '$want' in: $got"; fail=1
+    else
+        echo "  [ok  ] $want"
+    fi
+}
+rm -rf "$WORK/extcli" "$WORK/userext"; mkdir -p "$WORK/extcli"
+ext_cli "nothing installed" "no extensions installed" 0 list
+ext_cli "new widget scaffold" "wrote Gizmo/Gizmo.dbext" 0 new widget Gizmo
+ext_cli "new tool scaffold" "wrote Beeper/Beeper.dbext" 0 new tool Beeper
+ext_cli "a scaffold is never overwritten" "not overwriting" 1 new widget Gizmo
+ext_cli "a built-in kind's name is refused" "one of DBtui's own" 1 new widget Button
+ext_cli "the scaffold passes check" "ok: widget Gizmo (1 properties, 1 events)" 0 check Gizmo
+ext_cli "install copies it into the user folder" "installed widget Gizmo" 0 install Gizmo
+ext_cli "install into a project" "installed tool Beeper in p/extensions/Beeper" 0 install Beeper --project p
+ext_cli "list shows it" "Gizmo            widget 0.1.0" 0 list
+ext_cli "remove takes it away" "removed Gizmo" 0 remove Gizmo
+ext_cli "remove of one not installed" "no extension Gizmo" 1 remove Gizmo
+# A manifest that would reach the generated code as something other than a
+# name or a quoted string is refused.
+sed -i 's/"Name": "Change"/"Name": "Change()\\nEND SUB"/' "$WORK/extcli/Gizmo/Gizmo.dbext"
+ext_cli "an event that is not a name is refused" "an event Name must be a name" 1 check Gizmo
+sed -i 's/"Kind": "Beeper"/"Kind": "Beep er"/' "$WORK/extcli/Beeper/Beeper.dbext"
+ext_cli "a Kind that is not a name is refused" "Kind must be a name" 1 check Beeper
+rm -rf "$WORK/userext"
+# A project opened without the extensions it was made with: gen warns that
+# those kinds are left out of the program (the .dbproj keeps them).
+cases=$((cases + 1))
+echo "== ext: gen warns about a kind that is not installed =="
+mkdir -p "$WORK/extcli/noext" && cp "$ROOT/examples/ext_demo/ext_demo.dbproj" "$ROOT/examples/ext_demo/ext_demo.dbas" "$WORK/extcli/noext/"
+got="$(cd "$WORK/extcli/noext" && DBTUI_EXTENSIONS="$WORK/userext" "$BIN" gen ext_demo.dbproj 2>&1)"
+if printf '%s' "$got" | grep -qF "not installed, left out of the program: Stepper, Countdown"; then
+    echo "  [ok  ] warned"
+else
+    echo "  [FAIL] no warning in: $got"; fail=1
+fi
+
+# Then the IDE, with ext_demo's Stepper and Countdown installed for the
+# user: each joins its palette marked ◇ (the Widgets list scrolls to show
+# Stepper after Tree), and a Countdown put on a form has its own properties.
+mkdir -p "$WORK/userext" && cp -r "$ROOT/examples/ext_demo/extensions/"* "$WORK/userext/"
+EXTQ="ctrl+p,q,u,i,t,.,d,b,p,enter,hold:1.5"
+case_run "an extension widget joins the Widgets palette" "$EXTQ,wheeldown:80.10,wheeldown:80.10,wheeldown:80.10,wheeldown:80.10,hold:0.5" \
+    --want "+ Stepper ◇"
+case_run "an extension tool joins the Tools tab" "$EXTQ,lclick:95.2,hold:0.5" \
+    --want "◇ Countdown" --want "UdpSocket"
+case_run "an extension tool goes on a form with its own properties" "$EXTQ,lclick:95.2,hold:0.3,lclick:90.14,hold:0.5" \
+    --want "◆ Countdown countdown1" --want "Kind   Countdown" --want "Seconds" --want "Auto"
+rm -rf "$WORK/userext"
 
 if [ "$fail" -ne 0 ]; then
     echo "RESULT: FAIL"

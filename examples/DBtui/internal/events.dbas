@@ -36,6 +36,10 @@
 '   KeyUp      a key released while focused (kitty keyboard protocol only)
 '   MouseDown / MouseUp / MouseMove   raw mouse, in widget-local cells
 FUNCTION widgetEvents(kind AS STRING) AS []STRING
+    ' A Tool's events are its own (widgets/tools.dbas): no mouse, no keys.
+    IF isCodeTool(kind) THEN RETURN toolEvents(kind)
+    ' An extension widget: its own events (extensions.dbas).
+    IF isExtWidget(kind) THEN RETURN extEvents(kind)
     DIM common AS STRING = "GotFocus,LostFocus,KeyDown,KeyPress,KeyUp,MouseDown,MouseMove,MouseUp"
     IF kind = "Button" THEN RETURN strings.Split("Click,DblClick," + common, ",")
     IF kind = "Checkbox" OR kind = "RadioButton" OR kind = "ComboBox" OR kind = "ScrollBar" OR kind = "TabStrip" OR kind = "Tree" OR kind = "PropGrid" THEN RETURN strings.Split("Change,Click," + common, ",")
@@ -64,6 +68,7 @@ END FUNCTION
 ' eventSig — the parameter list for a given widget+event handler: exactly
 ' what the generated dispatch calls it with.
 FUNCTION eventSig(w AS DesignWidget, ev AS STRING) AS STRING
+    IF isCodeTool(w.Kind) OR isExtWidget(w.Kind) THEN RETURN toolEventSig(w.Kind, ev)
     IF w.Kind = "Dialog" AND ev = "Close" THEN
         DIM dk AS STRING = w.DialogKind
         IF dk = "" THEN dk = "confirm"
@@ -89,6 +94,7 @@ FUNCTION buildEventStub(w AS DesignWidget, ev AS STRING) AS STRING
     DIM nm AS STRING = w.Name + "_" + ev
     DIM sig AS STRING = eventSig(w, ev)
     DIM s AS STRING = ""
+    IF isCodeTool(w.Kind) OR isExtWidget(w.Kind) THEN RETURN toolEventStub(w, ev)
     ' A Canvas Render is the one handler that is a FUNCTION.
     IF w.Kind = "Canvas" AND ev = "Render" THEN
         s = s + "' Render for canvas " + w.Name + " — return its contents (w cols x h rows).\n"

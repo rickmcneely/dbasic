@@ -1,7 +1,7 @@
 ' =========================================================================
 ' form.dbas — the form designer and the code generator.
 '
-' Designer (first part of the file): the palette of 19 widget kinds
+' Designer (first part of the file): the palette of 18 widget kinds
 ' (formKindByIdx), adding / selecting / deleting widgets, the design canvas
 ' render (renderFormCanvas, via each kind's widgetVisibleLines), project
 ' load / save (.dbproj, one or more forms), and the Properties panel's edit
@@ -18,12 +18,15 @@
 ' internal/multiform.dbas, which runs this generator once per form.
 ' =========================================================================
 
-CONST formPaletteKinds AS INTEGER = 19  ' Button, Canvas, Label, TextInput,
+CONST formPaletteKinds AS INTEGER = 18  ' Button, Canvas, Label, TextInput,
                                         ' Checkbox, RadioButton, ComboBox,
                                         ' ListBox, ProgressBar, ScrollBar,
-                                        ' Dialog, TabStrip, Tree, TextArea,
+                                        ' TabStrip, Tree, TextArea,
                                         ' PropGrid, ScrollPanel, Menubar,
                                         ' StatusBar, Panel
+                                        ' (The components with no face —
+                                        ' Dialog, Timer, TcpClient ... — are
+                                        ' on the Tools tab: widgets/tools.dbas.)
 
 ' formKindByIdx — fixed list of widget kinds in palette display order.
 ' The order is the order entries appear in the right-pane Widgets
@@ -36,27 +39,35 @@ FUNCTION formKindByIdx(i AS INTEGER) AS STRING
     IF i = 1 THEN RETURN "Canvas"
     IF i = 2 THEN RETURN "Checkbox"
     IF i = 3 THEN RETURN "ComboBox"
-    IF i = 4 THEN RETURN "Dialog"
-    IF i = 5 THEN RETURN "Label"
-    IF i = 6 THEN RETURN "ListBox"
-    IF i = 7 THEN RETURN "Menubar"
-    IF i = 8 THEN RETURN "Panel"
-    IF i = 9 THEN RETURN "ProgressBar"
-    IF i = 10 THEN RETURN "PropGrid"
-    IF i = 11 THEN RETURN "RadioButton"
-    IF i = 12 THEN RETURN "ScrollBar"
-    IF i = 13 THEN RETURN "ScrollPanel"
-    IF i = 14 THEN RETURN "StatusBar"
-    IF i = 15 THEN RETURN "TabStrip"
-    IF i = 16 THEN RETURN "TextArea"
-    IF i = 17 THEN RETURN "TextInput"
-    IF i = 18 THEN RETURN "Tree"
+    IF i = 4 THEN RETURN "Label"
+    IF i = 5 THEN RETURN "ListBox"
+    IF i = 6 THEN RETURN "Menubar"
+    IF i = 7 THEN RETURN "Panel"
+    IF i = 8 THEN RETURN "ProgressBar"
+    IF i = 9 THEN RETURN "PropGrid"
+    IF i = 10 THEN RETURN "RadioButton"
+    IF i = 11 THEN RETURN "ScrollBar"
+    IF i = 12 THEN RETURN "ScrollPanel"
+    IF i = 13 THEN RETURN "StatusBar"
+    IF i = 14 THEN RETURN "TabStrip"
+    IF i = 15 THEN RETURN "TextArea"
+    IF i = 16 THEN RETURN "TextInput"
+    IF i = 17 THEN RETURN "Tree"
+    ' After DBtui's own: the widgets installed as extensions
+    ' (extensions.dbas), alphabetical too.
+    DIM xs AS []STRING = extKindsOf("widget")
+    IF i >= formPaletteKinds AND i - formPaletteKinds < LEN(xs) THEN RETURN xs[i - formPaletteKinds]
     RETURN ""
 END FUNCTION
 
 ' formPaletteCount — palette entry count, exposed as a function because the
 ' main module's analyzer can't see CONSTs from INCLUDEd files.
 FUNCTION formPaletteCount() AS INTEGER
+    RETURN formPaletteKinds + LEN(extKindsOf("widget"))
+END FUNCTION
+
+' formBuiltinCount — how many of the palette's kinds are DBtui's own.
+FUNCTION formBuiltinCount() AS INTEGER
     RETURN formPaletteKinds
 END FUNCTION
 
@@ -111,6 +122,10 @@ FUNCTION defaultWidget(kind AS STRING) AS DesignWidget
         RETURN statusBarDefault(w)
     ELSEIF kind = "Panel" THEN
         RETURN panelDefault(w)
+    ELSEIF isExtKind(kind) THEN
+        RETURN extDefault(w)
+    ELSEIF isCodeTool(kind) THEN
+        RETURN toolDefault(w)
     END IF
     RETURN w
 END FUNCTION
@@ -142,7 +157,7 @@ SUB formAddWidget(m AS POINTER TO Model, kind AS STRING)
     ' Dropped on a TabStrip: with a TabStrip selected (or a widget already on
     ' one of its pages) the new widget joins the page that TabStrip is showing.
     DIM host AS INTEGER = m.Tabs[m.TabIdx].SelWidget
-    IF LEN(formSelected(m)) = 1 AND host >= 0 AND host < LEN(m.Tabs[m.TabIdx].Form.Widgets) AND kind <> "Dialog" THEN
+    IF LEN(formSelected(m)) = 1 AND host >= 0 AND host < LEN(m.Tabs[m.TabIdx].Form.Widgets) AND NOT isToolKind(kind) THEN
         IF m.Tabs[m.TabIdx].Form.Widgets[host].Kind <> "TabStrip" THEN host = tabHostIdx(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].Form.Widgets[host].Parent)
         IF host >= 0 THEN
             DIM hw AS DesignWidget = m.Tabs[m.TabIdx].Form.Widgets[host]
@@ -565,6 +580,7 @@ END FUNCTION
 ' widgetVisibleText — single-line preview for a widget. Used by the
 ' generated code and by widgetVisibleLines for simple kinds.
 FUNCTION widgetVisibleText(w AS DesignWidget) AS STRING
+    IF isExtWidget(w.Kind) THEN RETURN extVisibleText(w)
     IF w.Kind = "Button"    THEN RETURN buttonVisibleText(w)
     IF w.Kind = "Canvas"    THEN RETURN canvasVisibleText(w)
     IF w.Kind = "Label"     THEN RETURN labelVisibleText(w)
@@ -583,6 +599,7 @@ FUNCTION widgetVisibleText(w AS DesignWidget) AS STRING
     IF w.Kind = "Menubar"   THEN RETURN menubarVisibleText(w)
     IF w.Kind = "Panel"     THEN RETURN "┌" + strings.Repeat("─", w.W - 2) + "┐"
     IF w.Kind = "Dialog" THEN RETURN dialogVisibleText(w)
+    IF isCodeTool(w.Kind) THEN RETURN toolVisibleText(w)
     RETURN w.Text
 END FUNCTION
 
@@ -592,6 +609,7 @@ END FUNCTION
 ' returned slice and writes each row to the grid at (X, Y + i).
 FUNCTION widgetVisibleLines(w AS DesignWidget) AS []STRING
     DIM lines AS []STRING
+    IF isExtWidget(w.Kind) THEN RETURN extVisibleLines(w)
     ' Framed ScrollPanel → WYSIWYG border + caption (the inline ScrollPanel
     ' render below is the unframed default). TabStrip/TextArea handle framing
     ' inside their own *VisibleLines.
@@ -815,7 +833,8 @@ FUNCTION renderFormCanvas(m AS Model, width AS INTEGER, height AS INTEGER) AS ST
         DIM hRow AS INTEGER = hsw.Y + hsw.H - 1
         DIM hCol AS INTEGER = hsw.X + hsw.W - 1
         ' (Not for a widget on a TabStrip page that is not showing.)
-        IF hRow >= 0 AND hRow < gridH AND hCol >= 0 AND hCol < width AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) THEN
+        ' (Nor for a Tool: its stamp has no size to drag.)
+        IF hRow >= 0 AND hRow < gridH AND hCol >= 0 AND hCol < width AND NOT designHidden(m.Tabs[m.TabIdx].Form, m.Tabs[m.TabIdx].SelWidget) AND NOT isCodeTool(hsw.Kind) THEN
             grid[hRow][hCol] = "◢"
             selGrid[hRow][hCol] = TRUE
         END IF
@@ -952,6 +971,8 @@ END SUB
 
 FUNCTION readProjectFromDisk(path AS STRING) AS (Project, BOOLEAN, STRING)
     DIM emptyProj AS Project
+    ' The project's own extensions (its extensions/ folder) come with it.
+    extLoadForProject(path)
     DIM data AS BYTES
     DIM rerr AS ERROR
     data, rerr = os.ReadFile(path)
@@ -1203,6 +1224,10 @@ SUB openFormTab(m AS POINTER TO Model, path AS STRING, proj AS Project, formName
     ' so it stayed at the zero time and the watcher prompted forever.
     refreshActiveMtime(m)
     m.Status = "loaded " + formName + " from " + path
+    ' A widget or tool whose extension is not installed is kept in the
+    ' .dbproj but left out of the program: say so.
+    DIM missing AS []STRING = formUnknownKinds(picked)
+    IF LEN(missing) > 0 THEN m.Status = "not installed (left out of the program): " + strings.Join(missing, ", ") + " — see EXTENSIONS.md"
 END SUB
 
 ' partnerDbasForForm — the generated .dbas path for the active FORM tab
@@ -1371,6 +1396,10 @@ END SUB
 ' rows 0-4 are the same for every kind; rows 5+ are kind-specific
 ' and walked by a cursor so each kind gets a tight, dense layout.
 FUNCTION propRowEditContext(f AS DesignForm, w AS DesignWidget, rowIdx AS INTEGER) AS (STRING, STRING, STRING, STRING)
+    ' A Tool has only its name and its own properties (widgets/tools.dbas).
+    IF isCodeTool(w.Kind) THEN RETURN toolRowEditContext(w, rowIdx)
+    ' An extension widget: the five rows every widget has, then its own.
+    IF isExtWidget(w.Kind) AND rowIdx >= 5 THEN RETURN extRowEditContext(w, rowIdx)
     IF rowIdx = 1 THEN RETURN "Edit Name", "Name:", w.Name, "wprop:name"
     IF rowIdx = 2 THEN RETURN "Edit Text", "Text:", w.Text, "wprop:text"
     IF rowIdx = 3 THEN RETURN "Edit Position", "X, Y:", fmt.Sprintf("%d, %d", w.X, w.Y), "wprop:pos"
@@ -1545,6 +1574,8 @@ FUNCTION propRowKind(f AS DesignForm, w AS DesignWidget, rowIdx AS INTEGER) AS (
     _ = p
     _ = d
     IF k = "" THEN RETURN "", ""
+    IF isCodeTool(w.Kind) THEN RETURN toolRowKind(w, rowIdx)
+    IF isExtWidget(w.Kind) AND rowIdx >= 5 THEN RETURN extRowKind(w, rowIdx)
     IF k = "wprop:checked" THEN RETURN "bool", ""
     IF k = "wprop:orient" THEN RETURN "enum", "h,v"
     IF k = "wprop:dialogkind" THEN RETURN "enum", "confirm,input,file"
@@ -2519,8 +2550,8 @@ FUNCTION anchorHitSize(wv AS DesignWidget, f AS DesignForm) AS (STRING, STRING)
     fw, fh = anchorHitFormVars(f)
     DIM ws AS STRING = strconv.Itoa(wv.W)
     DIM hs AS STRING = strconv.Itoa(wv.H)
-    DIM growsW AS BOOLEAN = (wv.Kind = "Canvas" OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox" OR wv.Kind = "StatusBar")
-    DIM growsH AS BOOLEAN = (wv.Kind = "Canvas" OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox")
+    DIM growsW AS BOOLEAN = (wv.Kind = "Canvas" OR isExtWidget(wv.Kind) OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox" OR wv.Kind = "StatusBar")
+    DIM growsH AS BOOLEAN = (wv.Kind = "Canvas" OR isExtWidget(wv.Kind) OR wv.Kind = "Panel" OR wv.Kind = "TabStrip" OR wv.Kind = "ListBox")
     ' Against the form, or for a Panel child against its Panel.
     DIM gw AS STRING
     DIM gh AS STRING
@@ -2605,6 +2636,7 @@ FUNCTION widgetEmitLayerBase(wv AS DesignWidget, sfx AS STRING, xs AS STRING, ys
     IF wv.Kind = "ScrollBar" THEN RETURN scrollBarEmitLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "StatusBar" THEN RETURN statusBarEmitLayer(wv, sfx, xs, ys, zStr, f, qt)
     IF wv.Kind = "Canvas" THEN RETURN canvasEmitLayer(wv, sfx, xs, ys, zStr, f, qt)
+    IF isExtWidget(wv.Kind) THEN RETURN extEmitLayer(wv, sfx, xs, ys, zStr, f)
     IF wv.Kind = "Panel" THEN RETURN panelEmitLayer(wv, sfx, xs, ys, zStr, f, n, qt)
     IF wv.Kind = "Menubar" THEN RETURN menubarEmitLayer(wv, sfx, xs, ys, zStr, qt)
     IF wv.Kind = "ComboBox" THEN RETURN comboBoxEmitLayer(wv, sfx, xs, ys, zStr, qt)
@@ -2879,6 +2911,11 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     '   FUNCTION Form_StartSize(cols, rows) AS (INTEGER, INTEGER)
     '       the window size for the Windows-Terminal relaunch (given the
     '       design size; runs before Form_Load, e.g. to read a config file)
+    ' The form's Tools (widgets/tools.dbas) have no place in the layout: the
+    ' visual pass below sees the form without them, and their code is added
+    ' at the end. A form with no tools generates what it always did.
+    DIM tools AS []DesignWidget = formTools(f)
+    f = formWithoutTools(f)
     DIM hasPasteHook AS BOOLEAN = subDefined(userCode, "Form_Paste")
     DIM hasQueryClose AS BOOLEAN = declDefined(userCode, "Form_QueryClose")
     DIM hasStartSize AS BOOLEAN = declDefined(userCode, "Form_StartSize")
@@ -2924,9 +2961,13 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     DIM hasFramed AS BOOLEAN = FALSE
     DIM hasStatusBar AS BOOLEAN = FALSE
     DIM hasCanvas AS BOOLEAN = FALSE
+    ' RequestQuit exists on Canvas forms and on forms with an extension
+    ' widget (whose $N_Key / $N_Click may call it).
+    DIM hasQuitReq AS BOOLEAN = FALSE
     DIM scanI AS INTEGER
     FOR scanI = 0 TO n - 1
         IF f.Widgets[scanI].Kind = "Canvas" THEN hasCanvas = TRUE
+        IF isExtWidget(f.Widgets[scanI].Kind) THEN hasQuitReq = TRUE
         IF f.Widgets[scanI].Kind = "StatusBar" THEN hasStatusBar = TRUE
         IF f.Widgets[scanI].Kind = "Dialog" THEN hasDialog = TRUE
         IF f.Widgets[scanI].Kind = "Tree" THEN hasTree = TRUE
@@ -2998,6 +3039,7 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     IF hasTable THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/table" + qt + " AS table\n"
     IF hasViewport THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/viewport" + qt + " AS viewport\n"
     IF hasProgress THEN s = s + "IMPORT " + qt + "charm.land/bubbles/v2/progress" + qt + " AS progress\n"
+    s = s + toolsEmitImports(tools, qt)
     s = s + "\n"
     ' List item type + compact (single-line) delegate, shared by every
     ' ListBox / ComboBox on the form.
@@ -3125,6 +3167,9 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     s = s + "DIM _currentProgram AS POINTER TO tea.Program\n"
     s = s + "TYPE _dbtuiWakeMsg\n"
     s = s + "    DIM n AS INTEGER\n"
+    ' A form with Tools: a tool's event rides on the wake message as a
+    ' closure, which Update runs on the UI thread (_dbtuiToolPost).
+    IF LEN(tools) > 0 THEN s = s + "    DIM _dbtuiFn AS SUB()\n"
     s = s + "END TYPE\n"
     s = s + "SUB _dbtuiWake()\n"
     s = s + "    IF _currentProgram <> NIL THEN\n"
@@ -3142,8 +3187,9 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
         s = s + "    _dbtuiKeyConsumed = TRUE\n"
         s = s + "END SUB\n"
     END IF
-    IF hasCanvas THEN
-        ' RequestQuit (Canvas forms): Form_Key/Form_Mouse may call it to make
+    IF hasCanvas THEN hasQuitReq = TRUE
+    IF hasQuitReq THEN
+        ' RequestQuit (Canvas and extension-widget forms): Form_Key/Form_Mouse may call it to make
         ' the program quit cleanly (Form_Close runs, altscreen restored) — for
         ' raw-key apps whose own commands quit (e.g. WordStar ^KX/^KQ).
         s = s + "DIM _dbtuiQuitReq AS BOOLEAN\n"
@@ -3188,6 +3234,12 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
     s = s + "    _wkMsg, _wkOk = msg.(_dbtuiWakeMsg)\n"
     s = s + "    IF _wkOk THEN\n"
     s = s + "        _ = _wkMsg\n"
+    IF LEN(tools) > 0 THEN
+        s = s + "        IF _wkMsg._dbtuiFn <> NIL THEN\n"
+        s = s + "            _wkMsg._dbtuiFn()\n"
+        s = s + "            RETURN m, NIL\n"
+        s = s + "        END IF\n"
+    END IF
     s = s + "        Form_Wake()\n"
     s = s + "        RETURN m, NIL\n"
     s = s + "    END IF\n"
@@ -3538,6 +3590,8 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
             s = s + tabStripEmitMouse(mcw, mcIStr, mcXs, mcYs, liveTabHasPages(f, mci), qt)
         ELSEIF mcw.Kind = "Panel" THEN
             s = s + panelEmitMouse(mcw, mcIStr, mcYs, mcHs, f, qt)
+        ELSEIF isExtWidget(mcw.Kind) THEN
+            s = s + extEmitClick(mcw, mcXs, mcYs, hasQueryClose, qt)
         ELSEIF mcw.Kind = "Canvas" THEN
             ' Hand the click to the user with canvas-local (0-based) coords.
             s = s + "            " + mcw.Name + "_Click(mc.X - " + mcXs + ", mc.Y - " + mcYs + ")\n"
@@ -3908,6 +3962,8 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
                 s = s + buttonEmitKey(ww, qt)
             ELSEIF ww.Kind = "Panel" THEN
                 s = s + panelEmitKey(f, i, qt)
+            ELSEIF isExtWidget(ww.Kind) THEN
+                s = s + extEmitKey(ww, hasQueryClose, qt)
             ELSE
                 ' Label / ProgressBar / others: no state changes.
                 s = s + "            _ = key\n"
@@ -4410,7 +4466,7 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
         s = s + "' _dbtuiFormNew — this form as it is when first shown.\n"
         s = s + "FUNCTION _dbtuiFormNew() AS Model\n"
         ' A flag left by the form's previous run must not close the new one.
-        IF hasCanvas THEN s = s + "    _dbtuiQuitReq = FALSE\n"
+        IF hasQuitReq THEN s = s + "    _dbtuiQuitReq = FALSE\n"
     END IF
     s = s + "    DIM m AS Model\n"
     ' Nothing is hovered until the mouse moves over a widget.
@@ -4503,6 +4559,10 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
         s = s + "    DIM prog AS POINTER TO tea.Program = tea.NewProgram(m)\n"
     END IF
     s = s + "    _currentProgram = prog\n"
+    IF LEN(tools) > 0 THEN
+        s = s + "    _dbtuiToolsStart()\n"
+        s = s + "    DEFER _dbtuiToolsStop()\n"
+    END IF
     IF hasSig THEN s = s + "    SPAWN _dbtuiWatchSignals(prog)\n"
     s = s + "    DIM final AS tea.Model\n"
     s = s + "    DIM rerr AS ERROR\n"
@@ -4944,6 +5004,8 @@ FUNCTION generateFormPrelude(f AS DesignForm, userCode AS STRING) AS STRING
         IF hasFileDlg THEN s = s + fileDlgEmitRuntime(qt)
         IF hasSaveDlg THEN s = s + fileDlgEmitSaveRuntime(qt)
     END IF
+    ' The Tools' state, helpers and goroutines.
+    s = s + toolsEmitRuntime(tools, userCode)
 
     RETURN s
 END FUNCTION
@@ -5234,6 +5296,18 @@ FUNCTION generateUserStubs(f AS DesignForm, existingUser AS STRING) AS STRING
             out = out + "' double-click on a row. Edit freely.\n"
             out = out + "SUB " + w.Name + "_DblClick()\n    ' TODO: your code here.\nEND SUB\n"
             trailing = TRUE
+        END IF
+        ' A Tool gets a handler for its primary event (Timer's Timer,
+        ' TcpClient's DataArrival ...); the rest are added from the events
+        ' popup, and wired only once they exist.
+        IF (isCodeTool(w.Kind) OR isExtWidget(w.Kind)) AND LEN(toolEvents(w.Kind)) > 0 THEN
+            DIM tlEv AS STRING = toolEvents(w.Kind)[0]
+            IF NOT subDefined(out, w.Name + "_" + tlEv) THEN
+                IF NOT trailing THEN out = out + "\n"
+                IF NOT strings.HasSuffix(out, "\n\n") THEN out = out + "\n"
+                out = out + toolEventStub(w, tlEv)
+                trailing = TRUE
+            END IF
         END IF
         ' A Canvas needs a render FUNCTION (returns its contents) and a click
         ' SUB (raw left-clicks in canvas-local cells).
