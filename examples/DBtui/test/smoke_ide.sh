@@ -305,7 +305,7 @@ PY
 # refs.dbproj and blk.dbproj: three.dbproj again, where frm2's code uses frm3.
 for stem in refs blk; do
     for f in "$SEED"/three*; do cp "$f" "$SEED/$(basename "$f" | sed "s/^three/$stem/")"; done
-    sed -i "s/three_frm/${stem}_frm/g" "$SEED/$stem.dbas"
+    sed -i.bak "s/three_frm/${stem}_frm/g" "$SEED/$stem.dbas" && rm -f "$SEED/$stem.dbas.bak"
 done
 printf '\nSUB frm2_third()\n    Showfrm3()\n    IF IsOpenfrm3() THEN Closefrm3()\n    frm3_Form_Wake()\nEND SUB\n' >> "$SEED/refs_frm2.dbas"
 printf '\nSUB frm2_third()\n    IF IsOpenfrm3() THEN\n        Closefrm3()\n    END IF\nEND SUB\n' >> "$SEED/blk_frm2.dbas"
@@ -1057,10 +1057,11 @@ ext_cli "list shows it" "Gizmo            widget 0.1.0" 0 list
 ext_cli "remove takes it away" "removed Gizmo" 0 remove Gizmo
 ext_cli "remove of one not installed" "no extension Gizmo" 1 remove Gizmo
 # A manifest that would reach the generated code as something other than a
-# name or a quoted string is refused.
-sed -i 's/"Name": "Change"/"Name": "Change()\\nEND SUB"/' "$WORK/extcli/Gizmo/Gizmo.dbext"
+# name or a quoted string is refused. (sed -i.bak, not -i: macOS's sed
+# takes the word after -i as the backup suffix.)
+sed -i.bak 's/"Name": "Change"/"Name": "Change()\\nEND SUB"/' "$WORK/extcli/Gizmo/Gizmo.dbext" && rm -f "$WORK/extcli/Gizmo/Gizmo.dbext.bak"
 ext_cli "an event that is not a name is refused" "an event Name must be a name" 1 check Gizmo
-sed -i 's/"Kind": "Beeper"/"Kind": "Beep er"/' "$WORK/extcli/Beeper/Beeper.dbext"
+sed -i.bak 's/"Kind": "Beeper"/"Kind": "Beep er"/' "$WORK/extcli/Beeper/Beeper.dbext" && rm -f "$WORK/extcli/Beeper/Beeper.dbext.bak"
 ext_cli "a Kind that is not a name is refused" "Kind must be a name" 1 check Beeper
 rm -rf "$WORK/userext"
 # A project opened without the extensions it was made with: gen warns that
